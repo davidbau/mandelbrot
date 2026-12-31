@@ -194,7 +194,7 @@ Compared with the version before (`af077ef`), on an Apple GPU:
 | 1e10 | 243 ms | 114 ms |
 | 1e20 | 374 ms | 147 ms |
 | 1e27 | 505 ms | 174 ms |
-| Edge of the 1/3 bulb, 30x | 199 ms | 258 ms |
+| Edge of the 1/3 bulb, 30x | 199 ms | 173 ms |
 
 | 330,000 pixels in 12 views, compared with exact iteration | Before | After |
 |---|---|---|
@@ -202,8 +202,7 @@ Compared with the version before (`af077ef`), on an Apple GPU:
 | Never finished | 229 | 9 |
 | Colored, with an inexact iteration count | 33,899 | 23,102 |
 
-Known limits: views at the edge of a bulb take longer than before. Explore mode needs WebGPU,
-and stops at pixels of 1e-30. It was not tested on real touch screens or in Safari.
+Known limits: explore mode needs WebGPU, and stops at pixels of 1e-30. It was not tested on real touch screens or in Safari.
 
 ## Technical Milestones
 

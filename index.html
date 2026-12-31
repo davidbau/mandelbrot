@@ -15865,10 +15865,9 @@ class FractalWorker {
       const timeSinceUpdate = now - board.lastTime;
       const isFocused = this.focusedBoardK == board.k;
       const hasChanges = board.updateSize > 0 || !board.unfinished();
-      // Send updates at least every 100ms, or earlier if enough pixels changed or the
-      // board is finished
-      const enoughPixels = isFocused ?
-        (board.updateSize >= 1429) : (board.updateSize >= 4673);
+      // Send updates at least every 100ms, or earlier if enough pixels changed, or at least
+      // half of those that were left, or the board is finished
+      const enoughPixels = board.updateSize >= Math.min(isFocused ? 1429 : 4673, board.un);
 
       if (timeSinceUpdate >= 100 || (hasChanges && enoughPixels) || !board.unfinished()) {
         const boardEffort = board.un * board.effort;

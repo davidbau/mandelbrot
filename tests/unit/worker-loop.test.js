@@ -80,4 +80,20 @@ describe('Worker loop', () => {
     expect(board.mostRunning).toBe(1);
     expect(finished('only')).toBe(true);
   });
+
+  test('reports at once when at least half of the pixels that were left are done', async () => {
+    const board = new FakeBoard(0, 'halves', 5);
+    const left = [100, 90, 40, 39, 0];  // After each batch. At 40 and 0, at least half is new
+    board.iterate = async () => {
+      const before = board.un;
+      board.un = left.shift();
+      board.updateSize += before - board.un;
+    };
+    board.un = 110;
+    board.lastTime = Date.now();  // So that no report is due yet
+    worker.boards.set(0, board);
+    worker.iterateBoards();
+    await wait(50);
+    expect(sent.filter(m => m.type === 'iterations').map(m => m.data.un)).toEqual([40, 0]);
+  });
 });
