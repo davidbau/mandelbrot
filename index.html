@@ -14867,6 +14867,7 @@ class FractalWorker {
     this.startTime = 0;
     this.endTime = -1;
     this.timer = null;
+    this.iterating = false;  // Whether iterateBoards() is waiting for a board
     this.gpuMaxBufferSize = null;
     this.gpuLost = false;  // After a GPU failure, all new boards use the CPU
     // Batch timing collection for benchmarking (debug=b)
@@ -15052,9 +15053,9 @@ class FractalWorker {
         for (const k of data.boardKeys) {
           if (this.boards.has(k)) {
             const board = this.boards.get(k);
+            this.boards.delete(k);  // Before waiting, because k can get a new board
             board.compact();
             const serializedBoard = await board.serialize();
-            this.boards.delete(k);
             transferredBoards.push(serializedBoard);
           }
         }
@@ -15114,11 +15115,24 @@ class FractalWorker {
     this.boards.set(board.k, replacement);
   }
 
+  // Messages also start the loop. They can arrive while it waits for a board, and must not
+  // start a second one then.
   async iterateBoards() {
     this.timer = null;
-    if (this.computationPaused) {
-      return;
+    if (this.computationPaused || this.iterating) return;
+    this.iterating = true;
+    let moreWork;
+    try {
+      moreWork = await this.iterateOneBoard();
+    } finally {
+      this.iterating = false;
     }
+    if (moreWork) this.scheduleNextIteration();
+  }
+
+  // While this waits, other messages can add, remove and replace boards. Returns false if
+  // there was nothing to do.
+  async iterateOneBoard() {
     let pri = Array.from(this.boards.values())
           .filter(board => (board.unfinished() || board.updateSize || board.hasPendingResults))
           .filter(board => !this.hiddenBoards.has(board.k));
@@ -15181,8 +15195,7 @@ class FractalWorker {
         await board.iterate(targetIters);
         if (board.gpuLost) {
           this.replaceLostBoard(board);
-          this.scheduleNextIteration();
-          return;
+          return true;
         }
         board.floodInterior(FLOOD_TIME_LIMIT);
         if (shouldTime) {
@@ -15255,8 +15268,8 @@ class FractalWorker {
         board.updateSize = 0;
         board.changeList = [];
         board.changeMap = null;
-        if (!board.unfinished()) {
-          // Delete board when done.
+        // Delete the board when done, unless a new one took its place in the meantime.
+        if (!board.unfinished() && this.boards.get(board.k) === board) {
           this.boards.delete(board.k);
         }
       }
@@ -15265,9 +15278,9 @@ class FractalWorker {
       if (!this.endTime) {
          this.endTime = (new Date).getTime();
       }
-      return;
+      return false;
     }
-    this.scheduleNextIteration();
+    return true;
   }
 
   // Abstract method to be overridden by subclasses
