@@ -45,7 +45,7 @@ The path of the movie is known in advance, so the renderer computes *frames* ahe
 
 - **Before it starts**, it computes frames for up to 30 seconds, until the others can be ready in time at full speed, if they take as long as those before. The deepest frames come first, and usually take longest.
 - **The speed** is chosen then, at most 1.5 doublings per second. It gets lower when the frames ahead run out, but never higher, even though the last frames are quick to compute.
-- **A frame is ready** when twice as many iterations change less than 0.1% of its pixels, or after 3 seconds. The pixels that are left are drawn as inside.
+- **A frame is ready** when twice as many iterations change less than 0.1% of its pixels, or after 2 seconds. The pixels that are left are drawn as inside. In a deep place, none escape for thousands of iterations, so this counts only once some are known.
 
 Frames are kept until the next movie, so the way back needs no computing.
 

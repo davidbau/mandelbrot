@@ -113,3 +113,32 @@ describe('ExploreColors', () => {
     expect(red(colors.advance(16, () => [7, 7, 7, 255], 1), 0)).toBe(7);
   });
 });
+
+describe('A frame of the zoom-out movie', () => {
+  const ExploreLayer = new Function(
+    `${part(/^class ExploreLayer[\s\S]*?^\}/m)}\n return ExploreLayer;`)();
+  const SIZE = 100;
+
+  // Returns the iterations after which the layer settles. left(n) is the part of its pixels
+  // that is unknown after n iterations.
+  const settlesAt = left => {
+    const layer = new ExploreLayer(null);
+    layer.start(1, 2, { pixel: 1, re: [0], im: [0] }, 2 * SIZE, 2 * SIZE);
+    for (let n = 100; n < 1e6; n += 100) {
+      layer.iterations = n;
+      layer.unfinished = left(n) * SIZE * SIZE;
+      if (layer.settles()) return n;
+    }
+    return null;
+  };
+
+  test('waits for the first escapes of a deep place, instead of taking all of it as inside', () => {
+    const FIRST_ESCAPE = 20000;
+    expect(settlesAt(n => n < FIRST_ESCAPE ? 1 : 0.3)).toBeGreaterThan(FIRST_ESCAPE);
+    expect(settlesAt(() => 1)).toBeNull();
+  });
+
+  test('settles when more iterations hardly change it', () => {
+    expect(settlesAt(n => n < 1000 ? 1 : 0.3)).toBeLessThan(5000);
+  });
+});

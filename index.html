@@ -4937,7 +4937,7 @@ class ExploreColors {
 // of the camera, one for every doubling of the size, see ExploreRenderer.
 class ExploreTour {
   static PREPARE_MS = 30000;  // Compute frames for at most this long before it starts
-  static SAMPLE = 6;          // Frames that show how long the others will take
+  static SAMPLE = 10;         // Frames that show how long the others will take
   static FASTEST = 1.5;       // Doublings per second
   static SLOWEST = 0.2;
   static EASE_MS = 600;       // Time in which the speed adapts
@@ -4999,8 +4999,9 @@ class ExploreTour {
   advance(ms) {
     if (this.cruise === null && !this.prepare(ms)) return null;
     // Never faster than at the start, though the last frames are quick to compute. Slower
-    // when the frames ahead run out, and at the end.
-    const wanted = Math.min(this.cruise, this.lead() / 0.8);
+    // when few frames are ahead, early enough to be smooth, and at the end.
+    const complete = !this.outward || this.ready > this.length;
+    const wanted = Math.min(this.cruise, this.lead() / (complete ? 0.8 : 3));
     this.speed += (wanted - this.speed) * (1 - Math.exp(-ms / ExploreTour.EASE_MS));
     const step = Math.min(this.lead(), Math.min(this.speed, this.lead() / 0.3) * ms / 1000);
     if (step < 1e-5) return null;
@@ -16283,13 +16284,18 @@ class ExploreLayer {
     this.startTime = performance.now();
   }
 
+  // In a deep place, no pixel escapes in the first thousands of iterations. Until enough of
+  // them are known, the others say nothing about being inside.
+  hasPicture() { return this.unfinished < 0.9 * this.width * this.height; }
+
   // Whether doing twice as many iterations hardly helped, so that the pixels that are left
   // are probably inside.
   settles() {
     const { iterations, unfinished, checked } = this;
     if (iterations < 2 * checked.iterations) return false;
     this.checked = { iterations, unfinished };
-    return checked.unfinished - unfinished < 0.001 * this.width * this.height;
+    return this.hasPicture() &&
+      checked.unfinished - unfinished < 0.001 * this.width * this.height;
   }
 
   // How far the camera is to the right and above the center of this layer, in its pixels.
@@ -16610,7 +16616,8 @@ class ExploreRenderer {
   static HISTOGRAM_MS = 50;   // Time between histograms
   static TOUR_MS = 12;        // Length of a GPU batch during a tour
   static TOUR_STRIDE = 2;     // Of the frames of a tour
-  static FRAME_MS = 3000;     // Longest time to compute one
+  static FRAME_MS = 2000;     // Longest time to compute one...
+  static EMPTY_FRAME_MS = 10000;  // ...while hardly any of its pixels are known
 
   static async create(canvas, exponent, send) {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
@@ -16757,9 +16764,11 @@ class ExploreRenderer {
   chooseFrame() {
     const { tour, work } = this;
     if (work && work === tour[this.tourReady]?.layer) {
-      const late = performance.now() - work.startTime > ExploreRenderer.FRAME_MS;
+      const { FRAME_MS, EMPTY_FRAME_MS } = ExploreRenderer;
+      const late = performance.now() - work.startTime >
+        (work.hasPicture() ? FRAME_MS : EMPTY_FRAME_MS);
       if (!work.done && !late && !work.settles()) return true;
-      work.settled = true;
+      work.settled = work.hasPicture();  // Otherwise show what is behind it, not black
       this.tourReady++;
       this.work = null;
       this.send({ type: 'tourProgress', ready: this.tourReady });
