@@ -6491,11 +6491,29 @@ class Board {
     const zr0 = qdToNumber(zQD.slice(0, 4)), zi0 = qdToNumber(zQD.slice(4, 8));
     if (hasAttractingCycle(zr0, zi0, cr, ci, period, exponent)) return 0;
 
+    // The period may be wrong too, because rounding made the float32 orbit repeat. So take
+    // the period from the float64 orbit: the time of its closest return to a saved point.
+    // Without this, pixels near the boundary take a million steps each.
     let zr = cr, zi = ci;
+    let savedAt = 1, savedR = zr, savedI = zi, closest = Infinity, closestAt = 1;
+    let nextSave = FLOAT32_TRUST;
     for (let i = 1; i < BOUNDARY_PATIENCE; i++) {
       if (zr * zr + zi * zi > 4) {
         this.noteEscape(index, [zr, zi]);
         return i;
+      }
+      const distance = (zr - savedR) ** 2 + (zi - savedI) ** 2;
+      if (distance < closest && i > savedAt) {
+        closest = distance;
+        closestAt = i;
+      }
+      if (i === nextSave) {
+        if (hasAttractingCycle(zr, zi, cr, ci, closestAt - savedAt, exponent)) return 0;
+        savedAt = i;
+        savedR = zr;
+        savedI = zi;
+        closest = Infinity;
+        nextSave *= 2;
       }
       let pr = zr, pi = zi;
       for (let k = 1; k < exponent; k++) {
@@ -8553,7 +8571,7 @@ class GpuBaseBoard extends Board {
     this.resultsMaxCount = safeMax;
     // Most results that are read back after one batch. The results of a batch are shown
     // when all have been read, so this must keep up when many pixels finish together.
-    this.resultsReadbackMaxRecords = Math.max(256, Math.min(32768, Math.ceil(safeMax / 8)));
+    this.resultsReadbackMaxRecords = Math.max(256, Math.min(262144, Math.ceil(safeMax / 8)));
 
     // Pre-staging area layout (written by staging shader, copied to staging buffer):
     // - Header: 16 bytes (firstEmpty, countInChunk, chunkStartIndex, reserved)

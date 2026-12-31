@@ -69,7 +69,7 @@ extension can continue while GPU work runs.
 
 ## Synchronization Notes
 - All commands are submitted on a single queue.
-- Mapping staging buffers is the only sync point; keep them small (an eighth of the pixels, at most 32768).
+- Mapping staging buffers is the only sync point; keep them small (an eighth of the pixels, at most 262144).
 - No “counter read then data read” round-trip. The header is included in every
   fixed-size readback.
 

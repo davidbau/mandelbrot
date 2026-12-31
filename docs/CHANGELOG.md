@@ -202,6 +202,11 @@ Compared with the version before (`af077ef`), on an Apple GPU:
 | Never finished | 229 | 9 |
 | Colored, with an inexact iteration count | 33,899 | 23,102 |
 
+In a large window (1470 x 830 on a Retina display, 5 million pixels), a click from the
+whole set shows 95% of the pixels in about 0.9 s, 1.5 to 2.1 s before. The JavaScript objects
+of a page with four such views take at most about 0.5 GB, more than 1.2 GB before. Chrome allows
+4 GB for a page and its workers together, and closes the page beyond that.
+
 Known limits: explore mode needs WebGPU, and stops at pixels of 1e-30. It was not tested on real touch screens or in Safari.
 
 ## Technical Milestones
