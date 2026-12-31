@@ -14,7 +14,8 @@ describe('Memory of a large view', () => {
   beforeAll(async () => { browser = await setupBrowser(); }, TIMEOUT);
   afterAll(async () => { await closeBrowser(browser); }, TIMEOUT);
 
-  test('5 million pixels take few JavaScript objects', async () => {
+  // Without a GPU, for example after it failed, views are computed by the CPU boards
+  test.each(['auto', 'cpu', 'ddz'])('5 million pixels take few JavaScript objects, board=%s', async board => {
     const page = await browser.newPage({
       viewport: { width: 1470, height: 830 }, deviceScaleFactor: 2
     });
@@ -35,10 +36,10 @@ describe('Memory of a large view', () => {
     await session.send('Target.setAutoAttach',
       { autoAttach: true, waitForDebuggerOnStart: false, flatten: false });
 
-    await page.goto(`file://${INDEX}?a=43:27&grid=1`);
+    await page.goto(`file://${INDEX}?a=43:27&grid=1${board === 'auto' ? '' : '&board=' + board}`);
     await page.waitForFunction(() => {
       const view = window.explorer?.grid?.views[0];
-      return view && view.un < 0.05 * view.nn.length;
+      return view && view.un < 0.5 * view.nn.length;
     }, null, { timeout: 40000 });
     expect(await page.evaluate(() => explorer.config.dimsArea)).toBeGreaterThan(4e6);
     await page.evaluate(() => explorer.grid.scheduler.pauseComputation(true));

@@ -6767,6 +6767,16 @@ class AttractionTracker {
   }
 }
 
+// The pairs of values that belong to some pixels
+function pairsAt(values, pixels) {
+  const pairs = new Float64Array(pixels.length * 2);
+  pixels.forEach((index, i) => {
+    pairs[i * 2] = values[index * 2];
+    pairs[i * 2 + 1] = values[index * 2 + 1];
+  });
+  return pairs;
+}
+
 // CPU board using double precision arithmetic for shallow zoom depths.
 class CpuBoard extends Board {
   constructor(k, size, re, im, config, id, inheritedData = null) {
@@ -6775,6 +6785,8 @@ class CpuBoard extends Board {
     const sizeScalar = this.size;
     const reDD = qdToDD(this.re);
     const imDD = qdToDD(this.im);
+    this.cc = new Float64Array(this.config.dimsArea * 2);
+    let next = 0;
     // Initialize board: cc = c values, zz = current z, bb = checkpoint z, ss = active pixel indices
     for (let y = 0; y < this.config.dimsHeight; y++) {
       const jFrac = (0.5 - (y / this.config.dimsHeight));
@@ -6782,7 +6794,8 @@ class CpuBoard extends Board {
       for (let x = 0; x < this.config.dimsWidth; x++) {
         const rFrac = ((x / this.config.dimsWidth) - 0.5);
         const r = rFrac * sizeScalar + reDD[0];  // Scale by width
-        this.cc.push(r, j);
+        this.cc[next++] = r;
+        this.cc[next++] = j;
         if (this.inspike(r, j)) {
           this.ch += 1;
           this.tracker.tracking[y * this.config.dimsWidth + x] = KNOWN_INSIDE;
@@ -6790,14 +6803,10 @@ class CpuBoard extends Board {
       }
     }
     this.zz = this.cc.slice();  // Start with z = c
-    this.bb = [];  // Checkpoint z, set at the first iteration
+    this.bb = new Float64Array(this.cc.length);  // Checkpoint z, set at the first iteration
     // Initialize active pixel list, excluding precomputed pixels
-    this.ss = [];
-    for (let i = 0; i < this.config.dimsArea; i++) {
-      if (!this.precomputed || !this.precomputed.isPrecomputed(i)) {
-        this.ss.push(i);
-      }
-    }
+    this.ss = Int32Array.from({ length: this.config.dimsArea }, (_, i) => i);
+    if (this.precomputed) this.ss = this.ss.filter(i => !this.precomputed.isPrecomputed(i));
     // Note: don't adjust this.un here - it will be decremented by flushAtIteration
     // when precomputed points are flushed, which properly updates di/un together
   }
@@ -6823,18 +6832,12 @@ class CpuBoard extends Board {
       }
     }
 
-    // Reconstruct sparse arrays from serialized data
-    const cc = board.cc;
-    board.cc = [];
-    board.zz = [];
-    board.bb = [];
-    for (let i = 0; i < serialized.ss.length; i++) {
-      const index = serialized.ss[i];
-      board.cc[index * 2] = cc[index * 2];
-      board.cc[index * 2 + 1] = cc[index * 2 + 1];
+    // The constructor sets cc, and z = c. Restore z where it is still needed.
+    board.zz = board.cc.slice();
+    serialized.ss.forEach((index, i) => {
       board.zz[index * 2] = serialized.zz[i * 2];
       board.zz[index * 2 + 1] = serialized.zz[i * 2 + 1];
-    }
+    });
 
     // Restore precomputed points state
     if (serialized.precomputed) {
@@ -6857,7 +6860,7 @@ class CpuBoard extends Board {
     return {
       ...(await super.serialize()),
       ss: this.ss,
-      zz: this.ss.flatMap(i => [this.zz[i*2], this.zz[i*2+1]]),
+      zz: pairsAt(this.zz, this.ss),
       completedIndexes,
       completedNn,
     }
@@ -7752,9 +7755,10 @@ class CpuZhuoranBaseBoard extends Board {
 
     // Per-pixel tracking for convergence detection
     this.tracker = new AttractionTracker(this.config.dimsArea);
-    this.currentThreadIter = new Array(this.config.dimsArea).fill(0);
-    this.threadDeltaRe = new Array(this.config.dimsArea).fill(0);
-    this.threadDeltaIm = new Array(this.config.dimsArea).fill(0);
+    const area = this.config.dimsArea;
+    this.currentThreadIter = new Int32Array(area);
+    this.threadDeltaRe = new Float64Array(area);
+    this.threadDeltaIm = new Float64Array(area);
 
     // Reference orbit management
     this.maxRefIterations = 10000;  // Will grow dynamically
@@ -7762,10 +7766,11 @@ class CpuZhuoranBaseBoard extends Board {
     this.refIterations = 1;  // Start with iterations 0 and 1
 
     // Per-pixel data (double precision) - shared by all subclasses
-    this.dc = [];  // Delta c from reference point [real, imag] pairs
-    this.dz = [];  // Current perturbation delta [real, imag] pairs
-    this.refIter = [];  // Which iteration of reference each pixel is following
-    this.pixelIndexes = [];  // Active pixel indices
+    this.dc = new Float64Array(area * 2);  // Delta c from reference point [real, imag] pairs
+    this.dz = new Float64Array(area * 2);  // Current perturbation delta [real, imag] pairs
+    this.bb = new Float64Array(area * 2);  // dz at the checkpoint, set at the first iteration
+    this.refIter = new Int32Array(area);  // Which iteration of reference each pixel is following
+    this.pixelIndexes = new Int32Array(area);  // Active pixel indices
     this.maxRefIter = 1;  // Track maximum refIter to avoid scanning all pixels
 
     this.effort = 100;  // Default for CPU Zhuoran boards, overridden by subclasses
@@ -7809,6 +7814,7 @@ class CpuZhuoranBaseBoard extends Board {
     const refRe = this.getRefCReal();
     const refIm = this.getRefCImag();
 
+    let active = 0;
     for (let y = 0; y < dimsHeight; y++) {
       const yFrac = (0.5 - y / dimsHeight);
       const dci = yFrac * (sizeScalar / aspectRatio);
@@ -7828,7 +7834,7 @@ class CpuZhuoranBaseBoard extends Board {
 
         // Skip precomputed pixels - they'll be flushed at their iteration
         if (!this.precomputed || !this.precomputed.isPrecomputed(index)) {
-          this.pixelIndexes.push(index);
+          this.pixelIndexes[active++] = index;
         }
 
         // Count spike pixels
@@ -7840,6 +7846,7 @@ class CpuZhuoranBaseBoard extends Board {
         }
       }
     }
+    this.pixelIndexes = this.pixelIndexes.subarray(0, active);
   }
 
   // Shared iterate() method - works for both DD and QD
@@ -7855,7 +7862,7 @@ class CpuZhuoranBaseBoard extends Board {
       let changes = null;
       // Step 2: Iterate all active pixels using perturbation
       this.atCheckpoint = fibonacciPeriod(this.it) === 1;
-      const newPixelIndexes = [];
+      let active = 0;  // The pixels that stay active move to the start of the list
       for (const index of this.pixelIndexes) {
         if (this.nn[index]) continue;  // Skip finished pixels
         const result = this.iteratePixel(index);
@@ -7890,10 +7897,10 @@ class CpuZhuoranBaseBoard extends Board {
             }
           }
         } else {
-          newPixelIndexes.push(index);
+          this.pixelIndexes[active++] = index;
         }
       }
-      this.pixelIndexes = newPixelIndexes;
+      this.pixelIndexes = this.pixelIndexes.subarray(0, active);
       // Compact if needed
       if (this.pixelIndexes.length > this.un * 1.25) {
         this.pixelIndexes = this.pixelIndexes.filter(i => !this.nn[i]);
@@ -8093,9 +8100,9 @@ class CpuZhuoranBaseBoard extends Board {
     return {
       ...(await super.serialize()),
       // Per-pixel state (sparse - only for active pixels)
-      pixelIndexes: this.pixelIndexes,
-      dc: this.pixelIndexes.flatMap(i => [this.dc[i*2], this.dc[i*2+1]]),
-      dz: this.pixelIndexes.flatMap(i => [this.dz[i*2], this.dz[i*2+1]]),
+      pixelIndexes: this.pixelIndexes.slice(),
+      dc: pairsAt(this.dc, this.pixelIndexes),
+      dz: pairsAt(this.dz, this.pixelIndexes),
       refIter: this.pixelIndexes.map(i => this.refIter[i]),
       // Reference orbit state
       refOrbitEscaped: this.refOrbitEscaped,
@@ -8117,11 +8124,11 @@ class CpuZhuoranBaseBoard extends Board {
     }
 
     // Restore per-pixel state from sparse serialized data
-    board.dc = new Array(serialized.config.dimsArea * 2).fill(0);
-    board.dz = new Array(serialized.config.dimsArea * 2).fill(0);
-    board.refIter = new Array(serialized.config.dimsArea).fill(0);
+    board.dc = new Float64Array(serialized.config.dimsArea * 2);
+    board.dz = new Float64Array(serialized.config.dimsArea * 2);
+    board.refIter = new Int32Array(serialized.config.dimsArea);
 
-    const pixelIndexes = serialized.pixelIndexes || [];
+    const pixelIndexes = Int32Array.from(serialized.pixelIndexes || []);
     for (let i = 0; i < pixelIndexes.length; i++) {
       const index = pixelIndexes[i];
       board.dc[index * 2] = serialized.dc[i * 2];
@@ -8130,7 +8137,7 @@ class CpuZhuoranBaseBoard extends Board {
       board.dz[index * 2 + 1] = serialized.dz[i * 2 + 1];
       board.refIter[index] = serialized.refIter[i];
     }
-    board.pixelIndexes = pixelIndexes.slice();
+    board.pixelIndexes = pixelIndexes;
 
     // Restore reference orbit state
     board.refOrbitEscaped = serialized.refOrbitEscaped || false;
