@@ -5712,6 +5712,7 @@ class Board {
     // Initialize precomputed points from parent view (if provided)
     this.precomputed = inheritedData ? new PrecomputedPoints(inheritedData) : null;
 
+    this.gpuLost = false;     // The GPU failed, so this board cannot continue
     this.flood = null;        // Created when the first pixel is found to be inside
     this.lastQueuedIter = 1;  // Latest iteration that was reported
     this.stillRunning = 0;    // Finished pixels that the GPU computes anyway
@@ -7521,6 +7522,7 @@ class GpuBaseBoard extends Board {
     this.readPixelBufferPromise = null;  // Lock for readPixelBuffer
     this.effort = 20;  // Default for GPU boards, overridden by subclasses
     this.minBatchIters = 17;  // GPU boards need minimum iterations per batch to amortize overhead
+    this.batchLimit = new BatchLimit();
     this.maxBatchIters = 134567;  // Cap to avoid very long batches with few pixels
 
     // Initialize batch tracking state (will be fully setup in initResultsReadback)
@@ -7598,6 +7600,9 @@ class GpuBaseBoard extends Board {
         console.warn('Failed to get WebGPU device');
         return false;
       }
+      this.device.lost.then(({ reason }) => {
+        if (reason !== 'destroyed') this.gpuLost = true;
+      });
       const t2 = performance.now();
 
       // Subclass-specific initialization
@@ -8098,6 +8103,13 @@ class GpuBaseBoard extends Board {
         label: 'Staging bind group 1'
       })
     ];
+  }
+
+  // The time includes waiting for the batch before, so it is never too low.
+  async timeBatch(done, iterations) {
+    const startTime = performance.now();
+    await done;
+    this.batchLimit.record(iterations, performance.now() - startTime);
   }
 
   // Tell the GPU to stop computing these pixels.
@@ -9034,6 +9046,7 @@ class GpuBoard extends GpuBaseBoard {
       this.device.queue.submit([commandEncoder.finish()]);
       this.baseIt += iterationsPerBatch;
       const currentPromise = this.device.queue.onSubmittedWorkDone();
+      this.timeBatch(currentPromise, iterationsPerBatch);
       // GPU is now computing in parallel!
 
       // STEP 3: Process pending results from PREVIOUS batch (overlaps with GPU work)
@@ -9294,13 +9307,10 @@ const GLSL_ATTRACTION = `
       }
 `;
 
-// A lost context reads back as zeros, so without this message a WebGL board would
-// just seem to stop.
-function reportLostContext(canvas, board) {
-  canvas.addEventListener('webglcontextlost', () => {
-    console.error(`${board.constructor.name} ${board.k}: WebGL context lost, ` +
-      `${board.un} pixels will not be computed. Reload to try again.`);
-  });
+// A lost context reads back as zeros and ignores all commands. The worker then
+// finishes the view on the CPU (see replaceLostBoard).
+function watchForLostContext(canvas, board) {
+  canvas.addEventListener('webglcontextlost', () => { board.gpuLost = true; });
 }
 
 // WebGL2 board using fragment shaders for gap-free GPU iteration.
@@ -9374,6 +9384,7 @@ class GlBoard extends Board {
 
     // Async readback state (PBO-based to avoid blocking)
     // Double-buffered PBOs to avoid write-before-read warnings
+    this.batchLimit = new BatchLimit();
     this.pendingReadback = null;  // { sync, pboIndex }
     this.pendingBatchEndIter = null;  // End iteration for pending batch (for precomputed flushing)
     this.level2PBOs = [null, null];  // Ping-pong PBOs
@@ -9392,7 +9403,7 @@ class GlBoard extends Board {
   async initWebGL() {
     // Create offscreen canvas for WebGL context
     this.canvas = new OffscreenCanvas(this.texWidth, this.texHeight);
-    reportLostContext(this.canvas, this);
+    watchForLostContext(this.canvas, this);
     this.gl = this.canvas.getContext('webgl2', {
       alpha: false,
       antialias: false,
@@ -9610,6 +9621,7 @@ class GlBoard extends Board {
 
       uniform sampler2D u_tiles;
       uniform vec2 u_tilesSize;
+      uniform float u_batch;
 
       in vec2 v_texCoord;
       out vec4 superTileInfo;
@@ -9635,7 +9647,7 @@ class GlBoard extends Board {
           }
         }
 
-        superTileInfo = vec4(totalFinished, totalNew, 0.0, hasFinished);
+        superTileInfo = vec4(totalFinished, totalNew, u_batch, hasFinished);
       }
     `;
 
@@ -9711,7 +9723,8 @@ class GlBoard extends Board {
     gl.useProgram(this.reduction2Program);
     this.reduction2Uniforms = {
       u_tiles: gl.getUniformLocation(this.reduction2Program, 'u_tiles'),
-      u_tilesSize: gl.getUniformLocation(this.reduction2Program, 'u_tilesSize')
+      u_tilesSize: gl.getUniformLocation(this.reduction2Program, 'u_tilesSize'),
+      u_batch: gl.getUniformLocation(this.reduction2Program, 'u_batch'),
     };
   }
 
@@ -9962,12 +9975,19 @@ class GlBoard extends Board {
   }
 
   async iterate(targetIters = null) {
+    // The worker can call this again while a batch is running. Then just wait for it.
+    if (this.batchPromise) return this.batchPromise;
+    this.batchPromise = this.runBatch(targetIters);
+    try {
+      await this.batchPromise;
+    } finally {
+      this.batchPromise = null;
+    }
+  }
+
+  async runBatch(targetIters) {
     // Wait for WebGL initialization
     await this.glInitPromise;
-
-    // Process any pending readback from previous iteration
-    // This blocks until complete, but allows OTHER boards to work in parallel
-    this.waitForPendingReadback();
 
     if (this.un <= 0) return;
 
@@ -9979,19 +9999,22 @@ class GlBoard extends Board {
     }
 
     // Run GPU iterations
+    const startTime = performance.now();
     this.doGpuIterations(targetIters);
 
     // Store end iteration for precomputed flushing when readback completes
     this.pendingBatchEndIter = this.it;
 
-    // Start async readback - results processed at start of next iterate()
-    this.startAsyncReadback();
+    this.startAsyncReadback(targetIters, startTime);
+    // Always wait for the GPU before the next batch. Without this, batches were queued much
+    // faster than they ran, up to a minute of work, and the system reset the GPU.
+    await this.waitForPendingReadback();
   }
 
   // Start async readback using PBO
   // The PBO read is async - GPU copies data in background
   // getBufferSubData() will block until complete
-  startAsyncReadback() {
+  startAsyncReadback(iterations, startTime) {
     const gl = this.gl;
 
     // Run reduction passes
@@ -10020,11 +10043,11 @@ class GlBoard extends Board {
     gl.flush();
 
     // Store pending PBO index and sync object
-    this.pendingReadback = { pboIndex, sync };
+    this.pendingReadback = { pboIndex, sync, iterations, startTime, batch: this.batchNumber };
   }
 
   // Wait for pending readback to complete
-  waitForPendingReadback() {
+  async waitForPendingReadback() {
     const gl = this.gl;
     const pending = this.pendingReadback;
 
@@ -10043,11 +10066,13 @@ class GlBoard extends Board {
     this.pendingReadback = null;
     this.pendingBatchEndIter = null;
 
-    // Wait for fence sync to complete before reading (avoids pipeline stall warning)
-    if (pending.sync) {
-      gl.clientWaitSync(pending.sync, 0, 0);  // Don't actually wait, just signal intent
-      gl.deleteSync(pending.sync);
+    // Wait until the GPU is done, without blocking the thread. The state of the sync
+    // object changes only between tasks. It is null if the context is lost.
+    while (pending.sync && gl.clientWaitSync(pending.sync, 0, 0) === gl.TIMEOUT_EXPIRED) {
+      await new Promise(resolve => setTimeout(resolve, 1));
     }
+    gl.deleteSync(pending.sync);
+    this.batchLimit.record(pending.iterations, performance.now() - pending.startTime);
 
     // getBufferSubData() reads data after sync is signaled
     const level2Data = new Float32Array(this.level2Width * this.level2Height * 4);
@@ -10055,7 +10080,11 @@ class GlBoard extends Board {
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, level2Data);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
 
-    // Process level2 data (queues GPU results)
+    // After a reset, the GPU may ignore commands without reporting a lost context. Then
+    // the number of this batch does not come back.
+    if (level2Data[2] !== pending.batch) this.gpuLost = true;
+    if (this.gpuLost) return;
+
     this.processLevel2Results(level2Data);
 
     // Flush precomputed points for this batch's iteration range
@@ -10229,6 +10258,8 @@ class GlBoard extends Board {
     gl.uniform1i(this.reduction2Uniforms.u_tiles, 0);
 
     gl.uniform2f(this.reduction2Uniforms.u_tilesSize, this.level1Width, this.level1Height);
+    this.batchNumber = (this.batchNumber || 0) % 1000000 + 1;
+    gl.uniform1f(this.reduction2Uniforms.u_batch, this.batchNumber);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.level2FB);
     gl.viewport(0, 0, this.level2Width, this.level2Height);
@@ -10697,6 +10728,7 @@ class GlPerturbationBaseBoard extends Board {
     this.reduction2Uniforms = {};
 
     // Async readback
+    this.batchLimit = new BatchLimit();
     this.pendingReadback = null;
     this.pendingBatchEndIter = null;
     this.level2PBOs = [null, null];
@@ -10718,7 +10750,7 @@ class GlPerturbationBaseBoard extends Board {
 
   async initGL() {
     this.canvas = new OffscreenCanvas(this.texWidth, this.texHeight);
-    reportLostContext(this.canvas, this);
+    watchForLostContext(this.canvas, this);
     this.gl = this.canvas.getContext('webgl2', {
       antialias: false,
       depth: false,
@@ -10791,6 +10823,7 @@ class GlPerturbationBaseBoard extends Board {
       precision highp float;
       uniform sampler2D u_tiles;
       uniform vec2 u_tilesSize;
+      uniform float u_batch;
       in vec2 v_texCoord;
       out vec4 superTileInfo;
 
@@ -10813,7 +10846,7 @@ class GlPerturbationBaseBoard extends Board {
           }
         }
 
-        superTileInfo = vec4(totalFinished, totalNew, 0.0, hasFinished);
+        superTileInfo = vec4(totalFinished, totalNew, u_batch, hasFinished);
       }
     `;
   }
@@ -10868,6 +10901,7 @@ class GlPerturbationBaseBoard extends Board {
     this.reduction2Uniforms = {
       u_tiles: gl.getUniformLocation(this.reduction2Program, 'u_tiles'),
       u_tilesSize: gl.getUniformLocation(this.reduction2Program, 'u_tilesSize'),
+      u_batch: gl.getUniformLocation(this.reduction2Program, 'u_batch'),
     };
   }
 
@@ -11027,8 +11061,18 @@ class GlPerturbationBaseBoard extends Board {
   }
 
   async iterate(targetIters = null) {
+    // The worker can call this again while a batch is running. Then just wait for it.
+    if (this.batchPromise) return this.batchPromise;
+    this.batchPromise = this.runBatch(targetIters);
+    try {
+      await this.batchPromise;
+    } finally {
+      this.batchPromise = null;
+    }
+  }
+
+  async runBatch(targetIters) {
     await this.glInitPromise;
-    this.waitForPendingReadback();
 
     if (this.un <= 0) return;
 
@@ -11048,9 +11092,13 @@ class GlPerturbationBaseBoard extends Board {
       targetIters = Math.max(1, Math.floor(100000 / (pixels * effort)));
     }
 
+    const startTime = performance.now();
     this.doGpuIterations(targetIters);
     this.pendingBatchEndIter = this.it;
-    this.startAsyncReadback();
+    this.startAsyncReadback(targetIters, startTime);
+    // Always wait for the GPU before the next batch. Without this, batches were queued much
+    // faster than they ran, up to a minute of work, and the system reset the GPU.
+    await this.waitForPendingReadback();
   }
 
   doGpuIterations(targetIters) {
@@ -11102,7 +11150,7 @@ class GlPerturbationBaseBoard extends Board {
   // Uniforms that only one kind of board needs
   setBoardUniforms() {}
 
-  startAsyncReadback() {
+  startAsyncReadback(iterations, startTime) {
     const gl = this.gl;
     this.runReductionPasses();
 
@@ -11125,7 +11173,7 @@ class GlPerturbationBaseBoard extends Board {
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     gl.flush();
 
-    this.pendingReadback = { pboIndex, sync };
+    this.pendingReadback = { pboIndex, sync, iterations, startTime, batch: this.batchNumber };
   }
 
   runReductionPasses() {
@@ -11164,11 +11212,13 @@ class GlPerturbationBaseBoard extends Board {
     gl.bindTexture(gl.TEXTURE_2D, this.level1Tex);
     gl.uniform1i(this.reduction2Uniforms.u_tiles, 0);
     gl.uniform2f(this.reduction2Uniforms.u_tilesSize, this.level1Width, this.level1Height);
+    this.batchNumber = (this.batchNumber || 0) % 1000000 + 1;
+    gl.uniform1f(this.reduction2Uniforms.u_batch, this.batchNumber);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  waitForPendingReadback() {
+  async waitForPendingReadback() {
     const gl = this.gl;
     const pending = this.pendingReadback;
 
@@ -11186,16 +11236,23 @@ class GlPerturbationBaseBoard extends Board {
     const batchEndIter = this.pendingBatchEndIter;
     this.pendingBatchEndIter = null;
 
-    // Wait for fence sync to complete before reading (avoids pipeline stall warning)
-    if (pending.sync) {
-      gl.clientWaitSync(pending.sync, 0, 0);  // Don't actually wait, just signal intent
-      gl.deleteSync(pending.sync);
+    // Wait until the GPU is done, without blocking the thread. The state of the sync
+    // object changes only between tasks. It is null if the context is lost.
+    while (pending.sync && gl.clientWaitSync(pending.sync, 0, 0) === gl.TIMEOUT_EXPIRED) {
+      await new Promise(resolve => setTimeout(resolve, 1));
     }
+    gl.deleteSync(pending.sync);
+    this.batchLimit.record(pending.iterations, performance.now() - pending.startTime);
 
     const level2Data = new Float32Array(this.level2Width * this.level2Height * 4);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, level2Data);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+
+    // After a reset, the GPU may ignore commands without reporting a lost context. Then
+    // the number of this batch does not come back.
+    if (level2Data[2] !== pending.batch) this.gpuLost = true;
+    if (this.gpuLost) return;
 
     this.processLevel2Results(level2Data);
   }
@@ -13197,6 +13254,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     this.device.queue.submit([commandEncoder.finish()]);
     this.baseIt += iterationsPerBatch;
     const currentPromise = this.device.queue.onSubmittedWorkDone();
+    this.timeBatch(currentPromise, iterationsPerBatch);
     // GPU is now computing in parallel!
 
     // ================================================================
@@ -14213,6 +14271,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       this.device.queue.submit([commandEncoder.finish()]);
       this.baseIt += iterationsPerBatch;
       const currentPromise = this.device.queue.onSubmittedWorkDone();
+      this.timeBatch(currentPromise, iterationsPerBatch);
       // GPU is now computing in parallel!
 
       // ================================================================
@@ -14472,13 +14531,39 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
   }
 
   // No GPU available - fall back to CPU boards
-  const CpuBoardClass = (
-      (pixelSize > 1e-15) ? CpuBoard :
-      (pixelSize > 1e-30) ? DDZhuoranBoard :
-      QDZhuoranBoard);
-  return CpuBoardClass;
+  return selectCpuBoardClass(pixelSize);
 }
 
+function selectCpuBoardClass(pixelSize) {
+  return (pixelSize > 1e-15) ? CpuBoard :
+    (pixelSize > 1e-30) ? DDZhuoranBoard :
+    QDZhuoranBoard;
+}
+
+
+// Limits the iterations of a GPU batch by how long the previous batches took.
+//
+// Work that keeps the GPU busy for seconds freezes the screen, because the GPU also draws
+// the desktop. Then the system resets the GPU, which can crash other programs. The speed
+// of a GPU is not known in advance, so start small, and grow only while batches are quick.
+class BatchLimit {
+  static TARGET_MS = 100;
+  static FIRST = 2000;
+  static FEWEST = 17;
+
+  constructor() {
+    this.iterations = BatchLimit.FIRST;
+  }
+
+  record(iterations, ms) {
+    const { TARGET_MS, FEWEST } = BatchLimit;
+    if (ms > TARGET_MS) {
+      this.iterations = Math.max(FEWEST, Math.floor(iterations * TARGET_MS / ms));
+    } else if (iterations >= this.iterations) {  // Only a full batch shows there is room
+      this.iterations *= ms < TARGET_MS / 8 ? 4 : ms < TARGET_MS / 2 ? 2 : 1;
+    }
+  }
+}
 
 // Time in ms for spreading black to neighbors after each batch (see InteriorFlood)
 const FLOOD_TIME_LIMIT = 8;
@@ -14499,6 +14584,7 @@ class FractalWorker {
     this.endTime = -1;
     this.timer = null;
     this.gpuMaxBufferSize = null;
+    this.gpuLost = false;  // After a GPU failure, all new boards use the CPU
     // Batch timing collection for benchmarking (debug=b)
     // Maps board.k -> array of {pixels, iters, timeMs}
     this.batchTimings = new Map();
@@ -14603,7 +14689,8 @@ class FractalWorker {
         const size = data.size;
         const dimsArea = data.config.dimsArea;
         const pixelSize = size / data.config.dimsWidth;
-        const BoardClass = selectBoardClass(pixelSize, dimsArea, this.gpuMaxBufferSize, forceBoard);
+        const BoardClass = this.gpuLost ? selectCpuBoardClass(pixelSize) :
+          selectBoardClass(pixelSize, dimsArea, this.gpuMaxBufferSize, forceBoard);
 
         // Construct the board instance with optional inherited data
         let board = new BoardClass(data.k, size, data.reQD, data.imQD, data.config, data.id, data.inheritedData);
@@ -14719,6 +14806,30 @@ class FractalWorker {
     }
   }
 
+  // After a GPU failure, more work could make it fail again. So let the CPU finish this
+  // view, and use no GPU for later views. Results that were found so far are kept.
+  replaceLostBoard(board) {
+    if (this.boards.get(board.k) !== board) return;  // Already replaced
+    console.error(`${board.constructor.name} ${board.k}: the GPU failed with ` +
+      `${board.un} pixels left. Continuing on the CPU.`);
+    this.gpuLost = true;
+    const BoardClass = selectCpuBoardClass(board.pix);
+    const replacement = new BoardClass(
+      board.k, board.size, board.re, board.im, board.config, board.id);
+    const finished = [];
+    board.nn.forEach((n, i) => { if (n !== 0) finished.push(i); });
+    for (const i of finished) {
+      replacement.nn[i] = board.nn[i];
+      replacement.pp[i] = board.pp[i];
+    }
+    replacement.dropPixels(finished);
+    replacement.di = board.di;
+    replacement.changeList = board.changeList;  // Results that were not sent yet
+    replacement.updateSize = board.updateSize;
+    replacement.lastTime = board.lastTime;
+    this.boards.set(board.k, replacement);
+  }
+
   async iterateBoards() {
     this.timer = null;
     if (this.computationPaused) {
@@ -14770,7 +14881,8 @@ class FractalWorker {
         const pixels = Math.max(board.un + board.stillRunning, 1);
         const effort = Math.max(board.effort, 1);
         const minIters = board.minBatchIters || 1;
-        const maxIters = board.maxBatchIters || Infinity;
+        const maxIters = Math.min(
+          board.maxBatchIters || Infinity, board.batchLimit?.iterations || Infinity);
         targetIters = Math.min(maxIters, Math.max(minIters, Math.floor(workThreshold / (pixels * effort))));
       }
 
@@ -14783,6 +14895,11 @@ class FractalWorker {
         const startIter = board.it;
         const startPixels = board.un;
         await board.iterate(targetIters);
+        if (board.gpuLost) {
+          this.replaceLostBoard(board);
+          this.scheduleNextIteration();
+          return;
+        }
         board.floodInterior(FLOOD_TIME_LIMIT);
         if (shouldTime) {
           const elapsedMs = performance.now() - startTime;
