@@ -24,6 +24,7 @@ class FakeBoard {
   nextBatchSize(estimate) { return estimate; }
   floodInterior() {}
   compact() {}
+  release() { this.released = true; }
   async serialize() {
     await new Promise(resolve => setTimeout(resolve, 5));
     return { k: this.k, id: this.id };
@@ -67,6 +68,16 @@ describe('Worker loop', () => {
     await transfer;
     await wait(100);
     expect(finished('new')).toBe(true);
+  });
+
+  test('boards that finished, moved away or were removed are released', async () => {
+    const boards = [new FakeBoard(0, 'done', 2), new FakeBoard(1, 'moved', 100),
+      new FakeBoard(2, 'removed', 100)];
+    boards.forEach(board => worker.boards.set(board.k, board));
+    worker.handleMessage('removeBoard', { k: 2 });
+    await worker.handleMessage('requestTransfer', { boardKeys: [1] });
+    await wait(100);
+    expect(boards.map(board => board.released)).toEqual([true, true, true]);
   });
 
   test('messages do not start a second loop', async () => {

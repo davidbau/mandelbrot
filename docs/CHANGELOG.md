@@ -182,6 +182,8 @@ causes were guesses, made when reusing results of a coarser view and when detect
 - **Explore mode.** A full-screen view to drag and pinch, with colors that flow as the
   visible region changes. Press Alt-Enter or click the full-screen icon. It starts at the
   most zoomed-in view. When you leave, the grid shows a path of views to where you ended.
+- **Long paths of large views.** They are computed a few at a time, the most zoomed-in first,
+  because each can need 900 MB on the GPU. That memory is released as soon as a view is done.
 - **Smooth colors** without bands, with the **S** key.
 - **Pixels appear in the order of their iterations.** **P** replays it, **[** and **]** change the speed.
 - A zoomed view grows out of the part that was clicked.

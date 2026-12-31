@@ -1362,6 +1362,11 @@ class CycleStore {
   }
 }
 
+// A color [r, g, b] as one opaque pixel of an ImageData
+function packColor([r, g, b]) {
+  return (0xff000000 | b << 16 | g << 8 | r) >>> 0;
+}
+
 class View {
   constructor(k, size, re, im, config, id, grid = null) {
     this.k = k;
@@ -1622,27 +1627,23 @@ class View {
     const { dimsWidth, dimsHeight } = this.config;
     const nn = this.nn;
     const imageData = ctx.createImageData(dimsWidth, dimsHeight);
-    const data = imageData.data;
-
-    // Parse unknownColor to RGBA (for nn === 0)
-    const unknownRGBA = unknownColor === 'transparent' ? [0, 0, 0, 0] : [0, 0, 0, 255];
-    const blackRGBA = [0, 0, 0, 255];
+    const colors = new Uint32Array(imageData.data.buffer);
+    const black = packColor([0, 0, 0]);
+    const unknown = unknownColor === 'transparent' ? 0 : black;
+    const known = new Map();  // Iterations -> color. The same for all pixels, unless smooth
 
     for (let i = 0; i < nn.length; i++) {
       const iter = nn[i];
-      let rgba;
-      if (iter === 0) {
-        rgba = unknownRGBA;
-      } else if (iter < 0) {
-        rgba = blackRGBA;
-      } else {
-        rgba = this.escapedColor(i, colorview);
+      if (iter <= 0) {
+        colors[i] = iter < 0 ? black : unknown;
+        continue;
       }
-      const idx = i * 4;
-      data[idx] = rgba[0];
-      data[idx + 1] = rgba[1];
-      data[idx + 2] = rgba[2];
-      data[idx + 3] = rgba[3];
+      let color = this.fractions ? undefined : known.get(iter);
+      if (color === undefined) {
+        color = packColor(this.escapedColor(i, colorview));
+        known.set(iter, color);
+      }
+      colors[i] = color;
     }
 
     // Use offscreen canvas + drawImage to respect alpha blending
@@ -1819,13 +1820,12 @@ class View {
       this.newPixels = { canvas, context, image, colors: new Uint32Array(image.data.buffer) };
     }
     const { canvas, context, image, colors } = this.newPixels;
-    const pack = ([r, g, b]) => (0xff000000 | b << 16 | g << 8 | r) >>> 0;
-    const black = pack([0, 0, 0]);
+    const black = packColor([0, 0, 0]);
     let first = dimsWidth * dimsHeight, last = -1;
     for (const { nn, vv } of changeList) {
-      let color = nn.length && pack(this.escapedColor(nn[0]));  // The same for all, unless smooth
+      let color = nn.length && packColor(this.escapedColor(nn[0]));  // The same for all, unless smooth
       for (const index of nn) {
-        if (this.fractions) color = pack(this.escapedColor(index));
+        if (this.fractions) color = packColor(this.escapedColor(index));
         colors[index] = color;
         if (index < first) first = index;
         if (index > last) last = index;
@@ -2214,7 +2214,7 @@ class Grid {
   }
 
   updateHiddenViews() {
-    this.scheduler.setHiddenBoards(this.getHiddenViews());
+    this.scheduler.updateHidden();
   }
 
   updateViewFromWorkerResult(k, data, workerIndex) {
@@ -5216,8 +5216,15 @@ class ExploreMode {
 
 // Distributes computation work across web workers and balances load.
 class Scheduler {
+  // Boards wait while the ones being computed have this many pixels. A pixel can take 180
+  // bytes on the GPU, so a long path of large views would need more memory than there is.
+  static MAX_PIXELS = 10e6;
+  static FEW = 0.001;  // Of the pixels of a view, see updateResting()
+
   constructor(grid) {
     this.grid = grid;
+    this.paused = [];           // Indices of hidden and resting boards
+    this.waiting = new Map();   // The boards at index k that wait: k -> what startBoard() needs
     this.workers = [];
     this.boardEfforts = new Map();
     this.boardIds = new Map();  // Track board ID at each index k
@@ -5261,7 +5268,7 @@ class Scheduler {
       // Initialize new worker with current hidden boards state
       worker.postMessage({
         type: 'setHiddenBoards',
-        data: { hiddenBoards: this.grid.getHiddenViews() }
+        data: { hiddenBoards: this.paused }
       });
 
       return true;
@@ -5289,7 +5296,50 @@ class Scheduler {
            '// <\/script>\n';
   }
 
-  assignBoardToWorker(k, size, reQD, imQD, config, id, inheritedData = null) {
+  assignBoardToWorker(k, ...board) {
+    this.waiting.set(k, board);
+    this.boardIds.set(k, board[4]);  // Track which board ID is at this index
+    this.startWaiting();
+  }
+
+  // Start boards while there is room for them, the most zoomed-in ones first.
+  startWaiting() {
+    const hidden = this.grid.getHiddenViews();
+    const candidates = [...this.waiting.keys()].filter(k => !hidden.includes(k)).sort((a, b) => a - b);
+    while (candidates.length > 0 && this.pixelsInProgress(hidden) < Scheduler.MAX_PIXELS) {
+      const k = candidates.pop();
+      const board = this.waiting.get(k);
+      this.waiting.delete(k);
+      this.startBoard(k, ...board);
+    }
+  }
+
+  // The last few pixels of a view can take millions of iterations. They rest while other
+  // views have more to do, because all boards share one GPU.
+  updateResting() {
+    const hidden = this.grid.getHiddenViews();
+    const isLeft = (view, k) => view && view.un > 0 && !hidden.includes(k) && !this.waiting.has(k);
+    const left = this.grid.views.filter(isLeft);
+    const isSmall = view => view.un <= Scheduler.FEW * view.nn.length;
+    const resting = left.every(isSmall) ? [] : left.filter(isSmall).map(view => view.k);
+    const paused = [...hidden, ...resting].sort((a, b) => a - b);
+    if (`${paused}` === `${this.paused}`) return;
+    this.paused = paused;
+    this.workers.forEach(worker => {
+      worker.postMessage({ type: 'setHiddenBoards', data: { hiddenBoards: paused } });
+    });
+  }
+
+  // The size of the visible boards that are being computed. A nearly finished one does not
+  // count, because its last pixels can take very long.
+  pixelsInProgress(hidden) {
+    return this.grid.views.reduce((sum, view, k) => {
+      const busy = view && !this.waiting.has(k) && !hidden.includes(k) && view.un > 0.05 * view.nn.length;
+      return busy ? sum + view.nn.length : sum;
+    }, 0);
+  }
+
+  startBoard(k, size, reQD, imQD, config, id, inheritedData = null) {
     let [workerNumber, minLoad] = this.findLeastLoadedWorker();
     if (workerNumber == -1 || (minLoad > 0 && this.workers.length < this.workerCount)) {
       if (this.addWorker()) {
@@ -5301,7 +5351,6 @@ class Scheduler {
     // Deep zoom uses QD boards which are ~17% slower (effort=117 vs 100)
     const estimatedWork = config.dimsArea * ((size / config.dimsWidth < 1e-15) ? 117 : 100);
     this.boardEfforts.set(k, estimatedWork);
-    this.boardIds.set(k, id);  // Track which board ID is at this index
     this.assignments[k] = workerNumber;
 
     // Ensure QD coordinates are properly formatted
@@ -5359,6 +5408,7 @@ class Scheduler {
       return;
     }
 
+    this.waiting.delete(k);
     this.boardEfforts.set(k, 0);
     this.boardIds.delete(k);
     this.workers.forEach(worker => {
@@ -5378,13 +5428,10 @@ class Scheduler {
     });
   }
 
-  setHiddenBoards(hiddenBoards) {
-    this.workers.forEach(worker => {
-      worker.postMessage({
-        type: 'setHiddenBoards',
-        data: { hiddenBoards }
-      });
-    });
+  // Views were hidden or shown
+  updateHidden() {
+    this.startWaiting();
+    this.updateResting();
   }
 
   // Debug method: check for orphan boards (boards without matching views).
@@ -5432,6 +5479,8 @@ class Scheduler {
         // fallthrough
       case 'update':
         if ('boardEffort' in data) { this.boardEfforts.set(data.k, data.boardEffort); }
+        this.startWaiting();
+        this.updateResting();
         this.checkAndBalance(); // Check if we need to balance the load
         explorer.checkAllViewsComplete();
         break;
@@ -6349,6 +6398,9 @@ class Board {
   // Derived scalar property
   get pixelSize() { return this.size / this.config.dimsWidth; }
 
+  // The board is no longer used. Boards on the GPU give back its memory.
+  release() {}
+
   async serialize() {
     return {
       type: this.constructor.name,
@@ -6776,6 +6828,15 @@ class AttractionTracker {
   }
 }
 
+// The finished pixels of a board that moves to another worker. Typed arrays, because
+// millions of pixels are too much for plain ones.
+function finishedPixels(nn) {
+  const completedIndexes = new Int32Array(nn.length - nn.reduce((n, x) => n + (x === 0), 0));
+  let next = 0;
+  nn.forEach((n, index) => { if (n !== 0) completedIndexes[next++] = index; });
+  return { completedIndexes, completedNn: completedIndexes.map(index => nn[index]) };
+}
+
 // The pairs of values that belong to some pixels
 function pairsAt(values, pixels) {
   const pairs = new Float64Array(pixels.length * 2);
@@ -6857,21 +6918,11 @@ class CpuBoard extends Board {
   }
 
   async serialize() {
-    // Build sparse nn array for completed pixels (non-zero nn values)
-    const completedIndexes = [];
-    const completedNn = [];
-    for (let i = 0; i < this.nn.length; i++) {
-      if (this.nn[i] !== 0) {
-        completedIndexes.push(i);
-        completedNn.push(this.nn[i]);
-      }
-    }
     return {
       ...(await super.serialize()),
       ss: this.ss,
       zz: pairsAt(this.zz, this.ss),
-      completedIndexes,
-      completedNn,
+      ...finishedPixels(this.nn),
     }
   }
 
@@ -7106,15 +7157,6 @@ class QDCpuBoard extends Board {
   }
 
   async serialize() {
-    // Build sparse nn array for completed pixels (non-zero nn values)
-    const completedIndexes = [];
-    const completedNn = [];
-    for (let i = 0; i < this.nn.length; i++) {
-      if (this.nn[i] !== 0) {
-        completedIndexes.push(i);
-        completedNn.push(this.nn[i]);
-      }
-    }
     return {
       ...(await super.serialize()),
       ss: this.ss,
@@ -7123,8 +7165,7 @@ class QDCpuBoard extends Board {
         return [this.zz[i8], this.zz[i8+1], this.zz[i8+2], this.zz[i8+3],
                 this.zz[i8+4], this.zz[i8+5], this.zz[i8+6], this.zz[i8+7]];
       }),
-      completedIndexes,
-      completedNn,
+      ...finishedPixels(this.nn),
     }
   }
 
@@ -8097,15 +8138,6 @@ class CpuZhuoranBaseBoard extends Board {
   }
 
   async serialize() {
-    // Build sparse nn array for completed pixels (non-zero nn values)
-    const completedIndexes = [];
-    const completedNn = [];
-    for (let i = 0; i < this.nn.length; i++) {
-      if (this.nn[i] !== 0) {
-        completedIndexes.push(i);
-        completedNn.push(this.nn[i]);
-      }
-    }
     return {
       ...(await super.serialize()),
       // Per-pixel state (sparse - only for active pixels)
@@ -8118,8 +8150,7 @@ class CpuZhuoranBaseBoard extends Board {
       refIterations: this.refIterations,
       maxRefIter: this.maxRefIter,
       // Completed pixels
-      completedIndexes,
-      completedNn,
+      ...finishedPixels(this.nn),
     };
   }
 
@@ -8443,6 +8474,7 @@ class GpuBaseBoard extends Board {
       }
 
       this.device = await adapter.requestDevice({
+        requiredFeatures: ['timestamp-query'].filter(name => adapter.features.has(name)),
         requiredLimits: Object.keys(requiredLimits).length > 0 ? requiredLimits : undefined
       });
       if (!this.device) {
@@ -8505,6 +8537,15 @@ class GpuBaseBoard extends Board {
     } finally {
       this.computePromise = null;
     }
+  }
+
+  // Give back the memory on the GPU when the board is no longer used. The garbage collector
+  // would do it much later, because it does not know how large that memory is.
+  async release() {
+    await this.ensureGPUReady();
+    await this.computePromise;
+    if (this.hasPendingResults && !this.gpuLost) await this.flushPendingResults();
+    this.device?.destroy();
   }
 
   async readBuffer(buffer, TypedArrayConstructor) {
@@ -8962,11 +9003,46 @@ class GpuBaseBoard extends Board {
     return this.batchesToReadback.length > 0 ? Math.min(size, BatchSizer.FIRST) : size;
   }
 
-  // The time includes waiting for the batch before, so it is never too low.
-  async timeBatch(done, iterations) {
+  // Until `done`, a batch can also wait for those of other boards, which share the GPU.
+  // Its own time is known only if the GPU measures it. A batch that was skipped takes no
+  // time, which says nothing about its size.
+  async timeBatch(done, iterations, timestamps) {
     const startTime = performance.now();
     await done;
-    this.batchSizer.record(iterations, performance.now() - startTime);
+    const elapsed = performance.now() - startTime;
+    const measured = timestamps ? await this.readTimestamps(timestamps) : 0;
+    this.batchSizer.record(iterations, measured > 0.05 ? measured : elapsed);
+  }
+
+  // For beginComputePass(): when the pass starts and ends, or undefined without support
+  timestampWrites() {
+    if (!this.device.features.has('timestamp-query')) return undefined;
+    this.querySet ??= this.device.createQuerySet({ type: 'timestamp', count: 2 });
+    return { querySet: this.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 };
+  }
+
+  // Copy the times of the pass to a new buffer, for timeBatch()
+  queueTimestamps(commandEncoder) {
+    if (!this.querySet) return null;
+    this.buffers.times ??= this.device.createBuffer({
+      size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC, label: 'Times' });
+    const copy = this.device.createBuffer({
+      size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ, label: 'Times staging' });
+    commandEncoder.resolveQuerySet(this.querySet, 0, 2, this.buffers.times, 0);
+    commandEncoder.copyBufferToBuffer(this.buffers.times, 0, copy, 0, 16);
+    return copy;
+  }
+
+  // Milliseconds from the start to the end of the pass, or 0 if the board was released
+  async readTimestamps(buffer) {
+    try {
+      await buffer.mapAsync(GPUMapMode.READ);
+    } catch (e) {
+      return 0;
+    }
+    const [start, end] = new BigUint64Array(buffer.getMappedRange());
+    buffer.destroy();
+    return Number(end - start) / 1e6;
   }
 
   // Tell the GPU to stop computing these pixels.
@@ -9903,7 +9979,8 @@ class GpuBoard extends GpuBaseBoard {
       this.queueGuardPass(commandEncoder, bufferIndex);
 
       // Compute pass: iterate pixels (will skip if lock not acquired)
-      const passEncoder = commandEncoder.beginComputePass({ label: 'GpuBoard pass' });
+      const passEncoder = commandEncoder.beginComputePass({
+        label: 'GpuBoard pass', timestampWrites: this.timestampWrites() });
       passEncoder.setPipeline(this.pipeline);
       passEncoder.setBindGroup(0, this.bindGroup);
       passEncoder.dispatchWorkgroups(workgroupsX, workgroupsY);
@@ -9914,10 +9991,11 @@ class GpuBoard extends GpuBaseBoard {
       // Staging shader releases the lock after copying
       this.queueResultsReadback(commandEncoder, bufferIndex);
 
+      const timestamps = this.queueTimestamps(commandEncoder);
       this.device.queue.submit([commandEncoder.finish()]);
       this.baseIt += iterationsPerBatch;
       const currentPromise = this.device.queue.onSubmittedWorkDone();
-      this.timeBatch(currentPromise, iterationsPerBatch);
+      this.timeBatch(currentPromise, iterationsPerBatch, timestamps);
       // GPU is now computing in parallel!
 
       // STEP 3: Process pending results from PREVIOUS batch (overlaps with GPU work)
@@ -9958,22 +10036,11 @@ class GpuBoard extends GpuBaseBoard {
     await this.ensureGPUReady();
     const gpuPixelData = await this.readCompactedPixelBuffer();
 
-    // Build sparse nn array for completed pixels
-    const completedIndexes = [];
-    const completedNn = [];
-    for (let i = 0; i < this.nn.length; i++) {
-      if (this.nn[i] !== 0) {
-        completedIndexes.push(i);
-        completedNn.push(this.nn[i]);
-      }
-    }
-
     return {
       ...(await super.serialize()),
-      gpuPixelData: gpuPixelData ? Array.from(new Uint8Array(gpuPixelData)) : null,
+      gpuPixelData: gpuPixelData ? new Uint8Array(gpuPixelData) : null,
       effort: this.effort,
-      completedIndexes,
-      completedNn,
+      ...finishedPixels(this.nn),
       // Compaction state (orig_index is embedded in pixel data, no separate mapping needed)
       activeCount: this.activeCount,
       deadSinceCompaction: this.deadSinceCompaction,
@@ -12264,19 +12331,10 @@ class GlPerturbationBaseBoard extends Board {
 
   async serialize() {
     const base = await super.serialize();
-    const completedIndexes = [];
-    const completedNn = [];
-    for (let i = 0; i < this.nn.length; i++) {
-      if (this.nn[i] !== 0) {
-        completedIndexes.push(i);
-        completedNn.push(this.nn[i]);
-      }
-    }
     return {
       ...base,
       reported: Array.from(this.reported),
-      completedIndexes,
-      completedNn,
+      ...finishedPixels(this.nn),
       cMinRe: this.cMinRe,
       cMinIm: this.cMinIm,
       cMaxRe: this.cMaxRe,
@@ -14187,7 +14245,8 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     this.queueGuardPass(commandEncoder, bufferIndex);
 
     // Compute pass: iterate pixels (will skip if lock not acquired)
-    const passEncoder = commandEncoder.beginComputePass({ label: 'Perturbation pass' });
+    const passEncoder = commandEncoder.beginComputePass({
+      label: 'Perturbation pass', timestampWrites: this.timestampWrites() });
     passEncoder.setPipeline(this.pipeline);
     passEncoder.setBindGroup(0, this.bindGroup);
     passEncoder.dispatchWorkgroups(workgroupsX, workgroupsY);
@@ -14197,11 +14256,12 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     // Staging shader releases the lock after copying
     this.queueResultsReadback(commandEncoder, bufferIndex);
 
+    const timestamps = this.queueTimestamps(commandEncoder);
     const gpuStartTime = performance.now();
     this.device.queue.submit([commandEncoder.finish()]);
     this.baseIt += iterationsPerBatch;
     const currentPromise = this.device.queue.onSubmittedWorkDone();
-    this.timeBatch(currentPromise, iterationsPerBatch);
+    this.timeBatch(currentPromise, iterationsPerBatch, timestamps);
     // GPU is now computing in parallel!
 
     // ================================================================
@@ -14266,20 +14326,9 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     // Read GPU pixel buffer
     const gpuPixelData = await this.readPixelBuffer();
 
-    // Build sparse nn array for completed pixels
-    const completedIndexes = [];
-    const completedNn = [];
-    for (let i = 0; i < this.nn.length; i++) {
-      if (this.nn[i] !== 0) {
-        completedIndexes.push(i);
-        completedNn.push(this.nn[i]);
-      }
-    }
-
     return {
       ...(await super.serialize()),
-      // GPU pixel buffer as array (for JSON serialization)
-      gpuPixelData: gpuPixelData ? Array.from(new Uint8Array(gpuPixelData)) : null,
+      gpuPixelData: gpuPixelData ? new Uint8Array(gpuPixelData) : null,
       // DD reference orbit state
       refOrbit: this.refOrbit,
       refC: this.refC,
@@ -14288,8 +14337,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       refOrbitLoop: this.refOrbitLoop,
       // Board state
       effort: this.effort,
-      completedIndexes,
-      completedNn,
+      ...finishedPixels(this.nn),
       activeCount: this.activeCount,
       deadSinceCompaction: this.deadSinceCompaction,
       wastedBandwidth: this.wastedBandwidth,
@@ -15232,8 +15280,8 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       this.queueGuardPass(commandEncoder, bufferIndex);
 
       // Compute pass: iterate pixels (will skip if lock not acquired)
-      const passEncoder = commandEncoder.beginComputePass(
-        { label: 'Adaptive perturbation pass' });
+      const passEncoder = commandEncoder.beginComputePass({
+        label: 'Adaptive perturbation pass', timestampWrites: this.timestampWrites() });
       passEncoder.setPipeline(this.pipeline);
       passEncoder.setBindGroup(0, this.bindGroup);
       passEncoder.dispatchWorkgroups(workgroupsX, workgroupsY);
@@ -15243,11 +15291,12 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       // Staging shader releases the lock after copying
       this.queueResultsReadback(commandEncoder, bufferIndex);
 
+      const timestamps = this.queueTimestamps(commandEncoder);
       const gpuStartTime = performance.now();
       this.device.queue.submit([commandEncoder.finish()]);
       this.baseIt += iterationsPerBatch;
       const currentPromise = this.device.queue.onSubmittedWorkDone();
-      this.timeBatch(currentPromise, iterationsPerBatch);
+      this.timeBatch(currentPromise, iterationsPerBatch, timestamps);
       // GPU is now computing in parallel!
 
       // ================================================================
@@ -15313,20 +15362,9 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     // Read GPU pixel buffer
     const gpuPixelData = await this.readPixelBuffer();
 
-    // Build sparse nn array for completed pixels
-    const completedIndexes = [];
-    const completedNn = [];
-    for (let i = 0; i < this.nn.length; i++) {
-      if (this.nn[i] !== 0) {
-        completedIndexes.push(i);
-        completedNn.push(this.nn[i]);
-      }
-    }
-
     return {
       ...(await super.serialize()),
-      // GPU pixel buffer as array (for JSON serialization)
-      gpuPixelData: gpuPixelData ? Array.from(new Uint8Array(gpuPixelData)) : null,
+      gpuPixelData: gpuPixelData ? new Uint8Array(gpuPixelData) : null,
       // QD reference orbit state
       qdRefOrbit: this.qdRefOrbit,
       refC_qd: this.refC_qd,
@@ -15337,8 +15375,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       initialScale: this.initialScale,
       // Board state
       effort: this.effort,
-      completedIndexes,
-      completedNn,
+      ...finishedPixels(this.nn),
       activeCount: this.activeCount,
       deadSinceCompaction: this.deadSinceCompaction,
       wastedBandwidth: this.wastedBandwidth,
@@ -15678,6 +15715,7 @@ class FractalWorker {
 
         // Construct the board instance with optional inherited data
         let board = new BoardClass(data.k, size, data.reQD, data.imQD, data.config, data.id, data.inheritedData);
+        this.boards.get(data.k)?.release();
         this.boards.set(data.k, board);
 
         // Log inheritance stats if debug=inherit is set
@@ -15739,6 +15777,7 @@ class FractalWorker {
         });
         break;
       case 'removeBoard':
+        this.boards.get(data.k)?.release();
         this.boards.delete(data.k);
         break;
       case 'setFocusedBoard':
@@ -15756,6 +15795,7 @@ class FractalWorker {
             board.compact();
             const serializedBoard = await board.serialize();
             transferredBoards.push(serializedBoard);
+            board.release();
           }
         }
         // Send the serialized boards back to the scheduler
@@ -15970,6 +16010,7 @@ class FractalWorker {
         // Delete the board when done, unless a new one took its place in the meantime.
         if (!board.unfinished() && this.boards.get(board.k) === board) {
           this.boards.delete(board.k);
+          board.release();
         }
       }
     } else {
