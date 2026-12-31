@@ -2797,6 +2797,8 @@ class Grid {
 
 // Draws zoom preview rectangles and handles zoom factor UI.
 class ZoomManager {
+  static GROW_MS = 280;  // Time for a new view to grow to its full size
+
   constructor(config, grid) {
     this.config = config;
     this.grid = grid;
@@ -2868,7 +2870,6 @@ class ZoomManager {
   zoomInAtCurrentPosition(hideCurrent) {
     let k = this.grid.views.length - 1;
     if (this.grid.views[k].uninteresting()) { return; }
-    let osize = this.grid.views[k].size;
     let oreQD = this.grid.views[k].re;
     let oimQD = this.grid.views[k].im;
     let rre = Config.CENTER_COORDINATE;
@@ -2882,38 +2883,7 @@ class ZoomManager {
         Config.CENTER_COORDINATE
       ));
     }
-    this.showZoomRect(k, rre, 0.5, this.config.zoomfactor);
-    let nsize = osize / this.config.zoomfactor;
-
-    // Stage 1: Create DOM and scroll immediately
-    // Pass nsize to makecanvas so the zoom label shows correct scientific notation
-    this.grid.makecanvas(k + 1, [nsize, null, null]);
-    if (hideCurrent) {
-      this.grid.canvas(k).parentElement.style.display = 'none';
-      this.updateZoomRectangles();
-      this.grid.updateHiddenViews();
-    }
-    this.grid.canvas(k + 1).parentElement.className = 'hidemarks';
-    const canvas = this.grid.canvas(k + 1);
-    canvas.parentElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
-
-    // Force browser to render stage 1 before continuing
-    canvas.offsetHeight; // Trigger reflow
-
-    // Stage 2: Create view structure
-    setTimeout(() => {
-      // Pass QD coordinates directly to preserve full precision at deep zoom
-      let newView = this.grid.makeView(
-        k + 1, nsize, oreQD, oimQD, true
-      );
-      this.grid.notifyurl();
-
-      // Stage 3: Draw and start computation
-      setTimeout(() => {
-        newView.draw(canvas.getContext('2d'));
-        this.grid.startViewComputation(k + 1);
-      }, 0);
-    }, 0);
+    this.openZoomedView(k, rre, 0.5, oreQD, oimQD, hideCurrent);
   }
 
   cellclick(k, m, hideCurrent) {
@@ -2932,49 +2902,85 @@ class ZoomManager {
     let cy = (m - cx) / this.config.dimsWidth;
     const rectX = cx / this.config.dimsWidth;
     const rectY = cy / this.config.dimsHeight;
-    this.showZoomRect(k, rectX, rectY, this.config.zoomfactor);
     this.grid.truncateviews(k + 1);
     // Update hidden views after truncating - this clears any stale hidden board indices
     // that no longer exist, preventing them from blocking new boards at those indices
     this.grid.updateHiddenViews();
-    let nsize = osize / this.config.zoomfactor;
     // Compute fractional offsets from center (both as simple fractions)
     const offsetX = (cx / this.config.dimsWidth) - 0.5;
     const offsetY = 0.5 - rectY;
     // Scale offsets by size to preserve accuracy at deep zoom (toQDScale handles conversion)
     const nreQD = toQDAdd(ore, toQDScale(osize, offsetX));
     const nimQD = toQDAdd(oim, toQDScale(osize, offsetY / this.config.aspectRatio));
+    document.body.className = '';
+    this.openZoomedView(k, rectX, rectY, nreQD, nimQD, hideCurrent);
+  }
+
+  // Open a view after view k, for the part of it around the fractions x and y. The new
+  // view has the center re, im in quad-double precision.
+  openZoomedView(k, x, y, re, im, hideCurrent) {
+    const size = this.grid.views[k].size / this.config.zoomfactor;
+    this.showZoomRect(k, x, y, this.config.zoomfactor);
 
     // Stage 1: Create DOM and scroll immediately (instant visual feedback)
-    // Pass nsize to makecanvas so the zoom label shows correct scientific notation
-    this.grid.makecanvas(k + 1, [nsize, null, null]);
+    // Pass size to makecanvas so the zoom label shows correct scientific notation
+    this.grid.makecanvas(k + 1, [size, null, null]);
+    const zoomedPart = this.partOnPage(k, x, y);  // After the new canvas moved the others
     this.grid.updateFullscreenButton();
     if (hideCurrent) {
       this.grid.canvas(k).parentElement.style.display = 'none';
       this.updateZoomRectangles();
       this.grid.updateHiddenViews();
     }
-    this.grid.canvas(k + 1).parentElement.className = 'hidemarks';
     const canvas = this.grid.canvas(k + 1);
+    canvas.parentElement.className = 'hidemarks';
     canvas.parentElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
     // Force browser to render stage 1 before continuing
     canvas.offsetHeight; // Trigger reflow
 
     // Stage 2: Create view structure
-    // Pass QD precision coordinates to preserve full precision at deep zoom
     setTimeout(() => {
-      let newView = this.grid.makeView(k + 1, nsize, nreQD, nimQD, true);
+      const view = this.grid.makeView(k + 1, size, re, im, true);
       this.grid.showcanvas(k + 1);
       this.grid.notifyurl();
-      document.body.className = '';
 
       // Stage 3: Draw and start computation
       setTimeout(() => {
-        newView.draw(canvas.getContext('2d'));
+        view.draw(canvas.getContext('2d'));
+        this.growFrom(zoomedPart, canvas);
         this.grid.startViewComputation(k + 1);
       }, 0);
     }, 0);
+  }
+
+  // Where the part of view k that will be zoomed is on the page
+  partOnPage(k, x, y) {
+    const box = this.grid.canvas(k).getBoundingClientRect();
+    const width = box.width / this.config.zoomfactor;
+    const height = box.height / this.config.zoomfactor;
+    return {
+      left: box.left + window.scrollX + x * box.width - width / 2,
+      top: box.top + window.scrollY + y * box.height - height / 2,
+      width
+    };
+  }
+
+  // Let a new view grow out of the part that it magnifies. This only moves its picture, so
+  // it does not delay the computation.
+  growFrom(part, canvas) {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const box = canvas.getBoundingClientRect();
+    const right = part.left - box.left - window.scrollX;
+    const down = part.top - box.top - window.scrollY;
+    const { style } = canvas.parentElement;
+    style.zIndex = 5;  // Above the view that it grows out of
+    canvas.animate([
+      { transformOrigin: '0 0',
+        transform: `translate(${right}px, ${down}px) scale(${part.width / box.width})` },
+      { transformOrigin: '0 0', transform: 'none' }
+    ], { duration: ZoomManager.GROW_MS, easing: 'cubic-bezier(0.3, 0, 0.2, 1)' })
+      .onfinish = () => { style.zIndex = ''; };
   }
 
   centerViews(includeFirst) {

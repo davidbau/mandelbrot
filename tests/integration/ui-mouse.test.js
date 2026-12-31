@@ -56,6 +56,33 @@ describe('Mouse UI Tests', () => {
       expect(sizes[1]).toBeLessThan(sizes[0]);
     }, TEST_TIMEOUT);
 
+    test('The new view grows out of the part that was clicked, unless motion is reduced', async () => {
+      await page.waitForFunction(() => explorer.grid.views[0]?.un === 0);
+      await page.evaluate(() => {
+        window.animations = [];
+        const animate = Element.prototype.animate;
+        Element.prototype.animate = function(...args) {
+          const animation = animate.apply(this, args);
+          animation.pause();  // At its first frame
+          window.animations.push(animation);
+          return animation;
+        };
+      });
+      await page.click('#b_0 canvas', { position: { x: 100, y: 120 } });
+      await page.waitForFunction(() => window.animations.length === 1);
+      const [start, rectangle] = await page.evaluate(() =>
+        ['#b_1 canvas', '#b_0 .rect'].map(selector => {
+          const { left, top, width } = document.querySelector(selector).getBoundingClientRect();
+          return [left, top, width];
+        }));
+      start.forEach((x, i) => expect(Math.abs(x - rectangle[i])).toBeLessThan(3));
+
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.click('#b_0 canvas', { position: { x: 60, y: 60 } });
+      await page.waitForFunction(() => explorer.grid.views[1]?.un === 0);
+      expect(await page.evaluate(() => window.animations.length)).toBe(1);
+    }, TEST_TIMEOUT);
+
     test('Click X button should delete view', async () => {
       await waitForViewReady(page);
       // Wait for no update before clicking to create second view
