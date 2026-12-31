@@ -8323,7 +8323,10 @@ class GpuBaseBoard extends Board {
     this.effort = 20;  // Default for GPU boards, overridden by subclasses
     this.minBatchIters = 17;  // GPU boards need minimum iterations per batch to amortize overhead
     this.batchSizer = new BatchSizer();
-    this.maxBatchIters = 1 << 20;
+    // While iterations can be skipped, batches are quick at any size, and BatchSizer keeps
+    // growing them. The next one may not skip. At a million iterations, that took 0.5 s for a
+    // single pixel, and other views had to wait for the GPU.
+    this.maxBatchIters = 1 << 16;
 
     // Initialize batch tracking state (will be fully setup in initResultsReadback)
     // This ensures batchesToReadback is defined for precomputed points processed before GPU init.
