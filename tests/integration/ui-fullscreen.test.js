@@ -74,7 +74,7 @@ describe('Fullscreen Mode Tests', () => {
     expect(hasMethod).toBe(true);
   }, TEST_TIMEOUT);
 
-  test('Enter/Escape keys should toggle fullscreen and save/restore grid settings', async () => {
+  test('toggleFullscreen and Escape should save/restore grid settings', async () => {
     // Wait for no update in progress before keypress
     await page.waitForFunction(() => !window.explorer.grid.currentUpdateProcess, { timeout: 10000 });
 
@@ -84,8 +84,8 @@ describe('Fullscreen Mode Tests', () => {
     }));
     expect(initialState.fullscreen).toBe(false);
 
-    // Press Enter to enter fullscreen
-    await page.keyboard.press('Enter');
+    // Enter fullscreen
+    await page.evaluate(() => window.explorer.toggleFullscreen());
     await page.waitForFunction(
       () => document.fullscreenElement !== null,
       { timeout: 2000 }
@@ -158,7 +158,7 @@ describe('Fullscreen Mode Tests', () => {
     });
 
     // Enter fullscreen
-    await page.keyboard.press('Enter');
+    await page.evaluate(() => window.explorer.toggleFullscreen());
     await page.waitForFunction(
       () => document.fullscreenElement !== null,
       { timeout: 2000 }

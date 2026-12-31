@@ -38,7 +38,7 @@ A pixel should be black only when it is proven to be inside the set.
 
 10. **Explore mode.** A full-screen mode with drag to pan and wheel or pinch to
     zoom. It is an alternative to click-to-zoom, not a replacement. Enter it with
-    Alt-Enter, a link in the help text, or a URL argument. Colors adapt smoothly
+    the Enter key, the full-screen icon, a link in the help text, or a URL argument. Colors adapt smoothly
     as the visible extent changes, as they do in movies.
 11. **Animated zoom.** Clicking animates the chosen region into its new view.
 12. **Band-free color.** Existing palettes stay as they are. Smooth coloring is

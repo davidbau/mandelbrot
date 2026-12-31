@@ -26,12 +26,21 @@ describe('Explore mode', () => {
   }, null, { timeout: 30000 });
   const hasWebGPU = () => page.evaluate(async () => !!(await navigator.gpu?.requestAdapter()));
 
-  test('Alt-Enter, the help link and the URL argument start it, and Escape ends it', async () => {
+  test('Enter, the help link and the URL argument start it, and Escape ends it', async () => {
     await open('c=-0.5+0i');
     expect(await active()).toBe(false);
-    await page.keyboard.press('Alt+Enter');
+    for (const key of ['Enter', 'Alt+Enter', 'Meta+Enter']) {
+      await page.keyboard.press(key);
+      expect(await active()).toBe(true);
+      await page.keyboard.press('Escape');
+      expect(await active()).toBe(false);
+    }
+    // Holding the key down does not leave it again
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
     expect(await active()).toBe(true);
-    await page.keyboard.press('Escape');
+    await page.keyboard.up('Enter');
+    await page.keyboard.press('Enter');
     expect(await active()).toBe(false);
     expect(await page.$('#explore')).toBeNull();
 
@@ -57,21 +66,6 @@ describe('Explore mode', () => {
     expect(await active()).toBe(true);
     const region = await page.evaluate(() => explorer.exploreMode.region);
     expect(region).toEqual(smallest);
-  }, TEST_TIMEOUT);
-
-  test('without WebGPU, the full-screen icon shows the grid in full screen', async () => {
-    await page.addInitScript(() => {
-      Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined });
-    });
-    await open('c=-0.5+0i');
-    const target = await page.evaluate(() => {
-      let element = null;
-      Element.prototype.requestFullscreen = async function () { element = this.tagName; };
-      document.getElementById('fullscreen-button').click();
-      return element;
-    });
-    expect(target).toBe('HTML');
-    expect(await active()).toBe(false);
   }, TEST_TIMEOUT);
 
   test('it says so when WebGPU is not available', async () => {
