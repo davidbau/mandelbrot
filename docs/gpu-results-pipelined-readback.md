@@ -2,7 +2,7 @@
 
 ## Summary
 Replace per-batch full-buffer readback with a simple queue in GPU memory and a
-fixed-size (1%) readback chunk each batch. The CPU reads the queue over time and
+fixed-size readback chunk each batch. The CPU reads the queue over time and
 catches up if it falls behind. A small header at the start of the readback
 buffer carries current GPU state.
 
@@ -69,7 +69,7 @@ extension can continue while GPU work runs.
 
 ## Synchronization Notes
 - All commands are submitted on a single queue.
-- Mapping staging buffers is the only sync point; keep them small (1% chunk).
+- Mapping staging buffers is the only sync point; keep them small (an eighth of the pixels, at most 32768).
 - No “counter read then data read” round-trip. The header is included in every
   fixed-size readback.
 

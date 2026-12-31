@@ -93,7 +93,7 @@ Results are saved to `tests/benchmark-results/` as JSONL for accumulation across
 
 ## Effort Values
 
-The `effort` property determines batch sizing:
+The `effort` property determines batch sizing for the CPU boards, and the first estimate for the GPU boards. After that, GPU boards use measured time (see [Computation](COMPUTATION.md#dynamic-batch-size-tuning)):
 
 ```javascript
 const workThreshold = batchTimeMs * 10000;  // 100ms → 1M work units

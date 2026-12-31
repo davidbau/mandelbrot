@@ -198,7 +198,7 @@ uniform vec2 u_cMin, u_cMax;
 uniform int u_iterations;
 uniform float u_escapeRadius;
 uniform int u_exponent;
-uniform float u_epsilon, u_epsilon2;
+uniform float u_nearCheckpoint;  // Distance that suggests a cycle
 uniform int u_startIter;
 uniform int u_fibPrev, u_fibCurr;
 
@@ -253,12 +253,9 @@ void main() {
         fibPrev = fibCurr; fibCurr = nextFib;
       } else {
         float dist = abs(zr - cp_zr) + abs(zi - cp_zi);
-        if (dist <= u_epsilon2) {
-          if (period == 0.0) period = iter;
-          if (dist <= u_epsilon) {
-            status = 2.0;  // Converged
-            break;
-          }
+        if (dist <= u_nearCheckpoint) {
+          // Finished only if this proves that the orbit is attracted to a cycle. The real
+          // code keeps two derivatives for that in a third texture. See ALGORITHMS.md.
         }
       }
     }
@@ -268,6 +265,12 @@ void main() {
   outCheckpoint = vec4(cp_zr, cp_zi, period, status);
 }
 ```
+
+### Waiting for the GPU
+
+WebGL accepts any number of draw calls without telling how far the GPU is. So after each batch, the board waits for a fence (`waitForPendingReadback`) before it starts another. Without this, seconds of work can pile up, and the operating system resets the GPU.
+
+A lost context ignores commands silently. Each batch therefore writes its number (`u_batch`), and the board checks that it comes back. If not, the worker continues on the CPU.
 
 ### Framebuffer Setup
 

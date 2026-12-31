@@ -209,17 +209,11 @@ How much is inherited depends on the view: from everything inside a large compon
 to very little in a chaotic region. Results are packed into typed arrays, whose buffers
 are transferred to the worker without copying.
 
-### Microbenchmark Helper
-
-`tests/debug-inheritance-timing.js` measures `computeInheritance` via `page.evaluate`
-for a couple of fixed points. Edit the script if you need different inputs.
-
 ### Memory Efficiency
 
 The sparse TypedArray format is efficient:
 - Only inherited pixels are stored (not full arrays)
 - TypedArrays reduce GC pressure vs objects
-- At 5x zoom with 70% inheritance: ~70% reduction in compute work
 
 ## Summary
 

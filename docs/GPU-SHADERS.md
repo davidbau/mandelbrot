@@ -142,9 +142,9 @@ The explorer has three GPU implementations, selected based on zoom depth:
 
 | Board | Pixel Size | Precision | Buffer Layout | Use Case |
 |-------|------------|-----------|---------------|----------|
-| **GpuBoard** | > 1e-5 | float32 | 3 bindings (36 bytes/pixel) | Shallow zoom (up to ~10^3×) |
-| **GpuZhuoranBoard** | 1e-30 to 1e-5 | float32 perturbation<br/>DD reference orbit | 3 bindings (56 bytes/pixel) | Deep zoom (10^3× to 10^30×) |
-| **GpuAdaptiveBoard** | < 1e-30 | float32 perturbation<br/>QD reference orbit<br/>Per-pixel scaling | 3 bindings (60 bytes/pixel) | Ultra-deep zoom (10^30×+) |
+| **GpuBoard** | > 1e-5 | float32 | 4 bindings (52 bytes/pixel) | Shallow zoom (up to ~10^3×) |
+| **GpuZhuoranBoard** | 1e-30 to 1e-5 | float32 perturbation<br/>DD reference orbit | 6 bindings (80 bytes/pixel) | Deep zoom (10^3× to 10^30×) |
+| **GpuAdaptiveBoard** | < 1e-30 | float32 perturbation<br/>QD reference orbit<br/>Per-pixel scaling | 6 bindings (84 bytes/pixel) | Ultra-deep zoom (10^30×+) |
 
 The threshold of 1e-5 is where float32 rounding starts to show. Neighboring pixels stay distinct down to about 1e-7, but errors grow along the orbit: at a pixel size of 1e-6, direct iteration gets about a quarter of the iteration counts wrong in a detailed view, and perturbation under 8%. At extreme depths (> 10^30), GpuAdaptiveBoard uses QD-precision references and per-pixel adaptive scaling to handle coordinates that exceed float32's exponent range.
 
@@ -164,9 +164,7 @@ struct Params {
   dims_height: u32,
   iterations_per_batch: u32,
   active_count: u32,
-  epsilon: f32,
-  epsilon2: f32,
-  exponent: u32,
+  near_checkpoint: f32,  // Distance that suggests a cycle
   // ... checkpoint parameters for cycle detection
 }
 
@@ -401,126 +399,40 @@ Detecting cycles (periodic orbits) in the perturbation context is tricky. The na
 
 The solution is "threading": a data structure that tracks which reference orbit positions are close to each other. When orbit position 5000 is near position 3000, we record a "thread" from 5000 → 3000 with the small position difference.
 
-```wgsl
-// Check convergence at checkpoint or threaded position
-if (ref_iter == ckpt_iter || ref_iter == next_threaded_ref_iter) {
-  let dz_diff_r = old_dzr - bbr;  // Difference from checkpoint
-  let dz_diff_i = old_dzi - bbi;
-  let total_diff_r = threaded_delta_re + dz_diff_r;
-  let total_diff_i = threaded_delta_im + dz_diff_i;
-  let db = max(abs(total_diff_r), abs(total_diff_i));
-
-  if (db <= epsilon) {
-    status = 2u;  // Converged!
-  }
-}
-```
+At such a position, the shader compares `z` with the checkpoint. A small distance only suggests a cycle. A pixel is finished when `judge_return` proves that the orbit is attracted to it, see [Algorithms](ALGORITHMS.md).
 
 The threading structure is computed on the CPU as the reference orbit extends, then uploaded to the GPU. It allows efficient O(1) cycle detection even when the pixel's orbit has rebased multiple times.
 
 ## Buffer Layout
 
-### GpuBoard: 3-Binding Layout (Shallow Zoom)
+The struct definitions are in the shaders in `index.html`. All three boards keep one `PixelState` per unfinished pixel, with these fields:
 
-For shallow zooms where perturbation isn't needed, GpuBoard uses a simple 3-binding layout:
+| Fields | GpuBoard | GpuZhuoranBoard | GpuAdaptiveBoard |
+|--------|:---:|:---:|:---:|
+| Position in the picture, iterations, status | ✓ | ✓ | ✓ |
+| `z`, and `z` at the checkpoint | ✓ | | |
+| `δz`, `δc`, and `δz` at the checkpoint | | ✓ | ✓ |
+| Position in the reference orbit, and of the checkpoint | | ✓ | ✓ |
+| Checkpoint iteration, tracking state, and two derivatives for the proof that a pixel is inside | ✓ | ✓ | ✓ |
+| Exponent of `δz` | | | ✓ |
+| Bytes per pixel | 52 | 80 | 84 |
 
-```wgsl
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read_write> pixels: array<PixelState>;
-@group(0) @binding(2) var<storage, read_write> active_indices: array<u32>;
-```
+The bindings are:
 
-The `PixelState` struct packs all per-pixel data:
-```wgsl
-struct PixelState {
-  iter: u32,        // Current iteration count
-  status: u32,      // 0=computing, 1=diverged, 2=converged
-  period: u32,      // Detected period (for convergence)
-  zr: f32,          // Current z real part
-  zi: f32,          // Current z imaginary part
-  ckpt_zr: f32,     // Checkpoint z real
-  ckpt_zi: f32,     // Checkpoint z imaginary
-  cr: f32,          // Pixel's c real part
-  ci: f32,          // Pixel's c imaginary part
-}
-```
+| Binding | GpuBoard | Perturbation boards |
+|:---:|---|---|
+| 0 | Parameters | Parameters |
+| 1 | Pixels | Pixels |
+| 2 | Results | Reference orbit and its threads (20 bytes per iteration) |
+| 3 | Lock | Results |
+| 4 | | Lock |
+| 5 | | Table for skipping iterations (32 bytes per block) |
 
-Total: 36 bytes per pixel (9 fields × 4 bytes).
+Finished pixels are copied to the results, which the CPU reads while the next batch runs. The lock prevents a batch from overwriting results that were not read yet, see [GPU Batch Locking](gpu-batch-locking.md).
 
-### GpuZhuoranBoard: 3-Binding Layout (Deep Zoom)
+### Skipping Iterations
 
-For deep zoom with perturbation theory, GpuZhuoranBoard uses a consolidated 3-binding layout:
-
-```wgsl
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read_write> pixels: array<PixelState>;
-@group(0) @binding(2) var<storage, read> iters: array<IterState>;
-```
-
-The `PixelState` struct (56 bytes) consolidates all per-pixel state:
-```wgsl
-struct PixelState {
-  // Integer fields (6 × u32 = 24 bytes)
-  iter: u32,                 // Total iterations completed
-  status: u32,               // 0=computing, 1=diverged, 2=converged
-  period: u32,               // Detected cycle period
-  ref_iter: u32,             // Current position in reference orbit
-  ckpt_refidx: u32,          // Checkpoint reference index
-  pending_refidx: u32,       // Lazy threading: pending ref index
-
-  // Float fields (8 × f32 = 32 bytes)
-  dzr: f32,                  // Perturbation δz real
-  dzi: f32,                  // Perturbation δz imaginary
-  bbr: f32,                  // Current checkpoint δz real
-  bbi: f32,                  // Current checkpoint δz imaginary
-  ckpt_bbr: f32,             // Original checkpoint δz real (for rebasing)
-  ckpt_bbi: f32,             // Original checkpoint δz imaginary
-  dcr: f32,                  // Perturbation δc real (c - c_ref)
-  dci: f32,                  // Perturbation δc imaginary
-}
-```
-
-The `IterState` struct (20 bytes) combines reference orbit and threading data:
-```wgsl
-struct IterState {
-  ref_re: f32,          // Reference orbit Z_n real part
-  ref_im: f32,          // Reference orbit Z_n imaginary part
-  thread_next: f32,     // Next thread index (-1 = no thread)
-  thread_delta_re: f32, // Thread position delta real
-  thread_delta_im: f32, // Thread position delta imaginary
-}
-```
-
-This consolidation improves cache coherency by storing all shared data (reference orbit + threading) in a single buffer with uniform 20-byte stride. For a 1920×1080 view with 100,000 reference iterations: ~107 MB pixels + ~2 MB iters = ~109 MB total GPU memory.
-
-### GpuAdaptiveBoard: 3-Binding Layout (Ultra-Deep Zoom)
-
-GpuAdaptiveBoard uses the same 3-binding pattern but with per-pixel scaling:
-
-```wgsl
-struct PixelState {
-  // Integer fields (7 × i32 = 28 bytes)
-  iter: i32,            // Total iterations (signed for compatibility)
-  scale: i32,           // Per-pixel exponent scale (adaptive)
-  status: i32,          // 0=computing, 1=diverged, 2=converged
-  period: i32,          // Detected cycle period
-  ref_iter: i32,        // Current position in reference orbit
-  ckpt_refidx: i32,     // Checkpoint reference index
-  pending_refidx: i32,  // Lazy threading: pending ref index
-
-  // Float fields (8 × f32 = 32 bytes)
-  dzr: f32,             // Scaled perturbation: δz / 2^scale
-  dzi: f32,             // (stored values are normalized)
-  bbr: f32,             // Scaled checkpoint δz real
-  bbi: f32,             // Scaled checkpoint δz imaginary
-  ckpt_bbr: f32,        // Original scaled checkpoint
-  ckpt_bbi: f32,        // (for reset after rebasing)
-  dcr: f32,             // Scaled δc real
-  dci: f32,             // Scaled δc imaginary
-}
-```
-
-Total: 60 bytes per pixel. The `scale` field enables each pixel to independently adapt its floating-point exponent range, allowing computation at depths beyond float32's normal limits (pixel sizes < 1e-30).
+While `δz` is tiny, blocks of 8, 16, 32, ... iterations can be replaced by one linear step. `SkipTable` computes the blocks on the CPU as the reference orbit grows, and `find_skip` in the shader looks up the longest one that fits. See [Bilinear Approximation](ALGORITHMS.md#skipping-iterations-bilinear-approximation).
 
 ## GpuAdaptiveBoard: Per-Pixel Adaptive Scaling
 
@@ -615,13 +527,7 @@ This interleaving allows the GPU to work on most pixels while the CPU extends th
 
 ### Dynamic Batch Sizing
 
-```javascript
-const targetWork = 333337;  // Total pixel-iterations per batch
-let iterationsPerBatch = Math.floor(targetWork / activeCount);
-iterationsPerBatch = Math.max(17, iterationsPerBatch);
-```
-
-With many active pixels, each gets few iterations (responsive updates). With few active pixels, each gets many iterations (efficient GPU utilization).
+`BatchSizer` chooses the number of iterations from the measured time of earlier batches. It aims for about 100 ms, so that results appear often, and so that the operating system never takes the GPU for hanging. The first batch has at most 2000 iterations. While results are waiting to be read, batches stay short.
 
 ### 2D Dispatch
 

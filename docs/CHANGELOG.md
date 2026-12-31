@@ -167,6 +167,23 @@ Added MP4 video export to the movie mode introduced in 2024:
 - Unified state management with Redux-style patterns
 - Comprehensive test suite with Jest and Puppeteer
 
+## 2026: Correct, Fast and Smooth
+
+A review found that zoomed views could show black pixels that should be colored. The
+causes were guesses, made when reusing results of a coarser view and when detecting cycles.
+
+- **Black is proven.** A pixel turns black only when its orbit is shown to be attracted to
+  a cycle, or when it lies in a disk around a known interior point that is provably inside.
+- **Faster deep zooms.** The GPU skips many iterations at once (bilinear approximation),
+  reference orbits are computed 3 to 14 times faster, and proven black spreads to its
+  neighbors.
+- **Safe on the GPU.** The WebGL boards could queue so much work that macOS reset the GPU.
+  Batches are now sized by measured time, and after a failure the CPU continues.
+- **Explore mode.** A full-screen view to drag and pinch, with colors that flow as the
+  visible region changes. Press Alt-Enter.
+- **Smooth colors** without bands, with the **S** key.
+- A zoomed view grows out of the part that was clicked.
+
 ## Technical Milestones
 
 | Year | Milestone |
@@ -176,6 +193,7 @@ Added MP4 video export to the movie mode introduced in 2024:
 | 2022 | Keyboard controls |
 | 2024 | Double-double (DD) precision (~31 digits), perturbation, movie preview, web workers |
 | 2025 | WebGPU acceleration, quad-double (QD) precision (~62 digits), MP4 export, i18n, fullscreen |
+| 2026 | Proven black pixels, bilinear approximation, explore mode, smooth colors |
 
 ## The Philosophy
 

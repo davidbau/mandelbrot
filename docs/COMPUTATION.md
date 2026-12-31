@@ -189,10 +189,11 @@ This rebalancing ensures that deep-zoom views (which take longer to compute) don
 ## GPU Computation Strategy
 
 ### Dynamic Batch Size Tuning
-The number of iterations per GPU batch is tuned dynamically to balance efficiency (favoring large batches) and UI responsiveness (requiring frequent updates). The formula `iterationsPerBatch = 1,111,211 / active_pixels` targets about 1 million pixel-iterations per batch. The target of ~1.1 million pixel-iterations was found empirically to be a sweet spot that balances GPU throughput with the overhead of launching a new compute pass.
-- With **500,000 active pixels**, batches are tiny (~2 iterations), providing rapid UI updates.
-- With **1,000 active pixels**, batches are large (~1000 iterations), maximizing GPU throughput.
-This automatically shifts priority from responsiveness to throughput as the image fills in.
+The number of iterations per GPU batch follows from measured time. `BatchSizer` aims for about 100 ms: a batch that took longer makes the next one smaller, and one that took much less makes it 2 or 4 times larger. The first batch, which has all pixels, has at most 2000 iterations.
+
+This adapts to the speed of the GPU, and to the number of pixels that are left. The GPU must never have a lot of work waiting: macOS resets a GPU that seems to hang, which breaks other programs too. WebGPU boards have at most two batches in flight. WebGL boards wait for each batch, because WebGL accepts any amount of work without telling.
+
+If the GPU fails anyway, the worker continues the view on the CPU, with the results found so far.
 
 ### Change Lists and View Updates
 
@@ -211,6 +212,8 @@ changeList: [
   { iter: 1001, nn: [...], vv: [...] }
 ]
 ```
+
+To send it, `packResults` turns this into a few typed arrays, which move to the page without being copied. The page keeps the arrays with `z` and the period in a `CycleStore`.
 
 The `z` value is sent in the board's native format to minimize bandwidth:
 - **CpuBoard, GpuBoard**: float64 pair `[re, im]`
