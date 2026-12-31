@@ -6,7 +6,7 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 
 | To | Do |
 |----|----|
-| Enter | The **Enter** key, the full-screen icon, the link in the help text, or `?explore=1` |
+| Enter | **Alt-Enter** (**Cmd-Enter** on a Mac) or just **Enter**, the full-screen icon, the link in the help text, or `?explore=1` |
 | Move | Drag, or the arrow keys |
 | Zoom | Scroll, pinch, double-click, or **I** / **O** or **+** / **-** |
 | Change colors | **T** (Shift-**T** for reverse) |

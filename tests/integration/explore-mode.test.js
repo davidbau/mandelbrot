@@ -68,6 +68,30 @@ describe('Explore mode', () => {
     expect(region).toEqual(smallest);
   }, TEST_TIMEOUT);
 
+  test('the page tells how to start it, until the first click', async () => {
+    await open('lang=en&c=-0.5+0i');
+    if (!await page.evaluate(() => !!navigator.gpu)) return;
+    expect(await page.textContent('.toast')).toBe('Tap ⛶ to explore fullscreen');
+    await page.waitForTimeout(2500);  // Longer than other messages
+    expect(await page.$('.toast')).not.toBeNull();
+    await page.mouse.click(5, 5);
+    expect(await page.$('.toast')).toBeNull();
+
+    await open('c=-0.5+0i');
+    await page.click('.toast');
+    expect(await active()).toBe(true);
+    await page.keyboard.press('Escape');
+    expect(await page.evaluate(() => explorer.grid.views.length)).toBe(1);  // It did not zoom
+
+    await open('lang=fr&c=-0.5+0i');
+    expect(await page.textContent('.toast')).toMatch(/Touchez ⛶/);
+    await page.keyboard.press('Enter');
+    expect(await active()).toBe(true);
+    expect(await page.$('.toast')).toBeNull();
+    await open('explore=1&c=-0.5+0i');
+    expect(await page.$('.toast')).toBeNull();
+  }, TEST_TIMEOUT);
+
   test('on a touch screen, the hint names the x, and a touch near it leaves', async () => {
     const context = await page.context().browser().newContext({
       viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });

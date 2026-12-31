@@ -120,9 +120,12 @@ body.starting div#b_0:after { display: flex; position: absolute;
 :fullscreen .zoomnum { bottom: 0; }
 :fullscreen #moviestatus { bottom: 0; }
 :fullscreen div a div.status { top: auto; bottom: 100%; }
-.toast { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); color: #fff;
+.toast { position: fixed; top: 20px; width: max-content; max-width: 80%; left: 50%; transform: translateX(-50%); color: #fff;
   padding: 12px 20px; border-radius: 20px; z-index: 10001; transition: opacity 0.3s ease;
   font: 14px -apple-system, BlinkMacSystemFont, sans-serif; }
+/* At the bottom, because at the top it would cover small views */
+.toast.beside-button { top: auto; bottom: 24px; left: auto; right: 68px; transform: none;
+  max-width: calc(100% - 140px); cursor: pointer; }
 /* Explore mode */
 #explore { position: fixed; inset: 0; z-index: 1000; background: black; overflow: hidden; }
 #explore canvas { width: 100%; height: 100%; display: block; cursor: grab;
@@ -160,7 +163,7 @@ body.starting div#b_0:after { display: flex; position: absolute;
 </svg>
 <div id=movie></div>
 <div id=grid></div>
-<div id=fullscreen-button title="Explore in full screen (Enter)">⛶</div>
+<div id=fullscreen-button title="Explore in full screen">⛶</div>
 <div id=text style="max-width: 442px">
 <div class=closebox></div>
 
@@ -229,7 +232,7 @@ increased to create more precise displays</span>.
 <b>S</b> smooths the color bands;
 <b>P</b> replays how the picture filled in, <b>[</b> slower or <b>]</b> faster;
 <b>U</b> highlights unfinished pixels;
-<b mac="Return">Enter</b> <a class="exploremode">drags and zooms one full-screen view</a>;
+<b mac="&#8984;Return">Alt-Enter</b> <a class="exploremode">drags and zooms one full-screen view</a>;
 <b>X</b> increases and <b>Z</b> decreases the <em>z</em> exponent;
 <b>F</b> increases and <b>D</b> decreases the pixel ratio;
 <b>A</b> toggles aspect ratio;
@@ -421,7 +424,21 @@ class MandelbrotExplorer {
     this.grid.setupFullscreenButtonHover();
     this.eventHandler.setup();
     this.grid.updateHiddenViews(); // Initial update of hidden boards
-    if (this.config.startExploring) this.exploreMode.start();
+    if (this.config.startExploring) {
+      this.exploreMode.start();
+    } else if (navigator.gpu) {
+      this.showExploreHint();
+    }
+  }
+
+  // Tell how to start explore mode, until the first click. A click on the message itself
+  // starts it too, because it shows the same icon as the button.
+  showExploreHint() {
+    showToast(MSG.explore_tap, { ms: null });
+    const toast = document.querySelector('.toast');
+    toast.classList.add('beside-button');
+    toast.onclick = () => this.exploreMode.start();
+    document.addEventListener('click', () => toast.remove(), { once: true, capture: true });
   }
 
   checkAllViewsComplete() {
@@ -3906,7 +3923,7 @@ class EventHandler {
               showToast('Image copied');
             } catch (err) {
               // Show error toast (Safari doesn't allow clipboard write)
-              showToast('Copy not available', '#5c3a3a');
+              showToast('Copy not available', { background: '#5c3a3a' });
             }
           });
           menu.appendChild(copyItem);
@@ -4137,7 +4154,7 @@ class EventHandler {
         condition: () => grid.views.length > 1,
         action: () => movieMode.toggle()
       }],
-      ['enter', { // Explore mode, also with Alt or other modifier keys
+      ['enter', { // Explore mode, with Alt, Cmd, or no other key
         action: (e) => {
           e.preventDefault();
           // Holding the key down must not start it again after it was left
@@ -4779,7 +4796,7 @@ class MovieMode {
 // =============================================================================
 //
 // An alternative to click-to-zoom: one view fills the screen, to drag and to zoom with the
-// wheel or by pinching. Enter it with the Enter key, the full-screen icon, the link in the
+// wheel or by pinching. Enter it with Alt-Enter, the full-screen icon, the link in the
 // help text, or ?explore=1.
 //
 // ExploreMode handles input and shows the result. ExploreCamera is where we look, and
@@ -4929,6 +4946,7 @@ class ExploreMode {
   start() {
     if (this.active) return;
     this.active = true;
+    document.querySelector('.toast')?.remove();
     const { grid } = this.explorer;
     const visible = grid.views.filter((view, k) => view && !grid.hiddencanvas(k));
     this.region = visible.reduce((a, b) => b.sizesQD[0] <= a.sizesQD[0] ? b : a).sizesQD;
@@ -5034,8 +5052,7 @@ class ExploreMode {
 
   // Touch screens have no Esc key, but the x does the same.
   showHint(text) {
-    const touch = matchMedia('(pointer: coarse)').matches;
-    this.hint.textContent = touch ? text.replace(/Esc|Échap/, '×') : text;
+    this.hint.textContent = isTouchScreen() ? text.replace(/Esc|Échap/, '×') : text;
   }
 
   fail(message) {
@@ -5859,15 +5876,22 @@ function centersWereLost(oldCenters, newCenters) {
 }
 
 // Show a short message at the top of the screen
-function showToast(text, background = '#1a3a5c') {
+// Whether the main way to point is a finger, not a mouse
+function isTouchScreen() {
+  return matchMedia('(pointer: coarse)').matches;
+}
+
+// Shows a message for a while, or until it is removed if ms is null.
+function showToast(text, { background = '#1a3a5c', ms = 1500 } = {}) {
   document.querySelector('.toast')?.remove();
   const toast = document.createElement('div');
   toast.className = 'toast';
   toast.textContent = text;
   toast.style.background = background;
   document.body.appendChild(toast);
-  setTimeout(() => { toast.style.opacity = '0'; }, 1500);
-  setTimeout(() => toast.remove(), 1800);
+  if (ms === null) return;
+  setTimeout(() => { toast.style.opacity = '0'; }, ms);
+  setTimeout(() => toast.remove(), ms + 300);
 }
 
 // Format zoom level for URL (z parameter) - compact scientific notation
@@ -18042,7 +18066,7 @@ aumentarse para crear visualizaciones más precisas</span>.
 <b>S</b> suaviza las bandas de color;
 <b>P</b> repite cómo se llenó la imagen, <b>[</b> más lento o <b>]</b> más rápido;
 <b>U</b> resalta píxeles sin terminar;
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">arrastra y amplía una sola vista a pantalla completa</a>;
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">arrastra y amplía una sola vista a pantalla completa</a>;
 <b>X</b> aumenta y <b>Z</b> disminuye el exponente de <em>z</em>;
 <b>F</b> aumenta y <b>D</b> disminuye la proporción de píxeles;
 <b>A</b> alterna relación de aspecto;
@@ -18121,7 +18145,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">轨道</a></b>。
 <b>S</b> 平滑颜色条带；
 <b>P</b> 重放图像的填充过程，<b>[</b> 更慢，<b>]</b> 更快；
 <b>U</b> 突出显示未完成的像素；
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">以全屏单一视图拖动和缩放</a>；
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">以全屏单一视图拖动和缩放</a>；
 <b>X</b> 增加，<b>Z</b> 减少 <em>z</em> 指数；
 <b>F</b> 增加，<b>D</b> 减少像素比率；
 <b>A</b> 切换纵横比；
@@ -18200,7 +18224,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">軌道</a></b>。
 <b>S</b> 平滑色帶；
 <b>P</b> 重播圖像的填充過程，<b>[</b> 較慢，<b>]</b> 較快；
 <b>U</b> 突出顯示未完成的像素；
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">以全螢幕單一檢視拖曳和縮放</a>；
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">以全螢幕單一檢視拖曳和縮放</a>；
 <b>X</b> 增加，<b>Z</b> 減少 <em>z</em> 指數；
 <b>F</b> 增加，<b>D</b> 減少像素比率；
 <b>A</b> 切換縱橫比；
@@ -18290,7 +18314,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">المدارات<
 <b>S</b> يُنعّم تدرّج الألوان؛
 <b>P</b> يعيد عرض امتلاء الصورة، <b>[</b> أبطأ أو <b>]</b> أسرع؛
 <b>U</b> يُبرز البكسلات غير المكتملة؛
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">يسحب ويكبّر عرضًا واحدًا بملء الشاشة</a>؛
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">يسحب ويكبّر عرضًا واحدًا بملء الشاشة</a>؛
 <b>X</b> يزيد و<b>Z</b> ينقص أس <em>z</em>؛
 <b>F</b> يزيد و<b>D</b> ينقص نسبة البكسل؛
 <b>A</b> يبدّل نسبة العرض إلى الارتفاع؛
@@ -18372,7 +18396,7 @@ ditingkatkan untuk membuat tampilan yang lebih presisi</span>.
 <b>S</b> menghaluskan pita warna;
 <b>P</b> memutar ulang pengisian gambar, <b>[</b> lebih lambat atau <b>]</b> lebih cepat;
 <b>U</b> menyorot piksel yang belum selesai;
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">menggeser dan memperbesar satu tampilan layar penuh</a>;
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">menggeser dan memperbesar satu tampilan layar penuh</a>;
 <b>X</b> meningkatkan dan <b>Z</b> menurunkan eksponen <em>z</em>;
 <b>F</b> meningkatkan dan <b>D</b> menurunkan rasio piksel;
 <b>A</b> mengalihkan rasio aspek;
@@ -18454,7 +18478,7 @@ ser aumentado para criar exibições mais precisas</span>.
 <b>S</b> suaviza as faixas de cor;
 <b>P</b> repete como a imagem foi preenchida, <b>[</b> mais devagar ou <b>]</b> mais rápido;
 <b>U</b> destaca pixels inacabados;
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">arrasta e amplia uma única vista em tela cheia</a>;
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">arrasta e amplia uma única vista em tela cheia</a>;
 <b>X</b> aumenta e <b>Z</b> diminui o expoente de <em>z</em>;
 <b>F</b> aumenta e <b>D</b> diminui a proporção de pixels;
 <b>A</b> alterna proporção de tela;
@@ -18537,7 +18561,7 @@ cela peut être augmenté pour créer des affichages plus précis</span>.
 <b>S</b> adoucit les bandes de couleur ;
 <b>P</b> rejoue le remplissage de l’image, <b>[</b> plus lentement ou <b>]</b> plus vite ;
 <b>U</b> met en évidence les pixels inachevés ;
-<b mac="&#x23CE;">Entrée</b> <a class="exploremode">déplace et agrandit une seule vue en plein écran</a> ;
+<b mac="&#8984;&#x23CE;">Alt-Entrée</b> <a class="exploremode">déplace et agrandit une seule vue en plein écran</a> ;
 <b>X</b> augmente et <b>Z</b> diminue l'exposant de <em>z</em> ;
 <b>F</b> augmente et <b>D</b> diminue le rapport de pixels ;
 <b>A</b> bascule le rapport d'aspect ;
@@ -18622,7 +18646,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">軌道</a>を示�
 <b>S</b> 色の縞を滑らかに；
 <b>P</b> 画像が埋まる様子を再生、<b>[</b> 遅く、<b>]</b> 速く；
 <b>U</b> 未完了のピクセルをハイライト；
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">全画面の一つのビューをドラッグとピンチで操作</a>；
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">全画面の一つのビューをドラッグとピンチで操作</a>；
 <b>X</b> で増加、<b>Z</b> で <em>z</em> 指数を減少；
 <b>F</b> で増加、<b>D</b> でピクセル比率を減少；
 <b>A</b> アスペクト比を切り替え；
@@ -18722,7 +18746,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">орбиты</a><
 <b>S</b> сглаживает цветные полосы;
 <b>P</b> повторяет заполнение картинки, <b>[</b> медленнее или <b>]</b> быстрее;
 <b>U</b> выделяет незавершенные пиксели;
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">открывает один полноэкранный вид для перетаскивания и масштабирования</a>;
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">открывает один полноэкранный вид для перетаскивания и масштабирования</a>;
 <b>X</b> увеличивает, а <b>Z</b> уменьшает показатель
 степени <em>z</em>;
 <b>F</b> увеличивает, а <b>D</b> уменьшает соотношение
@@ -18807,7 +18831,7 @@ und dies kann erhöht werden, um präzisere Anzeigen zu erstellen</span>.
 <b>S</b> glättet die Farbstufen;
 <b>P</b> zeigt erneut, wie sich das Bild füllt, <b>[</b> langsamer oder <b>]</b> schneller;
 <b>U</b> hebt unfertige Pixel hervor;
-<b mac="&#x23CE;">Enter</b> <a class="exploremode">öffnet eine Vollbildansicht zum Ziehen und Zoomen</a>;
+<b mac="&#8984;&#x23CE;">Alt-Enter</b> <a class="exploremode">öffnet eine Vollbildansicht zum Ziehen und Zoomen</a>;
 <b>X</b> erhöht und <b>Z</b> verringert den <em>z</em>-Exponenten;
 <b>F</b> erhöht und <b>D</b> verringert das Pixelverhältnis;
 <b>A</b> schaltet Seitenverhältnis um;
@@ -18828,6 +18852,7 @@ href="#github-icon"/></svg></a></p>
 // Internationalization Messages
 const Messages = {
   en: {
+    explore_tap: 'Tap ⛶ to explore fullscreen',
     explore_hint: 'Drag to move. Scroll or pinch to zoom. Esc to leave.',
     explore_failed: 'Explore mode needs WebGPU, which is not available here. Press Esc to leave.',
     center_at_: 'center at ',
@@ -18841,6 +18866,7 @@ const Messages = {
     period_: ', period '
   },
   es: {
+    explore_tap: 'Toca ⛶ para explorar a pantalla completa',
     explore_hint: 'Arrastra para mover. Rueda o pellizco para ampliar. Esc para salir.',
     explore_failed: 'El modo de exploración necesita WebGPU, que no está disponible aquí. Pulsa Esc para salir.',
     center_at_: 'centro en ',
@@ -18854,6 +18880,7 @@ const Messages = {
     period_: ', período '
   },
   zh: {
+    explore_tap: '点按 ⛶ 全屏探索',
     explore_hint: '拖动以移动，滚动或双指缩放，按 Esc 退出。',
     explore_failed: '探索模式需要 WebGPU，此处不可用。按 Esc 退出。',
     center_at_: '中心位于 ',
@@ -18867,6 +18894,7 @@ const Messages = {
     period_: ' 后发散，周期 '
   },
   'zh-TW': {
+    explore_tap: '點按 ⛶ 全螢幕探索',
     explore_hint: '拖曳以移動，捲動或雙指縮放，按 Esc 離開。',
     explore_failed: '探索模式需要 WebGPU，此處無法使用。按 Esc 離開。',
     center_at_: '中心位於 ',
@@ -18880,6 +18908,7 @@ const Messages = {
     period_: ' 後發散，週期 '
   },
   ar: {
+    explore_tap: 'اضغط على ⛶ للاستكشاف بملء الشاشة',
     explore_hint: 'اسحب للتحريك. مرّر أو اقرص للتكبير. Esc للخروج.',
     explore_failed: 'يحتاج وضع الاستكشاف إلى WebGPU وهو غير متاح هنا. اضغط Esc للخروج.',
     center_at_: 'المركز في ',
@@ -18893,6 +18922,7 @@ const Messages = {
     period_: '، الفترة '
   },
   id: {
+    explore_tap: 'Ketuk ⛶ untuk menjelajah layar penuh',
     explore_hint: 'Seret untuk menggeser. Gulir atau cubit untuk zoom. Esc untuk keluar.',
     explore_failed: 'Mode jelajah memerlukan WebGPU, yang tidak tersedia di sini. Tekan Esc untuk keluar.',
     center_at_: 'pusat di ',
@@ -18906,6 +18936,7 @@ const Messages = {
     period_: ', periode '
   },
   pt: {
+    explore_tap: 'Toque em ⛶ para explorar em tela cheia',
     explore_hint: 'Arraste para mover. Role ou pince para ampliar. Esc para sair.',
     explore_failed: 'O modo de exploração precisa de WebGPU, que não está disponível aqui. Pressione Esc para sair.',
     center_at_: 'centro em ',
@@ -18919,6 +18950,7 @@ const Messages = {
     period_: ', período '
   },
   fr: {
+    explore_tap: 'Touchez ⛶ pour explorer en plein écran',
     explore_hint: 'Glissez pour déplacer. Molette ou pincement pour zoomer. Échap pour quitter.',
     explore_failed: 'Le mode exploration nécessite WebGPU, indisponible ici. Appuyez sur Échap pour quitter.',
     center_at_: 'centre à ',
@@ -18932,6 +18964,7 @@ const Messages = {
     period_: ', période '
   },
   ja: {
+    explore_tap: '⛶ をタップして全画面探索',
     explore_hint: 'ドラッグで移動、スクロールかピンチでズーム、Esc で終了。',
     explore_failed: '探索モードには WebGPU が必要ですが、ここでは利用できません。Esc で終了します。',
     center_at_: '中心: ',
@@ -18945,6 +18978,7 @@ const Messages = {
     period_: ' 回反復後に発散、周期 '
   },
   ru: {
+    explore_tap: 'Нажмите ⛶, чтобы исследовать на весь экран',
     explore_hint: 'Перетаскивайте для перемещения. Колесо или щипок для масштаба. Esc для выхода.',
     explore_failed: 'Режиму исследования нужен WebGPU, который здесь недоступен. Нажмите Esc для выхода.',
     center_at_: 'центр в ',
@@ -18958,6 +18992,7 @@ const Messages = {
     period_: ', период '
   },
   de: {
+    explore_tap: 'Tippe auf ⛶ zum Erkunden im Vollbild',
     explore_hint: 'Ziehen zum Bewegen. Scrollen oder Aufziehen zum Zoomen. Esc zum Beenden.',
     explore_failed: 'Der Erkundungsmodus braucht WebGPU, das hier nicht verfügbar ist. Esc zum Beenden.',
     center_at_: 'Zentrum bei ',

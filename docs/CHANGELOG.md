@@ -180,7 +180,7 @@ causes were guesses, made when reusing results of a coarser view and when detect
 - **Safe on the GPU.** The WebGL boards could queue so much work that macOS reset the GPU.
   Batches are now sized by measured time, and after a failure the CPU continues.
 - **Explore mode.** A full-screen view to drag and pinch, with colors that flow as the
-  visible region changes. Press Enter or click the full-screen icon. It starts at the
+  visible region changes. Press Alt-Enter (Cmd-Enter on a Mac) or click the full-screen icon. It starts at the
   most zoomed-in view. When you leave, the grid shows a path of views to where you ended.
 - **Long paths of large views.** They are computed a few at a time, the most zoomed-in first,
   because each can need 900 MB on the GPU. That memory is released as soon as a view is done.
