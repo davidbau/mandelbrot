@@ -26,6 +26,7 @@ URL options: ?grid=3           to select 3-column view,
                 &a=16:9        aspect ratio (default is 1:1 square),
          &exponent=3           exponent (default is 2),
             &theme=warm        color theme (warm/neon/iceblue/tiedye/gray),
+           &smooth=1           smooth colors without bands,
               &unk=000         unknown pixel color (hex or CSS color name),
                 &h=1,2         hide views by index (comma-separated),
        &pixelratio=2           subpixel resolution,
@@ -217,6 +218,7 @@ increased to create more precise displays</span>.
 <b>R</b> reopens midway windows;
 <b>C</b> recenters all;
 <b>T</b> changes color theme;
+<b>S</b> smooths the color bands;
 <b>U</b> highlights unfinished pixels;
 <b mac="Return">Enter</b> toggles full-screen;
 <b mac="&#8997;Return">Alt-Enter</b> <a class="exploremode">drags and zooms one full-screen view</a>;
@@ -896,6 +898,7 @@ class Config {
       gridcols: dgc,
       exponent: 2,
       enableInheritance: true,
+      smooth: false,
       forceBoard: null,
       firstrQD: [-0.5, 0, 0, 0],
       firstjQD: [0.0, 0, 0, 0],
@@ -925,6 +928,7 @@ class Config {
   get mobile() { return this.store.getState().config.mobile; }
   get mac() { return this.store.getState().config.mac; }
   get exponent() { return this.store.getState().config.exponent; }
+  get smooth() { return this.store.getState().config.smooth; }  // Colors without bands
   get enableInheritance() { return this.store.getState().config.enableInheritance; }
   get forceBoard() { return this.store.getState().config.forceBoard; }
   get debug() { return this.store.getState().config.debug; }
@@ -1243,6 +1247,7 @@ class View {
 
     // Store exponent at creation time - views computed with different exponent are incompatible
     this.exponent = config.exponent;
+    this.smooth = config.smooth;
   }
 
   // Getter properties that derive from sizesQD (the authoritative source)
@@ -1269,11 +1274,34 @@ class View {
     };
   }
 
+  // The same for a count between two iterations. It changes gradually between the entries
+  // of the histogram, because steps in brightness would look like bands.
+  static interpolateHistogram(count, histogram) {
+    const j = histogram.findIndex(([iter]) => count >= iter);
+    if (j <= 0) return View.lookupHistogram(count, histogram);  // Beyond the first or last
+    const [above, below] = [histogram[j - 1], histogram[j]];
+    const part = (count - below[0]) / (above[0] - below[0]);
+    const mix = k => 1 - (below[k] + (above[k] - below[k]) * part);
+    return { fracK: mix(1), fracD: mix(2), fracL: mix(3) };
+  }
+
+  // Color of an escaped pixel as [r, g, b, a], with the palette of colorview.
+  escapedColor(index, colorview = this) {
+    const { config, hi, size } = colorview;
+    const themeFn = config.colorThemesRGBA[config.theme];
+    const count = this.nn[index] + (this.fractions ? this.fractions[index] : 0);
+    const fracs = this.fractions ?
+      View.interpolateHistogram(count, hi) : View.lookupHistogram(count, hi);
+    return themeFn(count, fracs.fracK, fracs.fracD, fracs.fracL, size);
+  }
+
   initview(size, re, im) {
     // Store size as double (sufficient for scaling), coordinates as QD
     this.sizesQD = [typeof size === 'number' ? size : qdToNumber(size), toQD(re), toQD(im)];
     this.nn = new Array(this.config.dimsArea).fill(0);
     this.un = this.config.dimsArea;
+    // For smooth colors, what to add to the iteration count of each escaped pixel
+    this.fractions = this.config.smooth ? new Float32Array(this.config.dimsArea) : null;
 
     // ImageData cache for fast incremental updates (avoids getImageData)
     // Only created on first batch if large enough; once skipped, never created
@@ -1325,6 +1353,10 @@ class View {
 
     const changedIndices = [];
     this.cycles.add(data.results);
+    if (this.fractions) {
+      const { escaped, fractions } = data.results;
+      escaped.forEach((index, i) => { this.fractions[index] = fractions[i]; });
+    }
 
     for (const { nn, vv, iter } of changeList) {
       // nn and vv contain both GPU-computed and precomputed pixels (merged in GpuBoard)
@@ -1476,11 +1508,6 @@ class View {
     const imageData = ctx.createImageData(dimsWidth, dimsHeight);
     const data = imageData.data;
 
-    // Get RGBA color function for current theme
-    const themeFn = colorview.config.colorThemesRGBA[colorview.config.theme];
-    const hi = colorview.hi;
-    const size = colorview.size;
-
     // Parse unknownColor to RGBA (for nn === 0)
     const unknownRGBA = unknownColor === 'transparent' ? [0, 0, 0, 0] : [0, 0, 0, 255];
     const blackRGBA = [0, 0, 0, 255];
@@ -1493,8 +1520,7 @@ class View {
       } else if (iter < 0) {
         rgba = blackRGBA;
       } else {
-        const fracs = View.lookupHistogram(iter, hi);
-        rgba = themeFn(iter, fracs.fracK, fracs.fracD, fracs.fracL, size);
+        rgba = this.escapedColor(i, colorview);
       }
       const idx = i * 4;
       data[idx] = rgba[0];
@@ -1674,6 +1700,7 @@ class View {
       // Draw diverged pixels - nn contains plain indices
       ctx.fillStyle = this.makecolor(change.iter);
       for (let m of change.nn) {
+        if (this.fractions) ctx.fillStyle = `rgb(${this.escapedColor(m).slice(0, 3)})`;
         const x = m % this.config.dimsWidth;
         const y = (m - x) / this.config.dimsWidth;
         ctx.fillRect(x, y, 1, 1);
@@ -1694,16 +1721,6 @@ class View {
   // Uses cached ImageData to avoid getImageData readback
   drawchangesFast(ctx, changeList, keepAlive = true) {
     const { dimsWidth, dimsHeight } = this.config;
-    const themeFn = this.config.colorThemesRGBA?.[this.config.theme];
-
-    if (!themeFn) {
-      // Fallback to regular drawing if RGBA theme not available
-      for (let change of changeList) {
-        this.drawchange(ctx, change);
-      }
-      return;
-    }
-
     // Create or get cached ImageData
     if (!this.imageDataCache) {
       // Always initialize from canvas to capture any pixels drawn via the slow path
@@ -1717,13 +1734,11 @@ class View {
     const data = this.imageDataCache.data;
 
     for (const change of changeList) {
-      const iter = change.iter;
-      const fracs = View.lookupHistogram(iter, this.hi);
-
       // Draw diverged pixels
       if (change.nn?.length) {
-        const rgba = themeFn(iter, fracs.fracK, fracs.fracD, fracs.fracL, this.size);
+        let rgba = this.escapedColor(change.nn[0]);  // The same for all, unless smooth
         for (const index of change.nn) {
+          if (this.fractions) rgba = this.escapedColor(index);
           const offset = index * 4;
           data[offset] = rgba[0];
           data[offset + 1] = rgba[1];
@@ -2082,7 +2097,8 @@ class Grid {
   // Find the pixels of a child view that are known from its parent view.
   computeInheritance(parentView, childView) {
     const inheritance = new Inheritance(parentView, childView, this.config);
-    inheritance.findColors();
+    // Smooth colors need the exact point c of each pixel, not that of a nearby one
+    if (!this.config.smooth) inheritance.findColors();
     inheritance.findInterior();
     const packed = inheritance.pack();
     if (hasDebugFlag(this.config, 'inherit')) {
@@ -2195,7 +2211,7 @@ class Grid {
         // Cache must be used from first batch or not at all (late creation would lose earlier pixels)
         const largeUpdate = totalPixels > 100000;
         const cacheIsActive = !!(view.imageDataCache && (performance.now() - view.largeUpdateLastPainted <= 500));
-        const canUseCache = (largeUpdate || cacheIsActive) && this.config.colorThemesRGBA && !view.imageDataCacheSkipped;
+        const canUseCache = (largeUpdate || cacheIsActive) && !view.imageDataCacheSkipped;
 
         if (canUseCache) {
           view.drawchangesFast(ctx, data.changeList, largeUpdate);
@@ -2336,6 +2352,7 @@ class Grid {
 
       // Check exponent matches (views computed with different exponent are incompatible)
       if (view.exponent !== targetExponent) return false;
+      if (view.smooth !== this.config.smooth) return false;
 
       // Check dimensions match
       const viewArea = view.nn?.length || 0;
@@ -3141,6 +3158,8 @@ class URLHandler {
     const exponent = params.get('exponent');
     if (exponent && parseInt(exponent) !== this.config.exponent) return true;
 
+    if ((params.get('smooth') ?? '0') !== (this.config.smooth ? '1' : '0')) return true;
+
     const aspectRatio = params.get('a');
     if (aspectRatio) {
       const m = aspectRatio.match(/(\d+):(\d+)/);
@@ -3430,6 +3449,10 @@ class URLHandler {
         }
       },
       {
+        name: 'smooth',
+        parse: (val, configUpdates) => { configUpdates.smooth = val !== '0'; }
+      },
+      {
         name: 'explore',
         parse: (val) => { this.config.startExploring = val !== '0'; }
       },
@@ -3600,6 +3623,7 @@ class URLHandler {
             ? `&h=${state.hidden}` : '') +
         (this.config.theme !== 'warm'
             ? `&theme=${this.config.theme}` : '') +
+        (this.config.smooth ? '&smooth=1' : '') +
         (this.config.unknowncolor !== '#000'
             ? `&unk=${encodeURIComponent(
               /^#[0-9a-fA-F]{3}$|^#[0-9a-fA-F]{6}$/.test(this.config.unknowncolor)
@@ -3993,6 +4017,13 @@ class EventHandler {
       }],
       ['t', { // Cycle color theme (Shift for reverse)
         action: (e) => this.explorer.cycleColorTheme(e.shiftKey)
+      }],
+      ['s', { // Toggle smooth colors. This needs more than the iteration counts
+        condition: () => !grid.currentUpdateProcess,
+        action: () => {
+          config.store.dispatch(config.store.actions.updateConfig({ smooth: !config.smooth }));
+          grid.updateLayout();
+        }
       }],
       ['u', { // Cycle unknown pixel color (Shift for reverse)
         action: (e) => this.explorer.cycleUnknownColor(e.shiftKey)
@@ -5238,6 +5269,7 @@ class Scheduler {
           dimsHeight: config.dimsHeight,
           aspectRatio: config.aspectRatio,
           exponent: config.exponent,
+          smooth: config.smooth,
           forceBoard: config.forceBoard,
           debug: config.debug
         },
@@ -6233,6 +6265,8 @@ class Board {
     // Initialize precomputed points from parent view (if provided)
     this.precomputed = inheritedData ? new PrecomputedPoints(inheritedData) : null;
 
+    this.fractions = config.smooth ? new Float32Array(config.dimsArea) : null;
+
     this.gpuLost = false;     // The GPU failed, so this board cannot continue
     this.flood = null;        // Created when the first pixel is found to be inside
     this.lastQueuedIter = 1;  // Latest iteration that was reported
@@ -6261,6 +6295,7 @@ class Board {
       ch: this.ch,
       lastTime: this.lastTime,
       changeList: this.changeList,
+      fractions: this.fractions,
       updateSize: this.updateSize,
       precomputed: this.precomputed ? this.precomputed.serialize() : null
     };
@@ -6334,7 +6369,27 @@ class Board {
       ['GlAdaptiveBoard', GlAdaptiveBoard]
     ]);
     const board = subclasses.get(serialized.type).fromSerialized(serialized);
+    board.fractions = serialized.fractions;
     return board;
+  }
+
+  // The point c of a pixel, as doubles
+  pointOf(index) {
+    const { dimsWidth, dimsHeight } = this.config;
+    const x = index % dimsWidth, y = Math.floor(index / dimsWidth);
+    return [
+      qdToNumber(this.re) + (x - dimsWidth / 2) * this.pix,
+      qdToNumber(this.im) + (dimsHeight / 2 - y) * this.pix
+    ];
+  }
+
+  // For smooth colors, every board calls this when a pixel escapes, with z at that
+  // iteration, in any precision.
+  noteEscape(index, z) {
+    if (!this.fractions) return;
+    const re = z[0], im = z[z.length / 2];  // The first parts are enough
+    if (re * re + im * im <= 4) return;     // escapeMissedByFloat32() did it already
+    this.fractions[index] = smoothFraction(re, im, ...this.pointOf(index), this.config.exponent);
   }
 
   // Compare z with the checkpoint. Returns true if the pixel is proven to be inside.
@@ -6371,10 +6426,8 @@ class Board {
   // iteration where the orbit, repeated in float64, escapes.
   escapeMissedByFloat32(index, iter, z, period) {
     if (iter < FLOAT32_TRUST || this.pix < 1e-13) return 0;  // Too deep for float64
-    const { dimsWidth, dimsHeight, exponent } = this.config;
-    const x = index % dimsWidth, y = Math.floor(index / dimsWidth);
-    const cr = qdToNumber(this.re) + (x - dimsWidth / 2) * this.pix;
-    const ci = qdToNumber(this.im) + (dimsHeight / 2 - y) * this.pix;
+    const { exponent } = this.config;
+    const [cr, ci] = this.pointOf(index);
     if (this.inspike(cr, ci)) return 0;
     const zQD = toQDc(z);
     const zr0 = qdToNumber(zQD.slice(0, 4)), zi0 = qdToNumber(zQD.slice(4, 8));
@@ -6382,7 +6435,10 @@ class Board {
 
     let zr = cr, zi = ci;
     for (let i = 1; i < BOUNDARY_PATIENCE; i++) {
-      if (zr * zr + zi * zi > 4) return i;
+      if (zr * zr + zi * zi > 4) {
+        this.noteEscape(index, [zr, zi]);
+        return i;
+      }
       let pr = zr, pi = zi;
       for (let k = 1; k < exponent; k++) {
         const t = pr * zr - pi * zi;
@@ -6726,6 +6782,7 @@ class CpuBoard extends Board {
             });
           } else {
             changes.nn.push(index);
+            this.noteEscape(index, [this.zz[index * 2], this.zz[index * 2 + 1]]);
           }
         }
       }
@@ -6980,6 +7037,7 @@ class QDCpuBoard extends Board {
             });
           } else {
             changes.nn.push(index);
+            this.noteEscape(index, [this.zz[index * 8], this.zz[index * 8 + 4]]);
           }
         }
       }
@@ -7705,6 +7763,7 @@ class CpuZhuoranBaseBoard extends Board {
           if (result > 0) {
             // Diverged
             changes.nn.push(index);
+            this.noteEscape(index, this.zOf(index));
             this.nn[index] = this.it;
             this.di += 1;
             this.un -= 1;
@@ -7748,6 +7807,13 @@ class CpuZhuoranBaseBoard extends Board {
   }
 
   // Shared iteratePixel() method - works for both DD and QD
+  // z of a pixel, as doubles
+  zOf(index) {
+    const ref = this.getRefOrbit(Math.min(this.refIter[index], this.getRefOrbitLength() - 1));
+    return [this.getRefReal(ref) + this.dz[index * 2],
+      this.getRefImag(ref) + this.dz[index * 2 + 1]];
+  }
+
   iteratePixel(index) {
     const index2 = index * 2;
     let refIter = this.refIter[index];
@@ -9025,6 +9091,7 @@ class GpuBaseBoard extends Board {
           this.pp[origIndex] = 1;
           this.di++;
           this.batchResultsRead.push({ iter: iters, nn: [origIndex], vv: [] });
+          if (this.fractions) this.noteEscape(origIndex, this.readZ(pixelU32, pixelF32, record));
         } else {  // Converged
           const z = this.readZ(pixelU32, pixelF32, record);
           const p = iters - baseIter;  // Cycle length
@@ -11106,6 +11173,8 @@ class GlBoard extends Board {
           }
 
           if (status === 1.0) {  // Escaped
+            this.noteEscape(
+              pixelIndex, [statePixels[localIdx], statePixels[localIdx + 1]]);
             this.nn[pixelIndex] = iter;
             this.reported[pixelIndex] = 1;
             this.un--;
@@ -11199,6 +11268,7 @@ class GlBoard extends Board {
       }
 
       if (status === 1.0) {  // Escaped
+        this.noteEscape(pixelIndex, [statePixels[i * 4], statePixels[i * 4 + 1]]);
         this.nn[pixelIndex] = iter;
         this.reported[pixelIndex] = 1;
         this.un--;
@@ -12004,14 +12074,15 @@ class GlPerturbationBaseBoard extends Board {
             const iter = Math.round(stateData[stateIdx + 2]);
             const period = iter - Math.round(checkpointData[stateIdx + 3]);
 
-            if (status !== 2) {
-              results.push({ index: pixelIdx, iter, period });
-              continue;
-            }
             const unit = scaleData ? Math.pow(2, scaleData[stateIdx]) : 1;
             const ref = this.getRefOrbit(Math.round(checkpointData[stateIdx + 2]));
             const z = this.refDzNative(
               ref, stateData[stateIdx] * unit, stateData[stateIdx + 1] * unit);
+            if (status !== 2) {
+              this.noteEscape(pixelIdx, z);
+              results.push({ index: pixelIdx, iter, period });
+              continue;
+            }
             const escape = this.escapeMissedByFloat32(pixelIdx, iter, z, period);
             results.push({ index: pixelIdx, iter: escape || -iter, z, period });
           }
@@ -15601,6 +15672,7 @@ class FractalWorker {
     replacement.dropPixels(finished);
     replacement.di = board.di;
     replacement.changeList = board.changeList;  // Results that were not sent yet
+    replacement.fractions = board.fractions;
     replacement.updateSize = board.updateSize;
     replacement.lastTime = board.lastTime;
     this.boards.set(board.k, replacement);
@@ -15731,7 +15803,7 @@ class FractalWorker {
         // Sort changeList by iteration for consistent histogram construction
         board.changeList.sort((a, b) => a.iter - b.iter);
 
-        const results = packResults(board.changeList);
+        const results = packResults(board.changeList, board.fractions);
         this.sendToScheduler({
           type: 'iterations',
           data: {
@@ -16604,8 +16676,9 @@ self.onmessage = async function(e) {
 // to send than to compute.
 //
 // changeList holds { iter, nn: [index], vv: [{ index, z, p }] } for each iteration. The
-// arrays hold the same in order, with the number of pixels per iteration.
-function packResults(changeList) {
+// arrays hold the same in order, with the number of pixels per iteration. For smooth colors
+// they also have the fraction for each escaped pixel.
+function packResults(changeList, fractions = null) {
   let escaped = 0, inside = 0, zSize = 0;
   for (const { nn, vv } of changeList) {
     escaped += nn.length;
@@ -16636,7 +16709,22 @@ function packResults(changeList) {
       packed.p[inside++] = p;
     }
   });
+  packed.fractions = Float32Array.from(fractions ? packed.escaped : [], i => fractions[i]);
   return packed;
+}
+
+// For colors without bands: how much earlier than the present iteration |z| passed 2, as a
+// number between iterations. z has just escaped. The result is 0 when |z| is exactly 2, and
+// nearly always above -1.
+function smoothFraction(zr, zi, cr, ci, exponent) {
+  let steps = 0;
+  // Continue until c hardly matters. Then log(log |z|) grows by log(exponent) per iteration.
+  for (; zr * zr + zi * zi <= 1024 && steps < 100; steps++) {
+    let pr = zr, pi = zi;
+    for (let k = 1; k < exponent; k++) [pr, pi] = [pr * zr - pi * zi, pr * zi + pi * zr];
+    [zr, zi] = [pr + cr, pi + ci];
+  }
+  return steps - Math.log(Math.log2(Math.hypot(zr, zi))) / Math.log(exponent);
 }
 
 function packedBuffers(packed) {
@@ -17768,6 +17856,7 @@ aumentarse para crear visualizaciones más precisas</span>.
 <b>R</b> reabre ventanas intermedias;
 <b>C</b> recentra todas;
 <b>T</b> cambia el tema de color;
+<b>S</b> suaviza las bandas de color;
 <b>U</b> resalta píxeles sin terminar;
 <b mac="&#x23CE;">Enter</b> alterna pantalla completa;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">arrastra y amplía una sola vista a pantalla completa</a>;
@@ -17846,6 +17935,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">轨道</a></b>。
 <b>R</b> 重新打开中间窗口；
 <b>C</b> 重新居中所有窗口；
 <b>T</b> 更改颜色主题；
+<b>S</b> 平滑颜色条带；
 <b>U</b> 突出显示未完成的像素；
 <b mac="&#x23CE;">Enter</b> 切换全屏；
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">以全屏单一视图拖动和缩放</a>；
@@ -17924,6 +18014,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">軌道</a></b>。
 <b>R</b> 重新開啟中間視窗；
 <b>C</b> 重新置中所有視窗；
 <b>T</b> 更改顏色主題；
+<b>S</b> 平滑色帶；
 <b>U</b> 突出顯示未完成的像素；
 <b mac="&#x23CE;">Enter</b> 切換全螢幕；
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">以全螢幕單一檢視拖曳和縮放</a>；
@@ -18013,6 +18104,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">المدارات<
 <b>R</b> يُعيد فتح النوافذ المتوسطة؛
 <b>C</b> يُعيد توسيط الكل؛
 <b>T</b> يُغيّر موضوع الألوان؛
+<b>S</b> يُنعّم تدرّج الألوان؛
 <b>U</b> يُبرز البكسلات غير المكتملة؛
 <b mac="&#x23CE;">Enter</b> يُبدّل وضع ملء الشاشة؛
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">يسحب ويكبّر عرضًا واحدًا بملء الشاشة</a>؛
@@ -18094,6 +18186,7 @@ ditingkatkan untuk membuat tampilan yang lebih presisi</span>.
 <b>R</b> membuka kembali jendela tengah;
 <b>C</b> memusatkan kembali semua;
 <b>T</b> mengubah tema warna;
+<b>S</b> menghaluskan pita warna;
 <b>U</b> menyorot piksel yang belum selesai;
 <b mac="&#x23CE;">Enter</b> mengalihkan layar penuh;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">menggeser dan memperbesar satu tampilan layar penuh</a>;
@@ -18175,6 +18268,7 @@ ser aumentado para criar exibições mais precisas</span>.
 <b>R</b> reabre janelas intermediárias;
 <b>C</b> recentraliza todas;
 <b>T</b> muda o tema de cores;
+<b>S</b> suaviza as faixas de cor;
 <b>U</b> destaca pixels inacabados;
 <b mac="&#x23CE;">Enter</b> alterna tela cheia;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">arrasta e amplia uma única vista em tela cheia</a>;
@@ -18257,6 +18351,7 @@ cela peut être augmenté pour créer des affichages plus précis</span>.
 <b>R</b> rouvre les fenêtres intermédiaires ;
 <b>C</b> recentre toutes ;
 <b>T</b> change le thème de couleur ;
+<b>S</b> adoucit les bandes de couleur ;
 <b>U</b> met en évidence les pixels inachevés ;
 <b mac="&#x23CE;">Entrée</b> bascule en plein écran ;
 <b mac="&#8997;&#x23CE;">Alt-Entrée</b> <a class="exploremode">déplace et agrandit une seule vue en plein écran</a> ;
@@ -18341,6 +18436,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">軌道</a>を示�
 <b>R</b> 中間ウィンドウを再度開く；
 <b>C</b> すべてを再センタリング；
 <b>T</b> カラーテーマを変更；
+<b>S</b> 色の縞を滑らかに；
 <b>U</b> 未完了のピクセルをハイライト；
 <b mac="&#x23CE;">Enter</b> フルスクリーンを切り替え；
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">全画面の一つのビューをドラッグとピンチで操作</a>；
@@ -18440,6 +18536,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">орбиты</a><
 <b>R</b> повторно открывает промежуточные окна;
 <b>C</b> перецентрирует все;
 <b>T</b> меняет цветовую тему;
+<b>S</b> сглаживает цветные полосы;
 <b>U</b> выделяет незавершенные пиксели;
 <b mac="&#x23CE;">Enter</b> переключает полноэкранный режим;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">открывает один полноэкранный вид для перетаскивания и масштабирования</a>;
@@ -18524,6 +18621,7 @@ und dies kann erhöht werden, um präzisere Anzeigen zu erstellen</span>.
 <b>R</b> öffnet Zwischenfenster erneut;
 <b>C</b> zentriert alle neu;
 <b>T</b> ändert das Farbschema;
+<b>S</b> glättet die Farbstufen;
 <b>U</b> hebt unfertige Pixel hervor;
 <b mac="&#x23CE;">Enter</b> schaltet Vollbild um;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">öffnet eine Vollbildansicht zum Ziehen und Zoomen</a>;

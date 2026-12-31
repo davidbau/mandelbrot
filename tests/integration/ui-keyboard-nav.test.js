@@ -416,4 +416,24 @@ describe('Keyboard Navigation Tests', () => {
       expect(newState.canvasStyleWidth).toBe(newState.cssDimsWidth + 'px');
     }, TEST_TIMEOUT);
   }, TEST_TIMEOUT);
+
+  test('S makes colors smooth, and pressing it again restores the bands', async () => {
+    const colors = () => page.evaluate(async () => {
+      const { grid } = explorer;
+      while (grid.currentUpdateProcess || !(grid.views[0]?.un === 0)) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const { dimsWidth, dimsHeight } = explorer.config;
+      const { data } = grid.canvas(0).getContext('2d').getImageData(0, 0, dimsWidth, dimsHeight);
+      return new Set(new Uint32Array(data.buffer)).size;
+    });
+    const banded = await colors();
+    await page.keyboard.press('s');
+    const smooth = await colors();
+    expect(smooth).toBeGreaterThan(2 * banded);
+    expect(page.url()).toMatch(/smooth=1/);
+    await page.keyboard.press('s');
+    expect(await colors()).toBeLessThan(1.5 * banded);
+    expect(page.url()).not.toMatch(/smooth/);
+  }, TEST_TIMEOUT);
 }, TEST_TIMEOUT);

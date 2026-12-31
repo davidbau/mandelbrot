@@ -91,6 +91,10 @@ Sets the color palette for rendering.
 ?theme=gray      # Grayscale for print or structural analysis
 ```
 
+### `smooth` - Smooth Colors
+
+`smooth=1` removes the bands between iteration counts. The **S** key switches it on and off. See [Colors](COLORS.md#smooth-colors).
+
 ### `unk` - Unknown Pixel Color
 
 Sets the color for pixels that are still being computed.

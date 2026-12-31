@@ -124,6 +124,22 @@ neon: (i, frac, fracD, fracL, s) => {
 **`gray`:** A simple grayscale theme. The brightness is calculated from the pixel's rank in the histogram, making it useful for analyzing the fractal's structure without the distraction of color.
 
 
+## Smooth Colors
+
+Pixels that escape at the same iteration normally have the same color, which gives the bands that many people like. With **S** or `smooth=1`, colors change gradually instead. The themes stay the same, but get a fractional iteration count.
+
+When a pixel escapes, the worker follows it for a few more iterations, until |z| > 32, and derives the point between iterations where |z| passed 2 (`smoothFraction`):
+
+```
+fraction = steps - log(log2 |z|) / log(exponent)
+```
+
+All boards share this code. It runs in double precision on the CPU, because by then only the leading digits of z matter. Brightness comes from the histogram, which has a limited number of entries, so `View.interpolateHistogram` also changes it gradually between them.
+
+A zoomed view can normally take iteration counts from nearby pixels of its parent. A fraction is only right for the exact point, so with smooth colors, only black pixels are inherited.
+
+[Explore mode](EXPLORE-MODE.md) always uses smooth colors.
+
 ## Rendering Optimization
 
 To minimize expensive `fillStyle` changes, pixels are rendered in sorted order based on their iteration count. This allows the renderer to set the color once and then draw all pixels that share that color, rather than setting the color for every single pixel. For a one-megapixel image with only a few hundred unique iteration values, this is a major performance win.
