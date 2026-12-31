@@ -57,7 +57,7 @@ describe('Converged z position (red dots)', () => {
           const p = view.currentp(i);
           if (z && p && p > 0) {
             // Calculate the period
-            const period = fibonacciPeriod(p);
+            const period = p;
 
             // Get z values from QDc format (8 elements: 4 real + 4 imag)
             let zr = z[0] + (z[1] || 0) + (z[2] || 0) + (z[3] || 0);
@@ -146,7 +146,7 @@ describe('Converged z position (red dots)', () => {
           const c = view.currentc(i);
           const p = view.currentp(i);
           if (z && p && p > 0) {
-            const period = fibonacciPeriod(p);
+            const period = p;
 
             // Get z values from QDc format (8 elements: 4 real + 4 imag)
             let zr = z[0] + (z[1] || 0) + (z[2] || 0) + (z[3] || 0);

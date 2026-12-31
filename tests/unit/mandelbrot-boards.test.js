@@ -130,6 +130,8 @@ describe('Mandelbrot Board Computations', () => {
         return { error: `Failed to create board: ${e.message}` };
       }
 
+      const chaoticAtStart = board.ch;
+
       // Run iterations until complete or max iterations reached
       let iterCount = 0;
       const startTime = Date.now();
@@ -157,6 +159,7 @@ describe('Mandelbrot Board Computations', () => {
         diverged: board.di,
         converged: converged,
         chaotic: board.ch || 0,
+        chaoticAtStart,
         iterations: board.it,
         totalPixels: config.dimsArea,
         timedOut: board.un > 0,
@@ -246,8 +249,9 @@ describe('Mandelbrot Board Computations', () => {
       const result = await computeRegion(TEST_LOCATIONS.feigenbaumPoint, 'cpu');
 
       expect(result.error).toBeUndefined();
-      // Should have chaotic pixels detected on the spike
-      expect(result.chaotic).toBeGreaterThan(0);
+      // Pixels on the spike are recognized, and then finish as soon as they return
+      expect(result.chaoticAtStart).toBeGreaterThan(0);
+      expect(result.chaotic).toBeLessThan(result.chaoticAtStart);
     }, TEST_TIMEOUT);
   });
 

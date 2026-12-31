@@ -45,7 +45,7 @@ describe('Agreement with brute-force iteration', () => {
   ];
 
   for (const inherit of [1, 0]) {
-    test.failing.each(hardSpots)(`no false black at the %s, inherit=${inherit}`,
+    test.each(hardSpots)(`no false black at the %s, inherit=${inherit}`,
       async (name, params, xFraction) => {
         const counts = await clickAndCompare(`${params}&pixelratio=2&inherit=${inherit}`, xFraction);
         for (const c of counts) {

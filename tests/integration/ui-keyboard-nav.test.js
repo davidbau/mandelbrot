@@ -124,8 +124,12 @@ describe('Keyboard Navigation Tests', () => {
       await page.evaluate(() => {
         window.explorer.redrawProcess.start();
       });
-      // Wait for redraw to complete
-      await page.waitForTimeout(100);
+      // Wait for the redraw to reach the canvas; if it never does, the check below fails
+      await page.waitForFunction(([pos, r, g, b]) => {
+        const canvas = window.explorer.grid.canvas(0);
+        const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+        return data[pos] !== r || data[pos + 1] !== g || data[pos + 2] !== b;
+      }, [beforePixels[0][3], ...beforePixels[0].slice(0, 3)], { timeout: 5000 }).catch(() => {});
 
       // Sample the same pixel positions after theme change
       const afterPixels = await page.evaluate((positions) => {

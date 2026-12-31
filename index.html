@@ -1709,7 +1709,7 @@ class View {
   debugStatus() {
     const debugGraph = this.renderHiGraph(600, 300);
     const maxPeriod = this.convergedData.values().map(
-        d => fibonacciPeriod(d.p)).reduce((a, b) => Math.max(a, b), 0);
+        d => d.p).reduce((a, b) => Math.max(a, b), 0);
     const maxEscape = this.nn.reduce((a, b) => Math.max(a, b), 0)
     this.nn.reduce((iMin, x, i, arr) => x < arr[iMin] ? i : iMin, 0);
     const boardName = this.boardType || 'Board';
@@ -1965,7 +1965,7 @@ class Grid {
         }
         const centerConverged = parentView.convergedData.get(parentIdx);
         if (!centerConverged) continue;
-        keyMap[parentIdx] = -fibonacciPeriod(centerConverged.p);
+        keyMap[parentIdx] = -centerConverged.p;
       }
     }
 
@@ -5156,17 +5156,17 @@ class OrbitComputer {
         if (view.nn[j] > 0) {
           title += MSG.diverges_in_ + view.nn[j];
         } else {
-          let period = fibonacciPeriod(view.currentp(j));
+          const period = view.currentp(j);
+          const iters = formatLargeInt(-view.nn[j]);
           if (period == 1) {
-            title += MSG.converges_after_ + formatLargeInt(view.currentp(j));
+            title += MSG.converges_after_ + iters;
           } else {
-            const iters = formatLargeInt(view.currentp(j));
-            const periodStr = formatLargeInt(period);
-            title += MSG.after_ + iters + MSG.period_ + periodStr;
+            title += MSG.after_ + iters + MSG.period_ + formatLargeInt(period);
           }
-          let clen = fibonacciPeriod(view.currentp(j));
+          const clen = period;
           // z is already in QD complex format (8 elements)
-          cyc = z ? this.suborbit(z, c, clen) : [];
+          const cycle = z && refineCycle(z, c, clen, this.explorer.config.exponent);
+          cyc = z ? this.suborbit(cycle ? cycle.z : z, c, clen) : [];
         }
       } else {
         ongoing = true;
@@ -5828,8 +5828,8 @@ class Board {
     this.effort = 100;      // Benchmarked: 4.4 ns/px-iter (baseline)
 
     this.pix = this.pixelSize;
-    this.epsilon = this.pix / 10;
-    this.epsilon2 = this.pix * 10;
+    this.epsilon = this.pix / 10;    // Unit for the reference orbit's threading distance
+    this.epsilon2 = this.pix * 10;   // An orbit this near its checkpoint may be in a cycle
 
     this.lastTime = 0;      // Time last message sent out
     this.changeList = [];   // List of new data to send
@@ -5909,13 +5909,75 @@ class Board {
     return board;
   }
 
+  // Compare z with the checkpoint. Returns true if the pixel is proven to be inside.
+  checkConvergence(m, distance) {
+    const firstVisit = this.tracker.baseIter[m] === 0;
+    let action = KEEP_CHECKPOINT;
+    if (this.atCheckpoint || firstVisit) {
+      action = MOVE_CHECKPOINT;
+      this.tracker.restartConfirmation(m);
+    } else if (distance <= this.epsilon2) {
+      action = this.tracker.judgeReturn(m, distance, this.it);
+    }
+    if (action === CERTIFIED) {
+      this.nn[m] = -this.it;
+      this.pp[m] = this.it - this.tracker.baseIter[m];
+      return true;
+    }
+    if (action === MOVE_CHECKPOINT) {
+      this.setCheckpoint(m);
+      this.tracker.moveCheckpoint(m, this.it);
+    }
+    return false;
+  }
+
   inspike(re, im) {
     // We do not iterate infinitely for chaotic points in the spike.
     // -1.401155 is the Feigenbaum point boundary
-    return (im == 0.0 && re > -2.0 && re < -1.401155 &&
+    return (im == 0.0 && re >= -2.0 && re < -1.401155 &&
             this.config.exponent == 2);
   }
 
+  // Check a slow pixel that a float32 board has found to be caught in a cycle, given
+  // the z it reached. Returns 0 if the pixel really is inside. Otherwise returns the
+  // iteration where the orbit, repeated in float64, escapes.
+  escapeMissedByFloat32(index, iter, z, period) {
+    if (iter < FLOAT32_TRUST || this.pix < 1e-13) return 0;  // Too deep for float64
+    const { dimsWidth, dimsHeight, exponent } = this.config;
+    const x = index % dimsWidth, y = Math.floor(index / dimsWidth);
+    const cr = qdToNumber(this.re) + (x - dimsWidth / 2) * this.pix;
+    const ci = qdToNumber(this.im) + (dimsHeight / 2 - y) * this.pix;
+    if (this.inspike(cr, ci)) return 0;
+    const zQD = toQDc(z);
+    const zr0 = qdToNumber(zQD.slice(0, 4)), zi0 = qdToNumber(zQD.slice(4, 8));
+    if (hasAttractingCycle(zr0, zi0, cr, ci, period, exponent)) return 0;
+
+    let zr = cr, zi = ci;
+    for (let i = 1; i < BOUNDARY_PATIENCE; i++) {
+      if (zr * zr + zi * zi > 4) return i;
+      let pr = zr, pi = zi;
+      for (let k = 1; k < exponent; k++) {
+        const t = pr * zr - pi * zi;
+        pi = pr * zi + pi * zr;
+        pr = t;
+      }
+      zr = pr + cr;
+      zi = pi + ci;
+    }
+    return 0;
+  }
+
+  // Call visit(x, y) for each pixel on the spike
+  forEachSpikePixel(visit) {
+    const { dimsWidth, dimsHeight } = this.config;
+    const re = qdToNumber(this.re), im = qdToNumber(this.im);
+    for (let y = 0; y < dimsHeight; y++) {
+      if (im + (dimsHeight / 2 - y) * this.pix !== 0) continue;
+      for (let x = 0; x < dimsWidth; x++) {
+        if (this.inspike(re + (x - dimsWidth / 2) * this.pix, 0)) visit(x, y);
+      }
+    }
+  }
 
   unfinished() {
     // Chaotic points in the spike counted as finished after max iterations.
@@ -5924,10 +5986,80 @@ class Board {
   }
 }
 
+// What to do when an orbit comes back near its checkpoint.
+const KEEP_CHECKPOINT = 0, MOVE_CHECKPOINT = 1, CERTIFIED = 2;
+
+// How closely an orbit is being followed. Every real c in the spike is inside the
+// set, though most orbits there are chaotic: these need no proof, only a return.
+// CONFIRMING means tracking, and one return has passed the attraction test since
+// the last Fibonacci checkpoint.
+const NOT_TRACKING = 0, TRACKING = 1, KNOWN_INSIDE = 2, CONFIRMING = 3;
+
+// Follows each pixel's orbit from its checkpoint, for the CPU boards.
+// Derivatives are only computed once a pixel has come back near its checkpoint,
+// because most pixels never do.
+class AttractionTracker {
+  constructor(area) {
+    this.baseIter = new Float64Array(area);  // Iteration of the checkpoint, 0 = none
+    this.tracking = new Uint8Array(area);    // NOT_TRACKING, TRACKING, ...
+    this.der = new Float64Array(area * 2);   // dz/dbase
+    this.curv = new Float64Array(area * 2);  // d2z/dbase2
+  }
+
+  moveCheckpoint(m, iter) {
+    this.baseIter[m] = iter;
+    this.der[m * 2] = 1;
+    this.der[m * 2 + 1] = 0;
+    this.curv[m * 2] = this.curv[m * 2 + 1] = 0;
+  }
+
+  restartConfirmation(m) {
+    if (this.tracking[m] === CONFIRMING) this.tracking[m] = TRACKING;
+  }
+
+  // The orbit is within `distance` of its checkpoint: is it caught in a cycle?
+  judgeReturn(m, distance, iter) {
+    if (this.tracking[m] === KNOWN_INSIDE) return CERTIFIED;
+    if (this.tracking[m] === NOT_TRACKING) {
+      this.tracking[m] = TRACKING;
+      return MOVE_CHECKPOINT;
+    }
+    const derR = this.der[m * 2], derI = this.der[m * 2 + 1];
+    if (isOnBoundary(distance, derR, derI, iter, this.baseIter[m])) return CERTIFIED;
+    if (isAttracting(distance, derR, derI, this.curv[m * 2], this.curv[m * 2 + 1])) {
+      if (this.tracking[m] === CONFIRMING) return CERTIFIED;
+      this.tracking[m] = CONFIRMING;
+      return MOVE_CHECKPOINT;
+    }
+    // Keep the checkpoint, because a longer cycle may be the attracting one
+    return KEEP_CHECKPOINT;
+  }
+
+  // Apply the chain rule for one step z -> z^exponent + c.
+  advance(m, zr, zi, exponent) {
+    if (this.tracking[m] === NOT_TRACKING) return;
+    const m2 = m * 2, m2i = m2 + 1;
+    let pr = 1, pi = 0;  // z^(exponent-2)
+    for (let k = 2; k < exponent; k++) {
+      [pr, pi] = [pr * zr - pi * zi, pr * zi + pi * zr];
+    }
+    const f1r = exponent * (pr * zr - pi * zi), f1i = exponent * (pr * zi + pi * zr);
+    const f2r = exponent * (exponent - 1) * pr, f2i = exponent * (exponent - 1) * pi;
+    const dr = this.der[m2], di = this.der[m2i];
+    const cr = this.curv[m2], ci = this.curv[m2i];
+    const sr = dr * dr - di * di, si = 2 * dr * di;
+    this.curv[m2] = f2r * sr - f2i * si + f1r * cr - f1i * ci;
+    this.curv[m2i] = f2r * si + f2i * sr + f1r * ci + f1i * cr;
+    this.der[m2] = f1r * dr - f1i * di;
+    this.der[m2i] = f1r * di + f1i * dr;
+  }
+}
+
 // CPU board using double precision arithmetic for shallow zoom depths.
 class CpuBoard extends Board {
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
+    this.tracker = new AttractionTracker(this.config.dimsArea);
     const sizeScalar = this.size;
     const reDD = qdToDD(this.re);
     const imDD = qdToDD(this.im);
@@ -5941,11 +6073,12 @@ class CpuBoard extends Board {
         this.cc.push(r, j);
         if (this.inspike(r, j)) {
           this.ch += 1;
+          this.tracker.tracking[y * this.config.dimsWidth + x] = KNOWN_INSIDE;
         }
       }
     }
     this.zz = this.cc.slice();  // Start with z = c
-    this.bb = this.cc.slice();  // Initial checkpoint = c
+    this.bb = [];  // Checkpoint z, set at the first iteration
     // Initialize active pixel list, excluding precomputed pixels
     this.ss = [];
     for (let i = 0; i < this.config.dimsArea; i++) {
@@ -5983,16 +6116,12 @@ class CpuBoard extends Board {
     board.cc = [];
     board.zz = [];
     board.bb = [];
-    board.pp = [];
     for (let i = 0; i < serialized.ss.length; i++) {
       const index = serialized.ss[i];
       board.cc[index * 2] = cc[index * 2];
       board.cc[index * 2 + 1] = cc[index * 2 + 1];
       board.zz[index * 2] = serialized.zz[i * 2];
       board.zz[index * 2 + 1] = serialized.zz[i * 2 + 1];
-      board.bb[index * 2] = serialized.bb[i * 2];
-      board.bb[index * 2 + 1] = serialized.bb[i * 2 + 1];
-      board.pp[index] = serialized.pp[i];
     }
 
     // Restore precomputed points state
@@ -6017,8 +6146,6 @@ class CpuBoard extends Board {
       ...(await super.serialize()),
       ss: this.ss,
       zz: this.ss.flatMap(i => [this.zz[i*2], this.zz[i*2+1]]),
-      bb: this.ss.flatMap(i => [this.bb[i*2], this.bb[i*2+1]]),
-      pp: this.ss.map(index => this.pp[index]),
       completedIndexes,
       completedNn,
     }
@@ -6030,16 +6157,7 @@ class CpuBoard extends Board {
       let changes = null;
       const results = [0, 0, 0];
       let s = this.ss;    // speedy list of active pixel indices to compute
-      // Update checkpoints at fibonacciPeriod intervals (returns 1 at Fibonacci points)
-      if (fibonacciPeriod(this.it) == 1) {
-        for (let t = 0; t < s.length; ++t) {
-          let m = s[t];
-          if (this.nn[m]) continue;
-          this.bb[m * 2] = this.zz[m * 2];      // bb = checkpoint z position
-          this.bb[m * 2 + 1] = this.zz[m * 2 + 1];
-          this.pp[m] = 0;  // Reset pp (period = iter when convergence first detected)
-        }
-      }
+      this.atCheckpoint = fibonacciPeriod(this.it) === 1;
       for (let t = 0; t < s.length; ++t) {
         const index = s[t];
         const computeResult = this.compute(index);
@@ -6051,7 +6169,7 @@ class CpuBoard extends Board {
             changes.vv.push({
               index: index,
               z: [this.zz[index * 2], this.zz[index * 2 + 1]],  // float64 pair
-              p: this.pp[index]  // period
+              p: this.pp[index]  // cycle length
             });
           } else {
             changes.nn.push(index);
@@ -6126,6 +6244,14 @@ class CpuBoard extends Board {
       this.nn[m] = this.it;
       return 1;  // Diverged
     }
+    const distance = Math.abs(this.bb[m2] - r) + Math.abs(this.bb[m2i] - j);
+    if (this.checkConvergence(m, distance)) {
+      if (this.inspike(this.cc[m2], this.cc[m2i]) && this.ch > 0) {
+        this.ch -= 1;
+      }
+      return -1;  // Converged
+    }
+    this.tracker.advance(m, r, j, this.config.exponent);
     // Mandelbrot iteration: z = z^exponent + c
     let ra = r2 - j2;
     let ja = 2 * r * j;
@@ -6138,23 +6264,12 @@ class CpuBoard extends Board {
     ja += this.cc[m2i];
     this.zz[m2] = ra;
     this.zz[m2i] = ja;
-    // Check convergence: compare current z to checkpoint
-    const rb = this.bb[m2];
-    const jb = this.bb[m2i];
-    const db = Math.abs(rb - ra) + Math.abs(jb - ja);  // distance from checkpoint
-    const epsilon = this.epsilon;
-    const epsilon2 = this.epsilon2;
-    if (db <= epsilon2) {
-      if (!this.pp[m]) { this.pp[m] = this.it; }  // Record iter when first detected
-      if (db <= epsilon) {
-        this.nn[m] = -this.it;
-        if (this.inspike(this.cc[m2], this.cc[m2i]) && this.ch > 0) {
-          this.ch -= 1;
-        }
-        return -1;  // Converged
-      }
-    }
     return 0;  // Continue iterating
+  }
+
+  setCheckpoint(m) {
+    this.bb[m * 2] = this.zz[m * 2];
+    this.bb[m * 2 + 1] = this.zz[m * 2 + 1];
   }
 
 }
@@ -6164,12 +6279,7 @@ class CpuBoard extends Board {
 class QDCpuBoard extends Board {
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
-    // Override epsilon for QD precision - need much tighter thresholds
-    // to avoid false convergence detection at deep zoom.
-    // Base Board uses pix/10 and pix*10, but for direct QD iteration
-    // we need thresholds much smaller than pixel size.
-    this.epsilon = this.pix * 1e-20;   // Final convergence threshold
-    this.epsilon2 = this.pix * 1e-15;  // Getting close threshold
+    this.tracker = new AttractionTracker(this.config.dimsArea);
     this.effort = 11200;  // Benchmarked: 493 ns/px-iter, 112× slower than CPU
     // Use QD-precision values from getters
     // IMPORTANT: At deep zoom (z > 1e30), double precision cannot represent
@@ -6210,11 +6320,12 @@ class QDCpuBoard extends Board {
         const j = jQD[0] + jQD[1] + jQD[2] + jQD[3];
         if (this.inspike(r, j)) {
           this.ch += 1;
+          this.tracker.tracking[y * this.config.dimsWidth + x] = KNOWN_INSIDE;
         }
       }
     }
     this.zz = this.cc.slice();  // Start with z = c
-    this.bb = this.cc.slice();  // Initial checkpoint = c
+    this.bb = [];  // Checkpoint z, set at the first iteration
     // Initialize active pixel list, excluding precomputed pixels
     this.ss = [];
     for (let i = 0; i < this.config.dimsArea; i++) {
@@ -6252,16 +6363,13 @@ class QDCpuBoard extends Board {
     board.cc = [];
     board.zz = [];
     board.bb = [];
-    board.pp = [];
     for (let i = 0; i < serialized.ss.length; i++) {
       const index = serialized.ss[i];
       const i8 = index * 8;
       for (let j = 0; j < 8; j++) {
         board.cc[i8 + j] = cc[i8 + j];
         board.zz[i8 + j] = serialized.zz[i * 8 + j];
-        board.bb[i8 + j] = serialized.bb[i * 8 + j];
       }
-      board.pp[index] = serialized.pp[i];
     }
 
     // Restore precomputed points state
@@ -6290,12 +6398,6 @@ class QDCpuBoard extends Board {
         return [this.zz[i8], this.zz[i8+1], this.zz[i8+2], this.zz[i8+3],
                 this.zz[i8+4], this.zz[i8+5], this.zz[i8+6], this.zz[i8+7]];
       }),
-      bb: this.ss.flatMap(i => {
-        const i8 = i * 8;
-        return [this.bb[i8], this.bb[i8+1], this.bb[i8+2], this.bb[i8+3],
-                this.bb[i8+4], this.bb[i8+5], this.bb[i8+6], this.bb[i8+7]];
-      }),
-      pp: this.ss.map(index => this.pp[index]),
       completedIndexes,
       completedNn,
     }
@@ -6306,18 +6408,7 @@ class QDCpuBoard extends Board {
     for (let batch = 0; batch < targetIters && this.un > 0; batch++) {
       let changes = null;
       let s = this.ss;    // speedy list of active pixel indices to compute
-      // Update checkpoints at fibonacciPeriod intervals (returns 1 at Fibonacci points)
-      if (fibonacciPeriod(this.it) == 1) {
-        for (let t = 0; t < s.length; ++t) {
-          let m = s[t];
-          if (this.nn[m]) continue;
-          const m8 = m * 8;
-          for (let i = 0; i < 8; i++) {
-            this.bb[m8 + i] = this.zz[m8 + i];
-          }
-          this.pp[m] = 0;  // Reset pp (period = iter when convergence first detected)
-        }
-      }
+      this.atCheckpoint = fibonacciPeriod(this.it) === 1;
       for (let t = 0; t < s.length; ++t) {
         const index = s[t];
         const computeResult = this.compute(index);
@@ -6332,7 +6423,7 @@ class QDCpuBoard extends Board {
               index: index,
               z: [this.zz[m8], this.zz[m8+1], this.zz[m8+2], this.zz[m8+3],
                   this.zz[m8+4], this.zz[m8+5], this.zz[m8+6], this.zz[m8+7]],
-              p: this.pp[index]  // period
+              p: this.pp[index]  // cycle length
             });
           } else {
             changes.nn.push(index);
@@ -6391,6 +6482,24 @@ class QDCpuBoard extends Board {
       return 1;  // Diverged
     }
 
+    // Check convergence: compare current z to checkpoint
+    // IMPORTANT: Must compute difference in QD precision FIRST, then convert to double.
+    // If we sum to double first and then subtract, we lose precision due to catastrophic
+    // cancellation when z ≈ 2 (fixed point) and differences are at 1e-35 scale.
+    const bbR = [this.bb[m8], this.bb[m8+1], this.bb[m8+2], this.bb[m8+3]];
+    const bbI = [this.bb[m8+4], this.bb[m8+5], this.bb[m8+6], this.bb[m8+7]];
+    const distance = Math.abs(qdToNumber(toQDSub(zr, bbR))) +
+                     Math.abs(qdToNumber(toQDSub(zi, bbI)));
+    if (this.checkConvergence(m, distance)) {
+      const cR = this.cc[m8] + this.cc[m8+1] + this.cc[m8+2] + this.cc[m8+3];
+      const cI = this.cc[m8+4] + this.cc[m8+5] + this.cc[m8+6] + this.cc[m8+7];
+      if (this.inspike(cR, cI) && this.ch > 0) {
+        this.ch -= 1;
+      }
+      return -1;  // Converged
+    }
+    this.tracker.advance(m, qdToNumber(zr), qdToNumber(zi), 2);
+
     const newZr = toQDSub(zr2, zi2); // zr² - zi²
     const newZi = toQDDouble(zri);   // 2 * zr * zi
 
@@ -6406,31 +6515,13 @@ class QDCpuBoard extends Board {
     this.zz[m8+4] = finalZi[0]; this.zz[m8+5] = finalZi[1];
     this.zz[m8+6] = finalZi[2]; this.zz[m8+7] = finalZi[3];
 
-    // Check convergence: compare current z to checkpoint
-    // IMPORTANT: Must compute difference in QD precision FIRST, then convert to double.
-    // If we sum to double first and then subtract, we lose precision due to catastrophic
-    // cancellation when z ≈ 2 (fixed point) and differences are at 1e-35 scale.
-    const bbR = [this.bb[m8], this.bb[m8+1], this.bb[m8+2], this.bb[m8+3]];
-    const bbI = [this.bb[m8+4], this.bb[m8+5], this.bb[m8+6], this.bb[m8+7]];
-    const diffR = toQDSub(finalZr, bbR);
-    const diffI = toQDSub(finalZi, bbI);
-    const db = Math.abs(diffR[0] + diffR[1] + diffR[2] + diffR[3]) +
-               Math.abs(diffI[0] + diffI[1] + diffI[2] + diffI[3]);
-    const epsilon = this.epsilon;
-    const epsilon2 = this.epsilon2;
-    if (db <= epsilon2) {
-      if (!this.pp[m]) { this.pp[m] = this.it; }  // Record iter when first detected
-      if (db <= epsilon) {
-        this.nn[m] = -this.it;
-        const cR = this.cc[m8] + this.cc[m8+1] + this.cc[m8+2] + this.cc[m8+3];
-        const cI = this.cc[m8+4] + this.cc[m8+5] + this.cc[m8+6] + this.cc[m8+7];
-        if (this.inspike(cR, cI) && this.ch > 0) {
-          this.ch -= 1;
-        }
-        return -1;  // Converged
-      }
-    }
     return 0;  // Continue iterating
+  }
+
+  setCheckpoint(m) {
+    for (let i = m * 8; i < m * 8 + 8; i++) {
+      this.bb[i] = this.zz[i];
+    }
   }
 }
 
@@ -6951,7 +7042,8 @@ class CpuZhuoranBaseBoard extends Board {
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
 
-    // Per-pixel thread tracking for convergence detection
+    // Per-pixel tracking for convergence detection
+    this.tracker = new AttractionTracker(this.config.dimsArea);
     this.currentThreadIter = new Array(this.config.dimsArea).fill(0);
     this.threadDeltaRe = new Array(this.config.dimsArea).fill(0);
     this.threadDeltaIm = new Array(this.config.dimsArea).fill(0);
@@ -7036,6 +7128,7 @@ class CpuZhuoranBaseBoard extends Board {
         const ci = refIm + dci;
         if (this.inspike(cr, ci)) {
           this.ch += 1;
+          this.tracker.tracking[index] = KNOWN_INSIDE;
         }
       }
     }
@@ -7053,6 +7146,7 @@ class CpuZhuoranBaseBoard extends Board {
     for (let batch = 0; batch < targetIters && this.un > 0; batch++) {
       let changes = null;
       // Step 2: Iterate all active pixels using perturbation
+      this.atCheckpoint = fibonacciPeriod(this.it) === 1;
       const newPixelIndexes = [];
       for (const index of this.pixelIndexes) {
         if (this.nn[index]) continue;  // Skip finished pixels
@@ -7070,8 +7164,7 @@ class CpuZhuoranBaseBoard extends Board {
           } else {
             // Converged
             const index2 = index * 2;
-            const nextRefIter = this.refIter[index] + 1;
-            const ref = this.getRefOrbit(Math.min(nextRefIter, this.getRefOrbitLength() - 1));
+            const ref = this.getRefOrbit(this.refIter[index]);
             const dzr = this.dz[index2];
             const dzi = this.dz[index2 + 1];
             changes.vv.push({
@@ -7079,7 +7172,6 @@ class CpuZhuoranBaseBoard extends Board {
               z: this.refDzNative(ref, dzr, dzi),  // Native format (DDc or QDc)
               p: this.pp[index]
             });
-            this.nn[index] = -this.it;
             this.un -= 1;
             if (this.inspike(
               this.dc[index2] + this.getRefCReal(),
@@ -7173,6 +7265,11 @@ class CpuZhuoranBaseBoard extends Board {
 
     const exponent = this.config.exponent || 2;
 
+    if (this.checkConvergence(index, this.checkpointDistance(index))) {
+      return -1;  // Converged
+    }
+    this.tracker.advance(index, refR + dr, refI + di, exponent);
+
     // Build binomial powers: coeff * z_ref^power for each term
     let zPowR = refR;
     let zPowI = refI;
@@ -7210,55 +7307,37 @@ class CpuZhuoranBaseBoard extends Board {
     this.dz[index2] = newDr;
     this.dz[index2 + 1] = newDi;
 
-    // CONVERGENCE DETECTION: fibonacciPeriod returns 1 at Fibonacci checkpoints
-    const justUpdatedCheckpoint = (fibonacciPeriod(this.it) == 1);
-    if (justUpdatedCheckpoint) {
-      this.bb[index2] = dr;
-      this.bb[index2 + 1] = di;
-      this.pp[index] = 0;
-      this.currentThreadIter[index] = refIter;
-      this.threadDeltaRe[index] = 0;
-      this.threadDeltaIm[index] = 0;
-    } else {
-      // Incrementally advance threads when thread.next == refIter
-      let currentThread = this.currentThreadIter[index];
-      const thread = this.threading.getThread(currentThread);
-      if (thread.next == refIter) {
-        this.threadDeltaRe[index] += thread.deltaRe;
-        this.threadDeltaIm[index] += thread.deltaIm;
-        currentThread = thread.next;
-        this.currentThreadIter[index] = currentThread;
-      }
-
-      // Check convergence when currentThreadIter matches refIter
-      if (this.currentThreadIter[index] === refIter) {
-        const checkpoint_dr = this.bb[index2];
-        const checkpoint_di = this.bb[index2 + 1];
-        const dzDiffR = dr - checkpoint_dr;
-        const dzDiffI = di - checkpoint_di;
-        const totalDiffR = this.threadDeltaRe[index] + dzDiffR;
-        const totalDiffI = this.threadDeltaIm[index] + dzDiffI;
-        const db = Math.max(Math.abs(totalDiffR), Math.abs(totalDiffI));
-
-        const epsilon = this.epsilon;
-        const epsilon2 = this.epsilon2;
-        if (db <= epsilon2) {
-          if (!this.pp[index]) {
-            this.pp[index] = this.it - 1;
-          }
-          if (db <= epsilon) {
-            return -1;  // Converged via threading!
-          }
-        }
-      }
-    }
-
     // Update reference iteration counter
     this.refIter[index]++;
     if (this.refIter[index] > this.maxRefIter) {
       this.maxRefIter = this.refIter[index];
     }
     return 0;  // Continue iterating
+  }
+
+  setCheckpoint(index) {
+    this.bb[index * 2] = this.dz[index * 2];
+    this.bb[index * 2 + 1] = this.dz[index * 2 + 1];
+    this.currentThreadIter[index] = this.refIter[index];
+    this.threadDeltaRe[index] = 0;
+    this.threadDeltaIm[index] = 0;
+  }
+
+  // Distance between z and the checkpoint z, or Infinity when they follow parts
+  // of the reference orbit that are not linked by threads.
+  checkpointDistance(index) {
+    const refIter = this.refIter[index];
+    // Advance along the thread as the pixel passes each linked iteration
+    const thread = this.threading.getThread(this.currentThreadIter[index]);
+    if (thread.next === refIter) {
+      this.threadDeltaRe[index] += thread.deltaRe;
+      this.threadDeltaIm[index] += thread.deltaIm;
+      this.currentThreadIter[index] = refIter;
+    }
+    if (this.currentThreadIter[index] !== refIter) return Infinity;
+    const diffR = this.dz[index * 2] - this.bb[index * 2] + this.threadDeltaRe[index];
+    const diffI = this.dz[index * 2 + 1] - this.bb[index * 2 + 1] + this.threadDeltaIm[index];
+    return Math.abs(diffR) + Math.abs(diffI);
   }
 
   // Shared shouldRebase() method - works for both DD and QD
@@ -7302,11 +7381,6 @@ class CpuZhuoranBaseBoard extends Board {
       dc: this.pixelIndexes.flatMap(i => [this.dc[i*2], this.dc[i*2+1]]),
       dz: this.pixelIndexes.flatMap(i => [this.dz[i*2], this.dz[i*2+1]]),
       refIter: this.pixelIndexes.map(i => this.refIter[i]),
-      pp: this.pixelIndexes.map(i => this.pp[i]),
-      // Convergence detection state
-      currentThreadIter: this.pixelIndexes.map(i => this.currentThreadIter[i]),
-      threadDeltaRe: this.pixelIndexes.map(i => this.threadDeltaRe[i]),
-      threadDeltaIm: this.pixelIndexes.map(i => this.threadDeltaIm[i]),
       // Reference orbit state
       refOrbitEscaped: this.refOrbitEscaped,
       refIterations: this.refIterations,
@@ -7330,10 +7404,6 @@ class CpuZhuoranBaseBoard extends Board {
     board.dc = new Array(serialized.config.dimsArea * 2).fill(0);
     board.dz = new Array(serialized.config.dimsArea * 2).fill(0);
     board.refIter = new Array(serialized.config.dimsArea).fill(0);
-    board.pp = new Array(serialized.config.dimsArea).fill(0);
-    board.currentThreadIter = new Array(serialized.config.dimsArea).fill(0);
-    board.threadDeltaRe = new Array(serialized.config.dimsArea).fill(0);
-    board.threadDeltaIm = new Array(serialized.config.dimsArea).fill(0);
 
     const pixelIndexes = serialized.pixelIndexes || [];
     for (let i = 0; i < pixelIndexes.length; i++) {
@@ -7343,10 +7413,6 @@ class CpuZhuoranBaseBoard extends Board {
       board.dz[index * 2] = serialized.dz[i * 2];
       board.dz[index * 2 + 1] = serialized.dz[i * 2 + 1];
       board.refIter[index] = serialized.refIter[i];
-      board.pp[index] = serialized.pp[i];
-      board.currentThreadIter[index] = serialized.currentThreadIter[i];
-      board.threadDeltaRe[index] = serialized.threadDeltaRe[i];
-      board.threadDeltaIm[index] = serialized.threadDeltaIm[i];
     }
     board.pixelIndexes = pixelIndexes.slice();
 
@@ -7465,6 +7531,84 @@ class QDZhuoranBoard extends QDReferenceOrbitMixin(CpuZhuoranBaseBoard) {
     return board;
   }
 }
+
+// Convergence test shared by the WebGPU shaders. isAttracting() in mathCode
+// explains the certificate; this is the same test in WGSL. Distances and curv are
+// scaled so that they fit in float32 at any depth: curv holds sigma * d2z/dbase2,
+// and callers pass distances divided by sigma.
+const WGSL_ATTRACTION = `
+      const KEEP_CHECKPOINT = 0u;
+      const MOVE_CHECKPOINT = 1u;
+      const CERTIFIED = 2u;
+      const NOT_TRACKING = 0u;
+      const TRACKING = 1u;
+      const KNOWN_INSIDE = 2u;
+      const CONFIRMING = 3u;
+      const FLOAT_ERROR = 1.2e-7;  // Relative rounding error of float32
+      const BOUNDARY_PATIENCE = 1000000u;
+
+      // Derivatives of z with respect to the checkpoint z
+      struct Attraction {
+        der: vec2<f32>,
+        curv: vec2<f32>,
+      }
+
+      fn attraction_at_checkpoint() -> Attraction {
+        return Attraction(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 0.0));
+      }
+
+      fn cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+        return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+      }
+
+      fn norm1(a: vec2<f32>) -> f32 {
+        return abs(a.x) + abs(a.y);
+      }
+
+      // Checkpoints are at Fibonacci iterations. Returns (previous, next) with next >= iter.
+      fn fibonacci_checkpoints(iter: u32) -> vec2<u32> {
+        var fib = vec2<u32>(1u, 1u);
+        while (fib.y < iter) { fib = vec2<u32>(fib.y, fib.x + fib.y); }
+        return fib;
+      }
+
+      // Chain rule for one step z -> z^exponent + c
+      fn advance_attraction(a: Attraction, z: vec2<f32>, exponent: u32, sigma: f32) -> Attraction {
+        var zpow = vec2<f32>(1.0, 0.0);  // z^(exponent-2)
+        for (var k = 2u; k < exponent; k++) { zpow = cmul(zpow, z); }
+        let n = f32(exponent);
+        let f1 = n * cmul(zpow, z);
+        let f2 = n * (n - 1.0) * zpow;
+        return Attraction(
+          cmul(f1, a.der),
+          cmul(f2, cmul(a.der * sigma, a.der)) + cmul(f1, a.curv));
+      }
+
+      fn is_attracting(a: Attraction, distance: f32) -> bool {
+        let gap = length(vec2<f32>(1.0, 0.0) - a.der);
+        return length(a.der) + 4.0 * distance * norm1(a.curv) / gap < 1.0;
+      }
+
+      fn is_on_boundary(a: Attraction, distance: f32, iter: u32, base_iter: u32) -> bool {
+        return iter >= BOUNDARY_PATIENCE && iter / 1000u >= iter - base_iter &&
+          (distance == 0.0 || abs(length(a.der) - 1.0) < 0.01);
+      }
+
+      // The orbit is near its checkpoint: is it caught in a cycle? Same decisions as
+      // AttractionTracker.judgeReturn(). Returns (action, new value for tracking).
+      fn judge_return(a: Attraction, tracking: u32,
+          distance: f32, rounding: f32, iter: u32, base_iter: u32) -> vec2<u32> {
+        if (tracking == NOT_TRACKING) { return vec2<u32>(MOVE_CHECKPOINT, TRACKING); }
+        if (tracking == KNOWN_INSIDE || is_on_boundary(a, distance, iter, base_iter)) {
+          return vec2<u32>(CERTIFIED, tracking);
+        }
+        if (is_attracting(a, distance + rounding)) {
+          return vec2<u32>(
+            select(MOVE_CHECKPOINT, CERTIFIED, tracking == CONFIRMING), CONFIRMING);
+        }
+        return vec2<u32>(KEEP_CHECKPOINT, tracking);
+      }
+`;
 
 // WebGPU-accelerated Mandelbrot computation using single-precision float32
 // GPU computes all pixels in parallel using standard Mandelbrot iteration
@@ -8185,9 +8329,12 @@ class GpuBaseBoard extends Board {
    *   2. Flush precomputed points before the head batch's start iteration
    *   3. Inner loop: parse results, accumulate into batchResultsRead
    *   4. On batch completion: merge precomputed, sort, queue to changeList
+   *
+   * All boards keep orig_index, iter, status and base_iter in fields 0-3 of a record.
+   * Each board has its own readZ(u32, f32, record).
    */
   processResultsData(data, count) {
-    const STRIDE = 8;  // 8 u32s per record for GpuBoard
+    const STRIDE = this.constructor.STRIDE;
     const pixelU32 = new Uint32Array(data);
     const pixelF32 = new Float32Array(data);
     const debugReadback = hasDebugFlag(this.config, 'rb');
@@ -8210,13 +8357,11 @@ class GpuBaseBoard extends Board {
 
       // Step 3: INNER LOOP - Process available data for this batch
       while (batch.remainingPixelCount > 0 && dataIndex < count) {
-        const idx8 = dataIndex * STRIDE;
-        const origIndex = pixelU32[idx8 + 0];
-        const iters = pixelU32[idx8 + 1];
-        const status = pixelU32[idx8 + 2];
-        const period = pixelU32[idx8 + 3];
-        const zr = pixelF32[idx8 + 4];
-        const zi = pixelF32[idx8 + 5];
+        const record = dataIndex * STRIDE;
+        const origIndex = pixelU32[record + 0];
+        const iters = pixelU32[record + 1];
+        const status = pixelU32[record + 2];
+        const baseIter = pixelU32[record + 3];
 
         // Skip already processed pixels (can happen with staging overlap race)
         if (this.nn[origIndex] !== 0) {
@@ -8247,23 +8392,31 @@ class GpuBaseBoard extends Board {
           }
         }
 
-        // Update board state
+        if (this.inSpike && this.inSpike[origIndex] && this.ch > 0) this.ch -= 1;
         if (status === 1) {  // Diverged
           this.nn[origIndex] = iters;
           this.pp[origIndex] = 1;
           this.di++;
-          if (this.inSpike && this.inSpike[origIndex] && this.ch > 0) this.ch -= 1;
-        } else if (status === 2) {  // Converged
-          this.nn[origIndex] = -iters;
-          this.pp[origIndex] = period;  // Use GPU period directly (matches CpuBoard convention)
-          if (this.inSpike && this.inSpike[origIndex] && this.ch > 0) this.ch -= 1;
+          this.batchResultsRead.push({ iter: iters, nn: [origIndex], vv: [] });
+        } else {  // Converged
+          const z = this.readZ(pixelU32, pixelF32, record);
+          const p = iters - baseIter;  // Cycle length
+          const escape = this.escapeMissedByFloat32(origIndex, iters, z, p);
+          if (escape) {
+            // Report it now, outside the batch, at the iteration it should have had
+            this.nn[origIndex] = escape;
+            this.pp[origIndex] = 1;
+            this.di++;
+            this.queueChanges({ iter: escape, nn: [origIndex], vv: [] });
+            batch.originalPixelCount--;
+          } else {
+            this.nn[origIndex] = -iters;
+            this.pp[origIndex] = p;
+            this.batchResultsRead.push({
+              iter: iters, nn: [], vv: [{ index: origIndex, z, p }]
+            });
+          }
         }
-
-        // Accumulate into batchResultsRead
-        const change = status === 1
-          ? { iter: iters, nn: [origIndex], vv: [] }
-          : { iter: iters, nn: [], vv: [{ index: origIndex, z: [zr, zi], p: this.pp[origIndex] }] };
-        this.batchResultsRead.push(change);
 
         this.deadSinceCompaction++;
         batch.remainingPixelCount--;
@@ -8500,16 +8653,13 @@ class GpuBaseBoard extends Board {
 // WebGPU board using float32 arithmetic for shallow zoom depths.
 // Uses sparse buffer compaction to improve performance as pixels complete.
 class GpuBoard extends GpuBaseBoard {
-  static BYTES_PER_PIXEL = 32;  // 8 fields: orig_index + iter/status/period + zr/zi/base_r/base_i
-  static STRIDE = 8;            // 8 u32/f32 fields per pixel
+  static BYTES_PER_PIXEL = 52;  // The 13 fields of PixelState in the shader
+  static STRIDE = 13;           // u32/f32 fields per pixel
 
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
     this.effort = 10;  // Doubled to reduce batch sizes after GPU readback improvements
 
-    const pix = this.pixelSize;
-    this.epsilon = pix / 10;
-    this.epsilon2 = pix * 10;
     this.checkSpike(size, re, im);
 
     // Initialize double-buffering (from GpuBaseBoard)
@@ -8520,7 +8670,7 @@ class GpuBoard extends GpuBaseBoard {
 
   async createComputePipeline() {
     // Same shader as GpuBoard but adapted for compacted buffers
-    const shaderCode = `
+    const shaderCode = WGSL_ATTRACTION + `
       struct Params {
         center_re: f32,
         center_im: f32,
@@ -8530,33 +8680,27 @@ class GpuBoard extends GpuBaseBoard {
         dims_height: u32,
         iterations_per_batch: u32,
         active_count: u32,
-        epsilon: f32,
-        epsilon2: f32,
+        near_checkpoint: f32,  // Distance that suggests a cycle
         exponent: u32,
         workgroups_x: u32,
         start_iter: u32,
-        checkpoint_count: u32,
         buffer_index: u32,  // 0 or 1, for per-buffer batch_active
-        _pad_bi: u32,       // padding to maintain alignment
-        ckpt0: u32, ckpt1: u32, ckpt2: u32, ckpt3: u32,
-        ckpt4: u32, ckpt5: u32, ckpt6: u32, ckpt7: u32,
-        ckpt8: u32, ckpt9: u32, ckpt10: u32, ckpt11: u32,
-        ckpt12: u32, ckpt13: u32, ckpt14: u32, ckpt15: u32,
-        ckpt16: u32, ckpt17: u32, ckpt18: u32, ckpt19: u32,
-        ckpt20: u32, ckpt21: u32, ckpt22: u32, ckpt23: u32,
-        ckpt24: u32, ckpt25: u32, ckpt26: u32, ckpt27: u32,
-        ckpt28: u32, ckpt29: u32, ckpt30: u32, ckpt31: u32,
       }
 
       struct PixelState {
         orig_index: u32,  // Original pixel index (for coordinate computation)
         iter: u32,
         status: u32,
-        period: u32,
+        base_iter: u32,   // Iteration of the checkpoint
+        tracking: u32,    // NOT_TRACKING, TRACKING, ...
         zr: f32,
         zi: f32,
-        base_r: f32,
+        base_r: f32,      // z at the checkpoint
         base_i: f32,
+        der_r: f32,
+        der_i: f32,
+        curv_r: f32,
+        curv_i: f32,
       }
 
       // Results buffer header: 32 bytes (8 u32 fields)
@@ -8636,7 +8780,11 @@ class GpuBoard extends GpuBaseBoard {
         var iter = pixels[active_idx].iter;
         var base_r = pixels[active_idx].base_r;
         var base_i = pixels[active_idx].base_i;
-        var p = pixels[active_idx].period;
+        var base_iter = pixels[active_idx].base_iter;
+        var tracking = pixels[active_idx].tracking;
+        var attraction = Attraction(
+          vec2<f32>(pixels[active_idx].der_r, pixels[active_idx].der_i),
+          vec2<f32>(pixels[active_idx].curv_r, pixels[active_idx].curv_i));
         var finished = false;
 
         // Initialize fresh pixels: iter=0 means uninitialized
@@ -8644,63 +8792,12 @@ class GpuBoard extends GpuBaseBoard {
         if (iter == 0u) {
           zr = cr;
           zi = ci;
-          base_r = cr;
-          base_i = ci;
           iter = 1u;
         }
 
-        var next_checkpoint_idx = 0u;
-
-        // Fixed epsilon derived from pixel size (no iteration-based escalation)
-        let epsilon = params.epsilon;
-        let epsilon2 = params.epsilon2;
+        var fib = fibonacci_checkpoints(iter);
 
         for (var i = 0u; i < params.iterations_per_batch; i++) {
-          if (next_checkpoint_idx < params.checkpoint_count) {
-            var checkpoint_offset = 0u;
-            switch (next_checkpoint_idx) {
-              case 0u: { checkpoint_offset = params.ckpt0; }
-              case 1u: { checkpoint_offset = params.ckpt1; }
-              case 2u: { checkpoint_offset = params.ckpt2; }
-              case 3u: { checkpoint_offset = params.ckpt3; }
-              case 4u: { checkpoint_offset = params.ckpt4; }
-              case 5u: { checkpoint_offset = params.ckpt5; }
-              case 6u: { checkpoint_offset = params.ckpt6; }
-              case 7u: { checkpoint_offset = params.ckpt7; }
-              case 8u: { checkpoint_offset = params.ckpt8; }
-              case 9u: { checkpoint_offset = params.ckpt9; }
-              case 10u: { checkpoint_offset = params.ckpt10; }
-              case 11u: { checkpoint_offset = params.ckpt11; }
-              case 12u: { checkpoint_offset = params.ckpt12; }
-              case 13u: { checkpoint_offset = params.ckpt13; }
-              case 14u: { checkpoint_offset = params.ckpt14; }
-              case 15u: { checkpoint_offset = params.ckpt15; }
-              case 16u: { checkpoint_offset = params.ckpt16; }
-              case 17u: { checkpoint_offset = params.ckpt17; }
-              case 18u: { checkpoint_offset = params.ckpt18; }
-              case 19u: { checkpoint_offset = params.ckpt19; }
-              case 20u: { checkpoint_offset = params.ckpt20; }
-              case 21u: { checkpoint_offset = params.ckpt21; }
-              case 22u: { checkpoint_offset = params.ckpt22; }
-              case 23u: { checkpoint_offset = params.ckpt23; }
-              case 24u: { checkpoint_offset = params.ckpt24; }
-              case 25u: { checkpoint_offset = params.ckpt25; }
-              case 26u: { checkpoint_offset = params.ckpt26; }
-              case 27u: { checkpoint_offset = params.ckpt27; }
-              case 28u: { checkpoint_offset = params.ckpt28; }
-              case 29u: { checkpoint_offset = params.ckpt29; }
-              case 30u: { checkpoint_offset = params.ckpt30; }
-              case 31u: { checkpoint_offset = params.ckpt31; }
-              default: {}
-            }
-            if (i == checkpoint_offset) {
-              base_r = zr;
-              base_i = zi;
-              p = 0u;
-              next_checkpoint_idx++;
-            }
-          }
-
           let zr2 = zr * zr;
           let zi2 = zi * zi;
           let mag_sq = zr2 + zi2;
@@ -8709,6 +8806,34 @@ class GpuBoard extends GpuBaseBoard {
             pixels[active_idx].status = 1u;
             finished = true;
             break;
+          }
+
+          var action = KEEP_CHECKPOINT;
+          let distance = abs(zr - base_r) + abs(zi - base_i);
+          if (iter == fib.y) {
+            action = MOVE_CHECKPOINT;
+            fib = vec2<u32>(fib.y, fib.x + fib.y);
+            if (tracking == CONFIRMING) { tracking = TRACKING; }
+          } else if (distance <= params.near_checkpoint) {
+            let verdict = judge_return(
+              attraction, tracking, distance, FLOAT_ERROR, iter, base_iter);
+            action = verdict.x;
+            tracking = verdict.y;
+          }
+          if (action == CERTIFIED) {
+            pixels[active_idx].status = 2u;
+            finished = true;
+            break;
+          }
+          if (action == MOVE_CHECKPOINT) {
+            base_r = zr;
+            base_i = zi;
+            base_iter = iter;
+            attraction = attraction_at_checkpoint();
+          }
+          if (tracking != NOT_TRACKING) {
+            attraction = advance_attraction(
+              attraction, vec2<f32>(zr, zi), params.exponent, 1.0);
           }
 
           var ra = zr2 - zi2;
@@ -8721,19 +8846,6 @@ class GpuBoard extends GpuBaseBoard {
           zr = ra + cr;
           zi = ja + ci;
 
-          let dr = zr - base_r;
-          let di = zi - base_i;
-          let db = abs(dr) + abs(di);
-          if (db <= epsilon2) {
-            if (p == 0u) {
-              p = iter;
-            }
-            if (db <= epsilon) {
-              pixels[active_idx].status = 2u;
-              finished = true;
-              break;
-            }
-          }
           iter++;
         }
 
@@ -8742,7 +8854,12 @@ class GpuBoard extends GpuBaseBoard {
         pixels[active_idx].base_r = base_r;
         pixels[active_idx].base_i = base_i;
         pixels[active_idx].iter = iter;
-        pixels[active_idx].period = p;
+        pixels[active_idx].base_iter = base_iter;
+        pixels[active_idx].tracking = tracking;
+        pixels[active_idx].der_r = attraction.der.x;
+        pixels[active_idx].der_i = attraction.der.y;
+        pixels[active_idx].curv_r = attraction.curv.x;
+        pixels[active_idx].curv_i = attraction.curv.y;
 
         if (finished) {
           let outIndex = atomicAdd(&results.count, 1u);
@@ -8768,7 +8885,7 @@ class GpuBoard extends GpuBaseBoard {
 
   async createBuffers() {
     const dimsArea = this.config.dimsWidth * this.config.dimsHeight;
-    const BYTES_PER_PIXEL = 32;  // 8 fields × 4 bytes
+    const BYTES_PER_PIXEL = GpuBoard.BYTES_PER_PIXEL;
 
     const maxBufferSize = Math.min(
       this.device.limits.maxBufferSize,
@@ -8793,7 +8910,7 @@ class GpuBoard extends GpuBaseBoard {
 
     // Uniform buffer for parameters
     this.buffers.params = this.device.createBuffer({
-      size: 256,  // 14 fields + 32 checkpoints = 184 bytes, rounded to 256
+      size: 256,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       label: 'Parameters buffer'
     });
@@ -8816,19 +8933,25 @@ class GpuBoard extends GpuBaseBoard {
     // Initialize directly into the mapped buffer (avoids separate CPU buffer + writeBuffer)
     const pixelU32 = new Uint32Array(this.buffers.pixels.getMappedRange());
 
+    // Everything except orig_index and tracking starts at 0
+    const setPixel = (activeIdx, i) => {
+      pixelU32[activeIdx * GpuBoard.STRIDE] = i;
+      if (this.inSpike?.[i]) pixelU32[activeIdx * GpuBoard.STRIDE + 4] = KNOWN_INSIDE;
+    };
+
     let activeIdx = 0;
     if (this.precomputed) {
       // With precomputed pixels, need to skip them
       for (let i = 0; i < dimsArea; i++) {
         if (!this.precomputed.isPrecomputed(i)) {
-          pixelU32[activeIdx * 8] = i;  // orig_index only, rest is already 0
+          setPixel(activeIdx, i);
           activeIdx++;
         }
       }
     } else {
       // No precomputed pixels - fast path: orig_index = sequential index
       for (let i = 0; i < dimsArea; i++) {
-        pixelU32[i * 8] = i;
+        setPixel(i, i);
       }
       activeIdx = dimsArea;
     }
@@ -8859,14 +8982,16 @@ class GpuBoard extends GpuBaseBoard {
     });
   }
 
-  // processResultsData inherited from GpuBaseBoard - uses batch tracking
+  readZ(pixelU32, pixelF32, record) {
+    return [pixelF32[record + 5], pixelF32[record + 6]];
+  }
 
   async compute(targetIters = null) {
     if (this.isComputing) return;
     this.isComputing = true;
     this.lastBatchCompacted = false;
 
-    const BYTES_PER_PIXEL = 32;  // 8 fields × 4 bytes
+    const BYTES_PER_PIXEL = GpuBoard.BYTES_PER_PIXEL;
     const workgroupSize = 64;
 
     try {
@@ -8917,13 +9042,7 @@ class GpuBoard extends GpuBaseBoard {
       const workgroupsX = Math.ceil(Math.sqrt(numWorkgroups));
       const workgroupsY = Math.ceil(numWorkgroups / workgroupsX);
 
-      const checkpointOffsets = [];
       const bufferIter = this.it;
-      for (let i = 0; i < iterationsPerBatch; i++) {
-        if (fibonacciPeriod(bufferIter + i) === 1) checkpointOffsets.push(i);
-      }
-      const checkpointCount = Math.min(checkpointOffsets.length, 32);
-
       const paramsBuffer = new ArrayBuffer(256);
       const paramsF32 = new Float32Array(paramsBuffer);
       const paramsU32 = new Uint32Array(paramsBuffer);
@@ -8936,20 +9055,12 @@ class GpuBoard extends GpuBaseBoard {
       paramsU32[5] = this.config.dimsHeight;
       paramsU32[6] = iterationsPerBatch;
       paramsU32[7] = this.activeCount;
-      paramsF32[8] = this.epsilon;
-      paramsF32[9] = this.epsilon2;
-      paramsU32[10] = this.config.exponent;
-      paramsU32[11] = workgroupsX * workgroupSize;
-      paramsU32[12] = bufferIter;
-      paramsU32[13] = checkpointCount;
-
+      paramsF32[8] = this.epsilon2;
+      paramsU32[9] = this.config.exponent;
+      paramsU32[10] = workgroupsX * workgroupSize;
+      paramsU32[11] = bufferIter;
       const bufferIndex = this.readbackBufferIndex;
-      paramsU32[14] = bufferIndex;  // buffer_index for per-buffer batch_active
-      paramsU32[15] = 0;  // _pad_bi
-
-      for (let i = 0; i < 32; i++) {
-        paramsU32[16 + i] = i < checkpointCount ? checkpointOffsets[i] : 0;
-      }
+      paramsU32[12] = bufferIndex;  // buffer_index for per-buffer batch_active
 
       this.device.queue.writeBuffer(this.buffers.params, 0, paramsBuffer);
 
@@ -9081,7 +9192,7 @@ class GpuBoard extends GpuBaseBoard {
   async readCompactedPixelBuffer() {
     if (!this.isGPUReady || !this.buffers?.pixels) return null;
 
-    const BYTES_PER_PIXEL = 32;  // 8 fields × 4 bytes
+    const BYTES_PER_PIXEL = GpuBoard.BYTES_PER_PIXEL;
     const bufferSize = this.activeCount * BYTES_PER_PIXEL;
 
     const readBuffer = this.device.createBuffer({
@@ -9121,7 +9232,7 @@ class GpuBoard extends GpuBaseBoard {
         board.cumulativeWastedReads = serialized.cumulativeWastedReads || 0;
 
         // Recreate buffers at the compacted size
-        const BYTES_PER_PIXEL = 32;  // 8 fields × 4 bytes
+        const BYTES_PER_PIXEL = GpuBoard.BYTES_PER_PIXEL;
         const bufferSize = board.activeCount * BYTES_PER_PIXEL;
 
         board.buffers.pixels?.destroy();
@@ -9168,6 +9279,77 @@ class GpuBoard extends GpuBaseBoard {
   }
 }
 
+// Convergence test shared by the WebGL2 shaders: WGSL_ATTRACTION in GLSL.
+// A pixel's attraction is vec4(der.xy, curv.xy). There is no room for a separate
+// tracking field: active pixels hold it, negated, in their status, so that
+// "status > 0" still means finished.
+const GLSL_ATTRACTION = `
+      const int KEEP_CHECKPOINT = 0;
+      const int MOVE_CHECKPOINT = 1;
+      const int CERTIFIED = 2;
+      const float FLOAT_ERROR = 1.2e-7;  // Relative rounding error of float32
+      const float BOUNDARY_PATIENCE = 1000000.0;
+      const float NOT_TRACKING = 0.0;
+      const float TRACKING = -1.0;
+      const float KNOWN_INSIDE = -2.0;
+      const float CONFIRMING = -3.0;
+      const vec4 ATTRACTION_AT_CHECKPOINT = vec4(1.0, 0.0, 0.0, 0.0);
+
+      vec2 cmul(vec2 a, vec2 b) {
+        return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+      }
+
+      float norm1(vec2 a) {
+        return abs(a.x) + abs(a.y);
+      }
+
+      // Checkpoints are at Fibonacci iterations. Returns (previous, next) with next >= iter.
+      ivec2 fibonacciCheckpoints(int iter) {
+        ivec2 fib = ivec2(1, 1);
+        while (fib.y < iter) { fib = ivec2(fib.y, fib.x + fib.y); }
+        return fib;
+      }
+
+      // Chain rule for one step z -> z^exponent + c
+      vec4 advanceAttraction(vec4 a, vec2 z, int exponent, float sigma) {
+        vec2 zpow = vec2(1.0, 0.0);  // z^(exponent-2)
+        for (int k = 2; k < exponent; k++) { zpow = cmul(zpow, z); }
+        float n = float(exponent);
+        vec2 f1 = n * cmul(zpow, z);
+        vec2 f2 = n * (n - 1.0) * zpow;
+        return vec4(
+          cmul(f1, a.xy),
+          cmul(f2, cmul(a.xy * sigma, a.xy)) + cmul(f1, a.zw));
+      }
+
+      bool isAttracting(vec4 a, float dist) {
+        float gap = length(vec2(1.0, 0.0) - a.xy);
+        return length(a.xy) + 4.0 * dist * norm1(a.zw) / gap < 1.0;
+      }
+
+      bool isOnBoundary(vec4 a, float dist, float iter, float baseIter) {
+        return iter >= BOUNDARY_PATIENCE && iter >= 1000.0 * (iter - baseIter) &&
+          (dist == 0.0 || abs(length(a.xy) - 1.0) < 0.01);
+      }
+
+      // The orbit is near its checkpoint: is it caught in a cycle? Same decisions as
+      // AttractionTracker.judgeReturn(). Updates status, returns the action.
+      int judgeReturn(vec4 a, inout float status,
+          float dist, float rounding, float iter, float baseIter) {
+        if (status == NOT_TRACKING) {
+          status = TRACKING;
+          return MOVE_CHECKPOINT;
+        }
+        if (status == KNOWN_INSIDE || isOnBoundary(a, dist, iter, baseIter)) return CERTIFIED;
+        if (isAttracting(a, dist + rounding)) {
+          int action = status == CONFIRMING ? CERTIFIED : MOVE_CHECKPOINT;
+          status = CONFIRMING;
+          return action;
+        }
+        return KEEP_CHECKPOINT;
+      }
+`;
+
 // WebGL2 board using fragment shaders for gap-free GPU iteration.
 // Unlike WebGPU, WebGL's driver manages cross-command synchronization,
 // allowing continuous GPU pipelining without CPU round-trips between batches.
@@ -9190,11 +9372,14 @@ class GlBoard extends Board {
 
     // Ping-pong state textures (MRT: state + checkpoint)
     // State texture: (zr, zi, iter, status)
-    // Checkpoint texture: (checkpoint_zr, checkpoint_zi, period, reserved)
+    // Checkpoint texture: (checkpoint_zr, checkpoint_zi, base_iter, status)
+    // Attraction texture: (der_r, der_i, curv_r, curv_i)
     this.pingStateTex = null;
     this.pingCheckpointTex = null;
+    this.pingAttractionTex = null;
     this.pongStateTex = null;
     this.pongCheckpointTex = null;
+    this.pongAttractionTex = null;
     this.pingFB = null;
     this.pongFB = null;
     this.isPingRead = true;
@@ -9226,14 +9411,6 @@ class GlBoard extends Board {
     this.useTileDispatch = false;  // Enable after first reduction
     this.escapedSinceUpdate = 0;  // Track escapes since last tile mask update
 
-    // Convergence detection thresholds (like CpuBoard)
-    this.epsilon = this.pix / 10;    // Final convergence threshold
-    this.epsilon2 = this.pix * 10;   // "Getting close" threshold
-
-    // Fibonacci sequence for checkpoint updates
-    this.fibCache = [1, 2];
-    this.nextFibIndex = 2;
-
     // Full-screen quad VAO
     this.quadVAO = null;
 
@@ -9257,24 +9434,6 @@ class GlBoard extends Board {
 
     // Initialize WebGL
     this.glInitPromise = this.initWebGL();
-  }
-
-  // Check if iteration is a Fibonacci number (checkpoint point)
-  isFibonacci(n) {
-    // Extend cache if needed
-    while (this.fibCache[this.fibCache.length - 1] < n) {
-      const len = this.fibCache.length;
-      this.fibCache.push(this.fibCache[len - 1] + this.fibCache[len - 2]);
-    }
-    // Binary search
-    let lo = 0, hi = this.fibCache.length - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (this.fibCache[mid] === n) return true;
-      if (this.fibCache[mid] < n) lo = mid + 1;
-      else hi = mid - 1;
-    }
-    return false;
   }
 
   async initWebGL() {
@@ -9330,28 +9489,28 @@ class GlBoard extends Board {
 
     // Fragment shader for Mandelbrot iteration with convergence detection
     // Uses MRT: output 0 = state (zr, zi, iter, status)
-    //           output 1 = checkpoint (checkpoint_zr, checkpoint_zi, period, reserved)
+    //           output 1 = checkpoint (checkpoint_zr, checkpoint_zi, base_iter, status)
+    //           output 2 = attraction (der_r, der_i, curv_r, curv_i)
     const fsIterSource = `#version 300 es
       precision highp float;
+      precision highp int;
 
       uniform sampler2D u_state;
       uniform sampler2D u_checkpoint;
+      uniform sampler2D u_attraction;
       uniform vec2 u_resolution;
       uniform vec2 u_cMin;
       uniform vec2 u_cMax;
       uniform int u_iterations;
       uniform float u_escapeRadius;
       uniform int u_exponent;
-      uniform float u_epsilon;      // Final convergence threshold
-      uniform float u_epsilon2;     // "Getting close" threshold
-      uniform int u_startIter;      // Global iteration at batch start
-      // Fibonacci info for checkpoint updates
-      uniform int u_fibPrev;        // Previous Fibonacci number <= startIter
-      uniform int u_fibCurr;        // Current Fibonacci number > startIter
+      uniform float u_nearCheckpoint;  // Distance that suggests a cycle
 
+      `+ GLSL_ATTRACTION +`
       in vec2 v_texCoord;
       layout(location = 0) out vec4 outState;
       layout(location = 1) out vec4 outCheckpoint;
+      layout(location = 2) out vec4 outAttraction;
 
       void main() {
         vec4 state = texture(u_state, v_texCoord);
@@ -9364,21 +9523,24 @@ class GlBoard extends Board {
 
         float cp_zr = checkpoint.r;
         float cp_zi = checkpoint.g;
-        float period = checkpoint.b;
-        float status = checkpoint.a;  // 0=active, 1=escaped, 2=converged, 4=precomputed (skip)
+        float base_iter = checkpoint.b;
+        float status = checkpoint.a;  // 0=active, -1=tracking, -2=known inside, 1=escaped, 2=converged, 4=precomputed (skip)
+        vec4 attraction = texture(u_attraction, v_texCoord);
 
-        // c from pixel position
-        vec2 c = mix(u_cMin, u_cMax, v_texCoord);
+        // c from pixel position: like the other boards, sample the top left corner
+        // of each pixel. Rows count up from the bottom here.
+        vec2 cell = floor(gl_FragCoord.xy) + vec2(0.0, 1.0);
+        vec2 c = mix(u_cMin, u_cMax, cell / u_resolution);
 
-        // Track Fibonacci for checkpoint updates
-        int fibPrev = u_fibPrev;
-        int fibCurr = u_fibCurr;
+        ivec2 fib = fibonacciCheckpoints(int(iter) + 1);
 
-        if (status == 0.0) {  // Active pixel
+        if (status <= 0.0) {  // Active pixel
           for (int i = 0; i < 327680; i++) {  // Max iterations per draw call
             if (i >= u_iterations) break;
 
-            int globalIter = u_startIter + i + 1;
+            if (status < 0.0) {
+              attraction = advanceAttraction(attraction, vec2(zr, zi), u_exponent, 1.0);
+            }
 
             // z = z^n + c (support exponent 2-5)
             float zr2, zi2;
@@ -9417,38 +9579,31 @@ class GlBoard extends Board {
               break;
             }
 
-            // Check for Fibonacci checkpoint update
-            if (globalIter == fibCurr) {
-              // Update checkpoint: save current z, reset period
+            int action = KEEP_CHECKPOINT;
+            float dist = abs(zr - cp_zr) + abs(zi - cp_zi);
+            if (int(iter) == fib.y) {
+              action = MOVE_CHECKPOINT;
+              fib = ivec2(fib.y, fib.x + fib.y);
+              if (status == CONFIRMING) status = TRACKING;
+            } else if (dist <= u_nearCheckpoint) {
+              action = judgeReturn(attraction, status, dist, FLOAT_ERROR, iter, base_iter);
+            }
+            if (action == CERTIFIED) {
+              status = 2.0;
+              break;
+            }
+            if (action == MOVE_CHECKPOINT) {
               cp_zr = zr;
               cp_zi = zi;
-              period = 0.0;
-              // Advance Fibonacci sequence
-              int nextFib = fibPrev + fibCurr;
-              fibPrev = fibCurr;
-              fibCurr = nextFib;
-              // Skip convergence check this iteration - checkpoint was just set
-              // (z == checkpoint trivially when we just set checkpoint = z)
-            } else {
-              // Check for convergence (compare to checkpoint)
-              float dist = abs(zr - cp_zr) + abs(zi - cp_zi);
-              if (dist <= u_epsilon2) {
-                // Getting close - record period if not already set
-                if (period == 0.0) {
-                  period = iter;
-                }
-                if (dist <= u_epsilon) {
-                  // Converged!
-                  status = 2.0;
-                  break;
-                }
-              }
+              base_iter = iter;
+              attraction = ATTRACTION_AT_CHECKPOINT;
             }
           }
         }
 
         outState = vec4(zr, zi, iter, pixelIndex);
-        outCheckpoint = vec4(cp_zr, cp_zi, period, status);
+        outCheckpoint = vec4(cp_zr, cp_zi, base_iter, status);
+        outAttraction = attraction;
       }
     `;
 
@@ -9583,11 +9738,8 @@ class GlBoard extends Board {
       u_iterations: gl.getUniformLocation(this.iterProgram, 'u_iterations'),
       u_escapeRadius: gl.getUniformLocation(this.iterProgram, 'u_escapeRadius'),
       u_exponent: gl.getUniformLocation(this.iterProgram, 'u_exponent'),
-      u_epsilon: gl.getUniformLocation(this.iterProgram, 'u_epsilon'),
-      u_epsilon2: gl.getUniformLocation(this.iterProgram, 'u_epsilon2'),
-      u_startIter: gl.getUniformLocation(this.iterProgram, 'u_startIter'),
-      u_fibPrev: gl.getUniformLocation(this.iterProgram, 'u_fibPrev'),
-      u_fibCurr: gl.getUniformLocation(this.iterProgram, 'u_fibCurr')
+      u_nearCheckpoint: gl.getUniformLocation(this.iterProgram, 'u_nearCheckpoint'),
+      u_attraction: gl.getUniformLocation(this.iterProgram, 'u_attraction')
     };
   }
 
@@ -9643,35 +9795,34 @@ class GlBoard extends Board {
     // Create state and checkpoint textures for ping-pong
     this.pingStateTex = this.createTexture(this.texWidth, this.texHeight);
     this.pingCheckpointTex = this.createTexture(this.texWidth, this.texHeight);
+    this.pingAttractionTex = this.createTexture(this.texWidth, this.texHeight);
     this.pongStateTex = this.createTexture(this.texWidth, this.texHeight);
     this.pongCheckpointTex = this.createTexture(this.texWidth, this.texHeight);
+    this.pongAttractionTex = this.createTexture(this.texWidth, this.texHeight);
 
-    // Create MRT framebuffers (2 color attachments each)
-    this.pingFB = this.createMRTFramebuffer(this.pingStateTex, this.pingCheckpointTex);
-    this.pongFB = this.createMRTFramebuffer(this.pongStateTex, this.pongCheckpointTex);
+    // Create MRT framebuffers (3 color attachments each)
+    this.pingFB = this.createMRTFramebuffer(
+      [this.pingStateTex, this.pingCheckpointTex, this.pingAttractionTex]);
+    this.pongFB = this.createMRTFramebuffer(
+      [this.pongStateTex, this.pongCheckpointTex, this.pongAttractionTex]);
 
     // Start with ping as read, pong as write
     this.isPingRead = true;
   }
 
-  createMRTFramebuffer(stateTex, checkpointTex) {
+  createMRTFramebuffer(textures) {
     const gl = this.gl;
     const fb = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-
-    // Attach state texture to COLOR_ATTACHMENT0
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, stateTex, 0);
-    // Attach checkpoint texture to COLOR_ATTACHMENT1
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, checkpointTex, 0);
-
-    // Enable both attachments for MRT
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
-
+    const attachments = textures.map((texture, i) => gl.COLOR_ATTACHMENT0 + i);
+    textures.forEach((texture, i) => {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, attachments[i], gl.TEXTURE_2D, texture, 0);
+    });
+    gl.drawBuffers(attachments);
     const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     if (status !== gl.FRAMEBUFFER_COMPLETE) {
-      throw new Error('MRT Framebuffer incomplete: ' + status);
+      throw new Error('MRT framebuffer incomplete: ' + status);
     }
-
     return fb;
   }
 
@@ -9755,7 +9906,7 @@ class GlBoard extends Board {
                      gl.RGBA, gl.FLOAT, stateData);
 
     // Initialize checkpoint texture with sentinel values
-    // Checkpoint layout: (checkpoint_zr, checkpoint_zi, period, status)
+    // Checkpoint layout: (checkpoint_zr, checkpoint_zi, base_iter, status)
     // checkpoint_z must be far from any valid z value to prevent false convergence
     // on the first iterations (before the first Fibonacci checkpoint is set)
     // status: 0=active, 1=escaped, 2=converged, 4=precomputed
@@ -9765,7 +9916,7 @@ class GlBoard extends Board {
     // Start with one pixel pattern
     checkpointData[0] = sentinel;  // checkpoint_zr
     checkpointData[1] = sentinel;  // checkpoint_zi
-    // checkpointData[2] = 0;      // period = 0
+    // checkpointData[2] = 0;      // base_iter = 0
     // checkpointData[3] = 0;      // status = 0 (active)
     // Copy doubling: 1->2->4->8->... pixels at a time
     let filled = 4;  // 1 pixel = 4 floats
@@ -9774,6 +9925,11 @@ class GlBoard extends Board {
       checkpointData.copyWithin(filled, 0, copyLen);
       filled += copyLen;
     }
+
+    // Mark pixels on the spike as known to be inside
+    this.forEachSpikePixel((x, y) => {
+      checkpointData[((this.texHeight - 1 - y) * this.texWidth + x) * 4 + 3] = -KNOWN_INSIDE;
+    });
 
     // Mark precomputed pixels with status=4 (and mark them as reported)
     // These pixels won't be computed by the GPU and will be flushed separately
@@ -9832,8 +9988,10 @@ class GlBoard extends Board {
   // Helper to get current read textures
   getReadTextures() {
     return this.isPingRead
-      ? { state: this.pingStateTex, checkpoint: this.pingCheckpointTex }
-      : { state: this.pongStateTex, checkpoint: this.pongCheckpointTex };
+      ? { state: this.pingStateTex, checkpoint: this.pingCheckpointTex,
+          attraction: this.pingAttractionTex }
+      : { state: this.pongStateTex, checkpoint: this.pongCheckpointTex,
+          attraction: this.pongAttractionTex };
   }
 
   // Helper to get current write framebuffer
@@ -9988,23 +10146,6 @@ class GlBoard extends Board {
     this.readHierarchical(activeSuperTiles);
   }
 
-  // Find Fibonacci numbers around a given iteration
-  // Returns { prev, curr } where prev <= iter < curr
-  getFibonacciBounds(iter) {
-    // Extend cache if needed
-    while (this.fibCache[this.fibCache.length - 1] <= iter) {
-      const len = this.fibCache.length;
-      this.fibCache.push(this.fibCache[len - 1] + this.fibCache[len - 2]);
-    }
-    // Find the first Fibonacci > iter
-    let i = 0;
-    while (this.fibCache[i] <= iter) i++;
-    return {
-      prev: i > 0 ? this.fibCache[i - 1] : 1,
-      curr: this.fibCache[i]
-    };
-  }
-
   // Queue n iterations (non-blocking - driver pipelines internally)
   // Batches up to 327680 iterations per draw call (shader loop limit)
   // Uses tile-based dispatch when many tiles are inactive
@@ -10027,8 +10168,7 @@ class GlBoard extends Board {
     gl.uniform2f(this.iterUniforms.u_cMax, this.cMaxRe, this.cMaxIm);
     gl.uniform1f(this.iterUniforms.u_escapeRadius, 4.0);
     gl.uniform1i(this.iterUniforms.u_exponent, this.config.exponent);
-    gl.uniform1f(this.iterUniforms.u_epsilon, this.epsilon);
-    gl.uniform1f(this.iterUniforms.u_epsilon2, this.epsilon2);
+    gl.uniform1f(this.iterUniforms.u_nearCheckpoint, this.epsilon2);
 
     // Enable scissor test for tile-based dispatch
     if (useTiles) {
@@ -10039,13 +10179,8 @@ class GlBoard extends Board {
     let remaining = n;
     while (remaining > 0) {
       const batchSize = Math.min(remaining, MAX_SHADER_ITERS);
-      const startIter = this.it;
-      const { prev: fibPrev, curr: fibCurr } = this.getFibonacciBounds(startIter);
 
       // Set per-batch uniforms
-      gl.uniform1i(this.iterUniforms.u_startIter, startIter);
-      gl.uniform1i(this.iterUniforms.u_fibPrev, fibPrev);
-      gl.uniform1i(this.iterUniforms.u_fibCurr, fibCurr);
       gl.uniform1i(this.iterUniforms.u_iterations, batchSize);
 
       // Get current read textures
@@ -10060,6 +10195,10 @@ class GlBoard extends Board {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, readTextures.checkpoint);
       gl.uniform1i(this.iterUniforms.u_checkpoint, 1);
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, readTextures.attraction);
+      gl.uniform1i(this.iterUniforms.u_attraction, 2);
 
       // Bind write framebuffer (MRT with both state and checkpoint attachments)
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.getWriteFB());
@@ -10274,7 +10413,7 @@ class GlBoard extends Board {
     const checkpointReadFB = this.createReadFB(readTextures.checkpoint);
 
     // Read both state and checkpoint textures for active tiles
-    // State: (zr, zi, iter, index), Checkpoint: (cp_zr, cp_zi, period, status)
+    // State: (zr, zi, iter, index), Checkpoint: (cp_zr, cp_zi, base_iter, status)
     for (const tile of activeTiles) {
       const x0 = tile.x * GlBoard.TILE_SIZE;
       const y0 = tile.y * GlBoard.TILE_SIZE;
@@ -10286,7 +10425,7 @@ class GlBoard extends Board {
       const statePixels = new Float32Array(w * h * 4);
       gl.readPixels(x0, y0, w, h, gl.RGBA, gl.FLOAT, statePixels);
 
-      // Read checkpoint texture (cp_zr, cp_zi, period, status)
+      // Read checkpoint texture (cp_zr, cp_zi, base_iter, status)
       gl.bindFramebuffer(gl.FRAMEBUFFER, checkpointReadFB);
       const checkpointPixels = new Float32Array(w * h * 4);
       gl.readPixels(x0, y0, w, h, gl.RGBA, gl.FLOAT, checkpointPixels);
@@ -10294,14 +10433,20 @@ class GlBoard extends Board {
       for (let py = 0; py < h; py++) {
         for (let px = 0; px < w; px++) {
           const localIdx = (py * w + px) * 4;
-          const status = checkpointPixels[localIdx + 3];  // status in checkpoint.a
+          let status = checkpointPixels[localIdx + 3];  // status in checkpoint.a
           const pixelIndex = Math.round(statePixels[localIdx + 3]);  // index in state.a
+          let iter = Math.round(statePixels[localIdx + 2]);
 
           if (this.reported[pixelIndex]) continue;
           if (status === 4.0) continue;  // Precomputed - handled separately
+          if (status === 2.0) {
+            const z = [statePixels[localIdx], statePixels[localIdx + 1]];
+            const escape = this.escapeMissedByFloat32(
+              pixelIndex, iter, z, iter - Math.round(checkpointPixels[localIdx + 2]));
+            if (escape) [status, iter] = [1.0, escape];
+          }
 
           if (status === 1.0) {  // Escaped
-            const iter = Math.round(statePixels[localIdx + 2]);
             this.nn[pixelIndex] = iter;
             this.reported[pixelIndex] = 1;
             this.un--;
@@ -10312,10 +10457,9 @@ class GlBoard extends Board {
             }
             escapedByIter.get(iter).push(pixelIndex);
           } else if (status === 2.0) {  // Converged
-            const iter = Math.round(statePixels[localIdx + 2]);
             const zr = statePixels[localIdx];
             const zi = statePixels[localIdx + 1];
-            const period = Math.round(checkpointPixels[localIdx + 2]);
+            const period = iter - Math.round(checkpointPixels[localIdx + 2]);
 
             this.nn[pixelIndex] = -iter;  // Negative for converged
             this.reported[pixelIndex] = 1;
@@ -10372,7 +10516,7 @@ class GlBoard extends Board {
     const checkpointReadFB = this.createReadFB(readTextures.checkpoint);
 
     // Read both full textures
-    // State: (zr, zi, iter, index), Checkpoint: (cp_zr, cp_zi, period, status)
+    // State: (zr, zi, iter, index), Checkpoint: (cp_zr, cp_zi, base_iter, status)
     gl.bindFramebuffer(gl.FRAMEBUFFER, stateReadFB);
     const statePixels = new Float32Array(this.texWidth * this.texHeight * 4);
     gl.readPixels(0, 0, this.texWidth, this.texHeight, gl.RGBA, gl.FLOAT, statePixels);
@@ -10382,14 +10526,20 @@ class GlBoard extends Board {
     gl.readPixels(0, 0, this.texWidth, this.texHeight, gl.RGBA, gl.FLOAT, checkpointPixels);
 
     for (let i = 0; i < this.texWidth * this.texHeight; i++) {
-      const status = checkpointPixels[i * 4 + 3];  // status in checkpoint.a
+      let status = checkpointPixels[i * 4 + 3];  // status in checkpoint.a
       const pixelIndex = Math.round(statePixels[i * 4 + 3]);  // index in state.a
+      let iter = Math.round(statePixels[i * 4 + 2]);
 
       if (this.reported[pixelIndex]) continue;
       if (status === 4.0) continue;  // Precomputed - handled separately
+      if (status === 2.0) {
+        const z = [statePixels[i * 4], statePixels[i * 4 + 1]];
+        const escape = this.escapeMissedByFloat32(
+          pixelIndex, iter, z, iter - Math.round(checkpointPixels[i * 4 + 2]));
+        if (escape) [status, iter] = [1.0, escape];
+      }
 
       if (status === 1.0) {  // Escaped
-        const iter = Math.round(statePixels[i * 4 + 2]);
         this.nn[pixelIndex] = iter;
         this.reported[pixelIndex] = 1;
         this.un--;
@@ -10400,10 +10550,9 @@ class GlBoard extends Board {
         }
         escapedByIter.get(iter).push(pixelIndex);
       } else if (status === 2.0) {  // Converged
-        const iter = Math.round(statePixels[i * 4 + 2]);
         const zr = statePixels[i * 4];
         const zi = statePixels[i * 4 + 1];
-        const period = Math.round(checkpointPixels[i * 4 + 2]);
+        const period = iter - Math.round(checkpointPixels[i * 4 + 2]);
 
         this.nn[pixelIndex] = -iter;  // Negative for converged
         this.reported[pixelIndex] = 1;
@@ -10532,13 +10681,9 @@ class GlPerturbationBaseBoard extends Board {
     this.reduction1Program = null;
     this.reduction2Program = null;
 
-    // Ping-pong state textures for perturbation
-    this.pingStateTex = null;
-    this.pingCheckpointTex = null;
-    this.pingLazyTex = null;
-    this.pongStateTex = null;
-    this.pongCheckpointTex = null;
-    this.pongLazyTex = null;
+    // Ping-pong textures holding the per-pixel state, by name (see stateTextureNames)
+    this.ping = {};
+    this.pong = {};
     this.pingFB = null;
     this.pongFB = null;
     this.isPingRead = true;
@@ -10579,13 +10724,8 @@ class GlPerturbationBaseBoard extends Board {
     this.useTileDispatch = false;
     this.escapedSinceUpdate = 0;
 
-    // Convergence thresholds
-    this.epsilon = this.pix / 10;
-    this.epsilon2 = this.pix * 10;
-
-    // Fibonacci checkpoints
-    this.fibCache = [1, 2];
-    this.nextFibIndex = 2;
+    // Scale for the attraction test (see GpuZhuoranBaseBoard)
+    this.sigma = Math.max(Math.sqrt(this.pix), 1e-30);
 
     // Full-screen quad VAO
     this.quadVAO = null;
@@ -10608,6 +10748,12 @@ class GlPerturbationBaseBoard extends Board {
     // Per-pixel perturbation data
     this.dc = new Float32Array(config.dimsArea * 2);
     this.dz = new Float32Array(config.dimsArea * 2);
+  }
+
+  // Textures of per-pixel state that the iteration shader reads as u_<name> and
+  // writes back, in the order of its output locations.
+  stateTextureNames() {
+    return ['state', 'checkpoint', 'lazy', 'attraction'];
   }
 
   async initGL() {
@@ -10730,28 +10876,24 @@ class GlPerturbationBaseBoard extends Board {
     // Cache uniform locations for iteration shader
     gl.useProgram(this.iterProgram);
     this.iterUniforms = {
-      u_state: gl.getUniformLocation(this.iterProgram, 'u_state'),
-      u_checkpoint: gl.getUniformLocation(this.iterProgram, 'u_checkpoint'),
-      u_lazy: gl.getUniformLocation(this.iterProgram, 'u_lazy'),
       u_deltaC: gl.getUniformLocation(this.iterProgram, 'u_deltaC'),
       u_refOrbit: gl.getUniformLocation(this.iterProgram, 'u_refOrbit'),
       u_resolution: gl.getUniformLocation(this.iterProgram, 'u_resolution'),
       u_iterations: gl.getUniformLocation(this.iterProgram, 'u_iterations'),
       u_exponent: gl.getUniformLocation(this.iterProgram, 'u_exponent'),
-      u_epsilon: gl.getUniformLocation(this.iterProgram, 'u_epsilon'),
-      u_epsilon2: gl.getUniformLocation(this.iterProgram, 'u_epsilon2'),
-      u_pixelSize: gl.getUniformLocation(this.iterProgram, 'u_pixelSize'),
-      u_startIter: gl.getUniformLocation(this.iterProgram, 'u_startIter'),
+      u_nearCheckpoint: gl.getUniformLocation(this.iterProgram, 'u_nearCheckpoint'),
+      u_sigma: gl.getUniformLocation(this.iterProgram, 'u_sigma'),
       u_refOrbitLength: gl.getUniformLocation(this.iterProgram, 'u_refOrbitLength'),
       u_refOrbitTexWidth: gl.getUniformLocation(this.iterProgram, 'u_refOrbitTexWidth'),
-      u_fibPrev: gl.getUniformLocation(this.iterProgram, 'u_fibPrev'),
-      u_fibCurr: gl.getUniformLocation(this.iterProgram, 'u_fibCurr'),
       u_loopEnabled: gl.getUniformLocation(this.iterProgram, 'u_loopEnabled'),
       u_loopThreshold: gl.getUniformLocation(this.iterProgram, 'u_loopThreshold'),
       u_loopJump: gl.getUniformLocation(this.iterProgram, 'u_loopJump'),
       u_loopDeltaR: gl.getUniformLocation(this.iterProgram, 'u_loopDeltaR'),
       u_loopDeltaI: gl.getUniformLocation(this.iterProgram, 'u_loopDeltaI'),
     };
+    for (const name of this.stateTextureNames()) {
+      this.iterUniforms[`u_${name}`] = gl.getUniformLocation(this.iterProgram, `u_${name}`);
+    }
 
     gl.useProgram(this.reduction1Program);
     this.reduction1Uniforms = {
@@ -10799,12 +10941,10 @@ class GlPerturbationBaseBoard extends Board {
     const gl = this.gl;
 
     // Create ping-pong state textures
-    this.pingStateTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pingCheckpointTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pingLazyTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pongStateTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pongCheckpointTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pongLazyTex = this.createFloatTexture(this.texWidth, this.texHeight);
+    for (const name of this.stateTextureNames()) {
+      this.ping[name] = this.createFloatTexture(this.texWidth, this.texHeight);
+      this.pong[name] = this.createFloatTexture(this.texWidth, this.texHeight);
+    }
 
     // Delta C texture (constant)
     this.deltaCTex = this.createFloatTexture(this.texWidth, this.texHeight);
@@ -10814,8 +10954,8 @@ class GlPerturbationBaseBoard extends Board {
 
     // Create framebuffers with MRT for ping-pong
     // pingFB writes to ping textures, pongFB writes to pong textures
-    this.pingFB = this.createMRTFramebuffer(this.pingStateTex, this.pingCheckpointTex, this.pingLazyTex);
-    this.pongFB = this.createMRTFramebuffer(this.pongStateTex, this.pongCheckpointTex, this.pongLazyTex);
+    this.pingFB = this.createMRTFramebuffer(Object.values(this.ping));
+    this.pongFB = this.createMRTFramebuffer(Object.values(this.pong));
 
     // Hierarchy textures
     this.level1Tex = this.createFloatTexture(this.level1Width, this.level1Height);
@@ -10852,14 +10992,19 @@ class GlPerturbationBaseBoard extends Board {
     return fb;
   }
 
-  createMRTFramebuffer(stateTex, checkpointTex, lazyTex) {
+  createMRTFramebuffer(textures) {
     const gl = this.gl;
     const fb = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, stateTex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, checkpointTex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, lazyTex, 0);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
+    const attachments = textures.map((texture, i) => gl.COLOR_ATTACHMENT0 + i);
+    textures.forEach((texture, i) => {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, attachments[i], gl.TEXTURE_2D, texture, 0);
+    });
+    gl.drawBuffers(attachments);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error('MRT framebuffer incomplete: ' + status);
+    }
     return fb;
   }
 
@@ -10940,38 +11085,16 @@ class GlPerturbationBaseBoard extends Board {
   doGpuIterations(targetIters) {
     const gl = this.gl;
 
-    // Get Fibonacci checkpoints
-    while (this.fibCache[this.fibCache.length - 1] < this.it + targetIters + 1000) {
-      const n = this.fibCache.length;
-      this.fibCache.push(this.fibCache[n - 1] + this.fibCache[n - 2]);
-    }
-    let fibIdx = 0;
-    while (this.fibCache[fibIdx] <= this.it) fibIdx++;
-    const fibPrev = fibIdx > 0 ? this.fibCache[fibIdx - 1] : 1;
-    const fibCurr = this.fibCache[fibIdx];
-
     // Bind shader and set uniforms
     gl.useProgram(this.iterProgram);
-
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.deltaCTex);
-    gl.uniform1i(this.iterUniforms.u_deltaC, 3);
-
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.refOrbitTex);
-    gl.uniform1i(this.iterUniforms.u_refOrbit, 4);
 
     gl.uniform2f(this.iterUniforms.u_resolution, this.texWidth, this.texHeight);
     gl.uniform1i(this.iterUniforms.u_iterations, targetIters);
     gl.uniform1i(this.iterUniforms.u_exponent, this.config.exponent);
-    gl.uniform1f(this.iterUniforms.u_epsilon, this.epsilon);
-    gl.uniform1f(this.iterUniforms.u_epsilon2, this.epsilon2);
-    gl.uniform1f(this.iterUniforms.u_pixelSize, this.pix);
-    gl.uniform1i(this.iterUniforms.u_startIter, this.it);
+    gl.uniform1f(this.iterUniforms.u_nearCheckpoint, this.epsilon2);
+    gl.uniform1f(this.iterUniforms.u_sigma, this.sigma);
     gl.uniform1i(this.iterUniforms.u_refOrbitLength, this.refIterations);
     gl.uniform1i(this.iterUniforms.u_refOrbitTexWidth, this.refOrbitTexWidth);
-    gl.uniform1i(this.iterUniforms.u_fibPrev, fibPrev);
-    gl.uniform1i(this.iterUniforms.u_fibCurr, fibCurr);
 
     // Loop parameters
     gl.uniform1i(this.iterUniforms.u_loopEnabled, this.refOrbitLoop.enabled ? 1 : 0);
@@ -10980,24 +11103,20 @@ class GlPerturbationBaseBoard extends Board {
     gl.uniform1f(this.iterUniforms.u_loopDeltaR, this.refOrbitLoop.deltaR || 0);
     gl.uniform1f(this.iterUniforms.u_loopDeltaI, this.refOrbitLoop.deltaI || 0);
 
-    // Bind input textures
-    const readState = this.isPingRead ? this.pingStateTex : this.pongStateTex;
-    const readCheckpoint = this.isPingRead ? this.pingCheckpointTex : this.pongCheckpointTex;
-    const readLazy = this.isPingRead ? this.pingLazyTex : this.pongLazyTex;
-    // Write to the OPPOSITE buffer (ping-pong pattern)
+    this.setBoardUniforms();
+
+    // Bind input textures, and write to the OPPOSITE buffer (ping-pong pattern)
+    const inputs = {
+      ...(this.isPingRead ? this.ping : this.pong),
+      deltaC: this.deltaCTex,
+      refOrbit: this.refOrbitTex
+    };
+    Object.entries(inputs).forEach(([name, texture], unit) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.uniform1i(this.iterUniforms[`u_${name}`], unit);
+    });
     const writeFB = this.isPingRead ? this.pongFB : this.pingFB;
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, readState);
-    gl.uniform1i(this.iterUniforms.u_state, 0);
-
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, readCheckpoint);
-    gl.uniform1i(this.iterUniforms.u_checkpoint, 1);
-
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, readLazy);
-    gl.uniform1i(this.iterUniforms.u_lazy, 2);
 
     // Draw
     gl.bindFramebuffer(gl.FRAMEBUFFER, writeFB);
@@ -11008,6 +11127,9 @@ class GlPerturbationBaseBoard extends Board {
     this.isPingRead = !this.isPingRead;
     this.it += targetIters;
   }
+
+  // Uniforms that only one kind of board needs
+  setBoardUniforms() {}
 
   startAsyncReadback() {
     const gl = this.gl;
@@ -11037,7 +11159,7 @@ class GlPerturbationBaseBoard extends Board {
 
   runReductionPasses() {
     const gl = this.gl;
-    const readState = this.isPingRead ? this.pingStateTex : this.pongStateTex;
+    const readState = (this.isPingRead ? this.ping : this.pong).state;
 
     // Swap level1 textures
     [this.level1Tex, this.prevLevel1Tex] = [this.prevLevel1Tex, this.level1Tex];
@@ -11152,20 +11274,18 @@ class GlPerturbationBaseBoard extends Board {
     if (activeTiles.length === 0) return;
 
     // Read pixel state for active tiles
-    const readState = this.isPingRead ? this.pingStateTex : this.pongStateTex;
-    const readCheckpoint = this.isPingRead ? this.pingCheckpointTex : this.pongCheckpointTex;
-
-    const stateData = new Float32Array(this.texWidth * this.texHeight * 4);
-    const checkpointData = new Float32Array(this.texWidth * this.texHeight * 4);
-
-    // Create temp framebuffer to read from state texture
+    const latest = this.isPingRead ? this.ping : this.pong;
     const tempFB = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, tempFB);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, readState, 0);
-    gl.readPixels(0, 0, this.texWidth, this.texHeight, gl.RGBA, gl.FLOAT, stateData);
-
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, readCheckpoint, 0);
-    gl.readPixels(0, 0, this.texWidth, this.texHeight, gl.RGBA, gl.FLOAT, checkpointData);
+    const readTexture = (texture) => {
+      const data = new Float32Array(this.texWidth * this.texHeight * 4);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      gl.readPixels(0, 0, this.texWidth, this.texHeight, gl.RGBA, gl.FLOAT, data);
+      return data;
+    };
+    const stateData = readTexture(latest.state);
+    const checkpointData = readTexture(latest.checkpoint);
+    const scaleData = latest.scale && readTexture(latest.scale);
     gl.deleteFramebuffer(tempFB);
 
     // Process active tiles
@@ -11187,20 +11307,25 @@ class GlPerturbationBaseBoard extends Board {
           if (status > 0 && !this.reported[pixelIdx]) {
             this.reported[pixelIdx] = 1;
             const iter = Math.round(stateData[stateIdx + 2]);
-            const period = Math.round(checkpointData[stateIdx + 3]);
+            const period = iter - Math.round(checkpointData[stateIdx + 3]);
 
-            results.push({
-              index: pixelIdx,
-              iter: status === 2 ? -iter : iter,
-              period: period
-            });
+            if (status !== 2) {
+              results.push({ index: pixelIdx, iter, period });
+              continue;
+            }
+            const unit = scaleData ? Math.pow(2, scaleData[stateIdx]) : 1;
+            const ref = this.getRefOrbit(Math.round(checkpointData[stateIdx + 2]));
+            const z = this.refDzNative(
+              ref, stateData[stateIdx] * unit, stateData[stateIdx + 1] * unit);
+            const escape = this.escapeMissedByFloat32(pixelIdx, iter, z, period);
+            results.push({ index: pixelIdx, iter: escape || -iter, z, period });
           }
         }
       }
     }
 
     // Update counters
-    this.di += results.length;
+    this.di += results.filter(r => r.iter > 0).length;
     this.un -= results.length;
 
     // Queue results to changeList, grouped by iteration
@@ -11218,7 +11343,7 @@ class GlPerturbationBaseBoard extends Board {
         if (r.iter > 0) {
           group.diverged.push(r.index);
         } else {
-          group.converged.push({ index: r.index, z: 0, p: r.period });
+          group.converged.push({ index: r.index, z: r.z, p: r.period });
         }
       }
 
@@ -11333,22 +11458,19 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       precision highp int;
 
       uniform sampler2D u_state;       // (dzr, dzi, iter, status)
-      uniform sampler2D u_checkpoint;  // (bbr, bbi, ref_iter, period)
+      uniform sampler2D u_checkpoint;  // (bbr, bbi, ref_iter, base_iter)
       uniform sampler2D u_lazy;        // (ckpt_refidx, pending_refidx, ckpt_bbr, ckpt_bbi)
+      uniform sampler2D u_attraction;  // (der_r, der_i, curv_r, curv_i)
       uniform sampler2D u_deltaC;      // (dcr, dci, 0, 0)
       uniform sampler2D u_refOrbit;    // Reference orbit + threading
 
       uniform vec2 u_resolution;
       uniform int u_iterations;
       uniform int u_exponent;
-      uniform float u_epsilon;
-      uniform float u_epsilon2;
-      uniform float u_pixelSize;
-      uniform int u_startIter;
+      uniform float u_nearCheckpoint;  // Distance that suggests a cycle
+      uniform float u_sigma;           // Scale of distances in the attraction test
       uniform int u_refOrbitLength;
       uniform int u_refOrbitTexWidth;
-      uniform int u_fibPrev;
-      uniform int u_fibCurr;
       uniform int u_loopEnabled;
       uniform int u_loopThreshold;
       uniform int u_loopJump;
@@ -11358,8 +11480,10 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       layout(location = 0) out vec4 outState;
       layout(location = 1) out vec4 outCheckpoint;
       layout(location = 2) out vec4 outLazy;
+      layout(location = 3) out vec4 outAttraction;
 
       in vec2 v_texCoord;
+      `+ GLSL_ATTRACTION +`
 
       vec2 getRefOrbit(int idx) {
         if (idx >= u_refOrbitLength) return vec2(0.0);
@@ -11396,7 +11520,7 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
         float bbr = checkpoint.r;
         float bbi = checkpoint.g;
         int ref_iter = int(checkpoint.b);
-        float period = checkpoint.a;
+        float base_iter = checkpoint.a;
 
         int ckpt_refidx = int(lazy.r);
         int pending_refidx = int(lazy.g);
@@ -11406,14 +11530,13 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
         float dcr = dc.r;
         float dci = dc.g;
 
-        int fibPrev = u_fibPrev;
-        int fibCurr = u_fibCurr;
+        vec4 attraction = texelFetch(u_attraction, coord, 0);
+        ivec2 fib = fibonacciCheckpoints(int(iter));
+        float distanceScale = 1.0 / u_sigma;
 
-        if (status == 0.0) {
+        if (status <= 0.0) {
           for (int i = 0; i < 100000; i++) {
             if (i >= u_iterations) break;
-
-            int globalIter = u_startIter + i + 1;
 
             float dz_norm = max(abs(dzr), abs(dzi));
             if (ref_iter > 0 && ref_iter < u_refOrbitLength) {
@@ -11447,9 +11570,48 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
               break;
             }
 
-            float old_dzr = dzr;
-            float old_dzi = dzi;
-            int old_ref_iter = ref_iter;
+            int action = KEEP_CHECKPOINT;
+            if (int(iter) == fib.y) {
+              action = MOVE_CHECKPOINT;
+              fib = ivec2(fib.y, fib.x + fib.y);
+              if (status == CONFIRMING) status = TRACKING;
+            } else {
+              // As the pixel passes each thread link, shift bb so that dz - bb is
+              // still z - checkpoint.
+              if (pending_refidx >= 2584 && pending_refidx < u_refOrbitLength) {
+                vec3 thread = getThread(pending_refidx);
+                if (thread.x >= 0.0 && int(thread.x) == ref_iter) {
+                  bbr -= thread.y;
+                  bbi -= thread.z;
+                  pending_refidx = ref_iter;
+                }
+              }
+              if (ref_iter == pending_refidx) {
+                float dist = abs(dzr - bbr) + abs(dzi - bbi);
+                if (dist <= u_nearCheckpoint) {
+                  float rounding = FLOAT_ERROR * (abs(dzr) + abs(dzi));
+                  action = judgeReturn(attraction, status,
+                    dist * distanceScale, rounding * distanceScale, iter, base_iter);
+                }
+              }
+            }
+            if (action == CERTIFIED) {
+              status = 2.0;
+              break;
+            }
+            if (action == MOVE_CHECKPOINT) {
+              bbr = dzr;
+              bbi = dzi;
+              ckpt_bbr = bbr;  // Unshifted copy, restored after each rebase
+              ckpt_bbi = bbi;
+              ckpt_refidx = ref_iter;
+              pending_refidx = ref_iter;
+              base_iter = iter;
+              attraction = ATTRACTION_AT_CHECKPOINT;
+            }
+            if (status < 0.0) {
+              attraction = advanceAttraction(attraction, vec2(curr_r, curr_i), u_exponent, u_sigma);
+            }
 
             if (u_exponent == 2) {
               float new_dzr = 2.0 * (refr * dzr - refi * dzi) + dzr * dzr - dzi * dzi + dcr;
@@ -11488,60 +11650,13 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
               ref_iter -= u_loopJump;
             }
 
-            bool just_updated = false;
-            if (globalIter == fibCurr) {
-              just_updated = true;
-              bbr = old_dzr;
-              bbi = old_dzi;
-              ckpt_bbr = old_dzr;
-              ckpt_bbi = old_dzi;
-              ckpt_refidx = old_ref_iter;
-              pending_refidx = old_ref_iter;
-              period = 0.0;
-              int nextFib = fibPrev + fibCurr;
-              fibPrev = fibCurr;
-              fibCurr = nextFib;
-            }
-
-            if (ckpt_refidx >= 0 && !just_updated) {
-              if (ref_iter == ckpt_refidx) {
-                float diff_r = old_dzr - bbr;
-                float diff_i = old_dzi - bbi;
-                float db = max(abs(diff_r), abs(diff_i));
-                if (db <= u_epsilon2) {
-                  if (period == 0.0) period = iter;
-                  if (db <= u_epsilon) {
-                    status = 2.0;
-                    break;
-                  }
-                }
-              }
-
-              if (pending_refidx >= 2584 && pending_refidx < u_refOrbitLength) {
-                vec3 thread = getThread(pending_refidx);
-                if (thread.x >= 0.0 && int(thread.x) == ref_iter) {
-                  float diff_r = old_dzr - bbr + thread.y;
-                  float diff_i = old_dzi - bbi + thread.z;
-                  float db = max(abs(diff_r), abs(diff_i));
-                  if (db <= u_epsilon2) {
-                    if (period == 0.0) period = iter;
-                    if (db <= u_epsilon) {
-                      status = 2.0;
-                      break;
-                    }
-                  }
-                  bbr -= thread.y;
-                  bbi -= thread.z;
-                  pending_refidx = ref_iter;
-                }
-              }
-            }
           }
         }
 
         outState = vec4(dzr, dzi, iter, status);
-        outCheckpoint = vec4(bbr, bbi, float(ref_iter), period);
+        outCheckpoint = vec4(bbr, bbi, float(ref_iter), base_iter);
         outLazy = vec4(float(ckpt_refidx), float(pending_refidx), ckpt_bbr, ckpt_bbi);
+        outAttraction = attraction;
       }
     `;
   }
@@ -11573,11 +11688,15 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       lazyData[i * 4 + 3] = 0.0;
     }
 
-    gl.bindTexture(gl.TEXTURE_2D, this.pingStateTex);
+    this.forEachSpikePixel((x, y) => {
+      stateData[(y * w + x) * 4 + 3] = -KNOWN_INSIDE;
+    });
+
+    gl.bindTexture(gl.TEXTURE_2D, this.ping.state);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, stateData);
-    gl.bindTexture(gl.TEXTURE_2D, this.pingCheckpointTex);
+    gl.bindTexture(gl.TEXTURE_2D, this.ping.checkpoint);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, checkpointData);
-    gl.bindTexture(gl.TEXTURE_2D, this.pingLazyTex);
+    gl.bindTexture(gl.TEXTURE_2D, this.ping.lazy);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, lazyData);
   }
 
@@ -11749,59 +11868,9 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
     }
   }
 
-  // Override to create additional scale textures
-  createTextures() {
-    const gl = this.gl;
-
-    // Create ping-pong state textures (inherited)
-    this.pingStateTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pingCheckpointTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pingLazyTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pingScaleTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pongStateTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pongCheckpointTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pongLazyTex = this.createFloatTexture(this.texWidth, this.texHeight);
-    this.pongScaleTex = this.createFloatTexture(this.texWidth, this.texHeight);
-
-    // Delta C texture (constant)
-    this.deltaCTex = this.createFloatTexture(this.texWidth, this.texHeight);
-
-    // Reference orbit texture
-    this.refOrbitTex = this.createFloatTexture(this.refOrbitTexWidth, this.refOrbitTexHeight);
-
-    // Create 4-MRT framebuffers for ping-pong
-    this.pingFB = this.createMRTFramebuffer4(this.pingStateTex, this.pingCheckpointTex, this.pingLazyTex, this.pingScaleTex);
-    this.pongFB = this.createMRTFramebuffer4(this.pongStateTex, this.pongCheckpointTex, this.pongLazyTex, this.pongScaleTex);
-
-    // Hierarchy textures
-    this.level1Tex = this.createFloatTexture(this.level1Width, this.level1Height);
-    this.level1FB = this.createFramebuffer(this.level1Tex);
-    this.prevLevel1Tex = this.createFloatTexture(this.level1Width, this.level1Height);
-    this.prevLevel1FB = this.createFramebuffer(this.prevLevel1Tex);
-    this.level2Tex = this.createFloatTexture(this.level2Width, this.level2Height);
-    this.level2FB = this.createFramebuffer(this.level2Tex);
-
-    // Initialize prevLevel1 to zeros
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.prevLevel1FB);
-    gl.viewport(0, 0, this.level1Width, this.level1Height);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-  }
-
-  createMRTFramebuffer4(stateTex, checkpointTex, lazyTex, scaleTex) {
-    const gl = this.gl;
-    const fb = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, stateTex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, checkpointTex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, lazyTex, 0);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT3, gl.TEXTURE_2D, scaleTex, 0);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3]);
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    if (status !== gl.FRAMEBUFFER_COMPLETE) {
-      throw new Error('4-MRT Framebuffer incomplete: ' + status);
-    }
-    return fb;
+  // This board also keeps an exponent for each pixel's dz
+  stateTextureNames() {
+    return [...super.stateTextureNames(), 'scale'];
   }
 
   async createShaders() {
@@ -11811,7 +11880,6 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
     // Add GlAdaptiveBoard-specific uniforms for scaling
     const gl = this.gl;
     gl.useProgram(this.iterProgram);
-    this.iterUniforms.u_scale = gl.getUniformLocation(this.iterProgram, 'u_scale');
     this.iterUniforms.u_initialScale = gl.getUniformLocation(this.iterProgram, 'u_initialScale');
   }
 
@@ -11822,8 +11890,9 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       precision highp int;
 
       uniform sampler2D u_state;       // (dzr, dzi, iter, status)
-      uniform sampler2D u_checkpoint;  // (bbr, bbi, ref_iter, period)
+      uniform sampler2D u_checkpoint;  // (bbr, bbi, ref_iter, base_iter)
       uniform sampler2D u_lazy;        // (ckpt_refidx, pending_refidx, ckpt_bbr, ckpt_bbi)
+      uniform sampler2D u_attraction;  // (der_r, der_i, curv_r, curv_i)
       uniform sampler2D u_scale;       // (scale, 0, 0, 0)
       uniform sampler2D u_deltaC;      // (dcr, dci, 0, 0)
       uniform sampler2D u_refOrbit;    // Reference orbit + threading
@@ -11831,14 +11900,10 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       uniform vec2 u_resolution;
       uniform int u_iterations;
       uniform int u_exponent;
-      uniform float u_epsilon;
-      uniform float u_epsilon2;
-      uniform float u_pixelSize;
-      uniform int u_startIter;
+      uniform float u_nearCheckpoint;  // Distance that suggests a cycle
+      uniform float u_sigma;           // Scale of distances in the attraction test
       uniform int u_refOrbitLength;
       uniform int u_refOrbitTexWidth;
-      uniform int u_fibPrev;
-      uniform int u_fibCurr;
       uniform int u_loopEnabled;
       uniform int u_loopThreshold;
       uniform int u_loopJump;
@@ -11849,13 +11914,16 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       layout(location = 0) out vec4 outState;
       layout(location = 1) out vec4 outCheckpoint;
       layout(location = 2) out vec4 outLazy;
-      layout(location = 3) out vec4 outScale;
+      layout(location = 3) out vec4 outAttraction;
+      layout(location = 4) out vec4 outScale;
 
       in vec2 v_texCoord;
+      `+ GLSL_ATTRACTION +`
 
       // ldexp(x, n) = x * 2^n
       float ldexp(float x, int n) {
-        return x * exp2(float(n));
+        int half_n = n / 2;  // Two steps, because 2^n itself may not fit in float32
+        return x * exp2(float(half_n)) * exp2(float(n - half_n));
       }
 
       vec2 getRefOrbit(int idx) {
@@ -11894,7 +11962,7 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
         float bbr = checkpoint.r;
         float bbi = checkpoint.g;
         int ref_iter = int(checkpoint.b);
-        float period = checkpoint.a;
+        float base_iter = checkpoint.a;
 
         int ckpt_refidx = int(lazy.r);
         int pending_refidx = int(lazy.g);
@@ -11906,14 +11974,13 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
         float dcr = dc.r;
         float dci = dc.g;
 
-        int fibPrev = u_fibPrev;
-        int fibCurr = u_fibCurr;
+        vec4 attraction = texelFetch(u_attraction, coord, 0);
+        ivec2 fib = fibonacciCheckpoints(int(iter));
+        float distanceScale = ldexp(1.0 / u_sigma, u_initialScale);
 
-        if (status == 0.0) {
+        if (status <= 0.0) {
           for (int i = 0; i < 100000; i++) {
             if (i >= u_iterations) break;
-
-            int globalIter = u_startIter + i + 1;
 
             // Rebase check: compute actual dz and see if rebasing helps
             float dzr_actual = ldexp(dzr, scale);
@@ -11969,10 +12036,52 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
               break;
             }
 
-            float old_dzr = dzr;
-            float old_dzi = dzi;
-            int old_ref_iter = ref_iter;
-            int old_scale = scale;
+            // The checkpoint and the threads are in units of 2^u_initialScale
+            float dzr_scaled = ldexp(dzr, scale - u_initialScale);
+            float dzi_scaled = ldexp(dzi, scale - u_initialScale);
+
+            int action = KEEP_CHECKPOINT;
+            if (int(iter) == fib.y) {
+              action = MOVE_CHECKPOINT;
+              fib = ivec2(fib.y, fib.x + fib.y);
+              if (status == CONFIRMING) status = TRACKING;
+            } else {
+              // As the pixel passes each thread link, shift bb so that dz - bb is
+              // still z - checkpoint.
+              if (pending_refidx >= 2584 && pending_refidx < u_refOrbitLength) {
+                vec3 thread = getThread(pending_refidx);
+                if (thread.x >= 0.0 && int(thread.x) == ref_iter) {
+                  bbr -= ldexp(thread.y, -u_initialScale);
+                  bbi -= ldexp(thread.z, -u_initialScale);
+                  pending_refidx = ref_iter;
+                }
+              }
+              if (ref_iter == pending_refidx) {
+                float dist = abs(dzr_scaled - bbr) + abs(dzi_scaled - bbi);
+                if (dist <= u_nearCheckpoint) {
+                  float rounding = FLOAT_ERROR * (abs(dzr_scaled) + abs(dzi_scaled));
+                  action = judgeReturn(attraction, status,
+                    dist * distanceScale, rounding * distanceScale, iter, base_iter);
+                }
+              }
+            }
+            if (action == CERTIFIED) {
+              status = 2.0;
+              break;
+            }
+            if (action == MOVE_CHECKPOINT) {
+              bbr = dzr_scaled;
+              bbi = dzi_scaled;
+              ckpt_bbr = bbr;  // Unshifted copy, restored after each rebase
+              ckpt_bbi = bbi;
+              ckpt_refidx = ref_iter;
+              pending_refidx = ref_iter;
+              base_iter = iter;
+              attraction = ATTRACTION_AT_CHECKPOINT;
+            }
+            if (status < 0.0) {
+              attraction = advanceAttraction(attraction, vec2(curr_r, curr_i), u_exponent, u_sigma);
+            }
 
             // === PERTURBATION ITERATION with scaling ===
             // For z² + c: new_dz = 2*Z*dz + dz² + dc
@@ -12070,69 +12179,13 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
               ref_iter -= u_loopJump;
             }
 
-            // Bounding box updates use old values (before this iteration)
-            bool just_updated = false;
-            if (globalIter == fibCurr) {
-              just_updated = true;
-              bbr = old_dzr;
-              bbi = old_dzi;
-              ckpt_bbr = old_dzr;
-              ckpt_bbi = old_dzi;
-              ckpt_refidx = old_ref_iter;
-              pending_refidx = old_ref_iter;
-              period = 0.0;
-              int nextFib = fibPrev + fibCurr;
-              fibPrev = fibCurr;
-              fibCurr = nextFib;
-            }
-
-            if (ckpt_refidx >= 0 && !just_updated) {
-              if (ref_iter == ckpt_refidx) {
-                float diff_r = old_dzr - bbr;
-                float diff_i = old_dzi - bbi;
-                float db = max(abs(diff_r), abs(diff_i));
-                // Scale epsilon to match the stored scale
-                float eps = ldexp(u_epsilon, -old_scale);
-                float eps2 = ldexp(u_epsilon2, -old_scale);
-                if (db <= eps2) {
-                  if (period == 0.0) period = iter;
-                  if (db <= eps) {
-                    status = 2.0;
-                    break;
-                  }
-                }
-              }
-
-              if (pending_refidx >= 2584 && pending_refidx < u_refOrbitLength) {
-                vec3 thread = getThread(pending_refidx);
-                if (thread.x >= 0.0 && int(thread.x) == ref_iter) {
-                  // Thread deltas are in actual units, convert to old_scale
-                  float thread_r = ldexp(thread.y, -old_scale);
-                  float thread_i = ldexp(thread.z, -old_scale);
-                  float diff_r = old_dzr - bbr + thread_r;
-                  float diff_i = old_dzi - bbi + thread_i;
-                  float db = max(abs(diff_r), abs(diff_i));
-                  float eps = ldexp(u_epsilon, -old_scale);
-                  float eps2 = ldexp(u_epsilon2, -old_scale);
-                  if (db <= eps2) {
-                    if (period == 0.0) period = iter;
-                    if (db <= eps) {
-                      status = 2.0;
-                      break;
-                    }
-                  }
-                  bbr -= thread_r;
-                  bbi -= thread_i;
-                  pending_refidx = ref_iter;
-                }
-              }
-            }
           }
         }
 
         outState = vec4(dzr, dzi, iter, status);
-        outCheckpoint = vec4(bbr, bbi, float(ref_iter), period);
+        outCheckpoint = vec4(bbr, bbi, float(ref_iter), base_iter);
         outLazy = vec4(float(ckpt_refidx), float(pending_refidx), ckpt_bbr, ckpt_bbi);
+        outAttraction = attraction;
         outScale = vec4(float(scale), 0.0, 0.0, 0.0);
       }
     `;
@@ -12172,95 +12225,25 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       scaleData[i * 4 + 3] = 0.0;
     }
 
-    gl.bindTexture(gl.TEXTURE_2D, this.pingStateTex);
+    this.forEachSpikePixel((x, y) => {
+      stateData[(y * w + x) * 4 + 3] = -KNOWN_INSIDE;
+    });
+
+    gl.bindTexture(gl.TEXTURE_2D, this.ping.state);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, stateData);
-    gl.bindTexture(gl.TEXTURE_2D, this.pingCheckpointTex);
+    gl.bindTexture(gl.TEXTURE_2D, this.ping.checkpoint);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, checkpointData);
-    gl.bindTexture(gl.TEXTURE_2D, this.pingLazyTex);
+    gl.bindTexture(gl.TEXTURE_2D, this.ping.lazy);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, lazyData);
-    gl.bindTexture(gl.TEXTURE_2D, this.pingScaleTex);
+    gl.bindTexture(gl.TEXTURE_2D, this.ping.scale);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, scaleData);
   }
 
-  doGpuIterations(targetIters) {
+  setBoardUniforms() {
     const gl = this.gl;
-
-    // Get Fibonacci checkpoints
-    while (this.fibCache[this.fibCache.length - 1] < this.it + targetIters + 1000) {
-      const n = this.fibCache.length;
-      this.fibCache.push(this.fibCache[n - 1] + this.fibCache[n - 2]);
-    }
-    let fibIdx = 0;
-    while (this.fibCache[fibIdx] <= this.it) fibIdx++;
-    const fibPrev = fibIdx > 0 ? this.fibCache[fibIdx - 1] : 1;
-    const fibCurr = this.fibCache[fibIdx];
-
-    // Bind shader and set uniforms
-    gl.useProgram(this.iterProgram);
-
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.deltaCTex);
-    gl.uniform1i(this.iterUniforms.u_deltaC, 3);
-
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.refOrbitTex);
-    gl.uniform1i(this.iterUniforms.u_refOrbit, 4);
-
-    gl.uniform2f(this.iterUniforms.u_resolution, this.texWidth, this.texHeight);
-    gl.uniform1i(this.iterUniforms.u_iterations, targetIters);
-    gl.uniform1i(this.iterUniforms.u_exponent, this.config.exponent);
-    gl.uniform1f(this.iterUniforms.u_epsilon, this.epsilon);
-    gl.uniform1f(this.iterUniforms.u_epsilon2, this.epsilon2);
-    gl.uniform1f(this.iterUniforms.u_pixelSize, this.pix);
-    gl.uniform1i(this.iterUniforms.u_startIter, this.it);
-    gl.uniform1i(this.iterUniforms.u_refOrbitLength, this.refIterations);
-    gl.uniform1i(this.iterUniforms.u_refOrbitTexWidth, this.refOrbitTexWidth);
-    gl.uniform1i(this.iterUniforms.u_fibPrev, fibPrev);
-    gl.uniform1i(this.iterUniforms.u_fibCurr, fibCurr);
-
-    // Loop parameters
-    gl.uniform1i(this.iterUniforms.u_loopEnabled, this.refOrbitLoop.enabled ? 1 : 0);
-    gl.uniform1i(this.iterUniforms.u_loopThreshold, this.refOrbitLoop.threshold || 0);
-    gl.uniform1i(this.iterUniforms.u_loopJump, this.refOrbitLoop.jumpAmount || 0);
-    gl.uniform1f(this.iterUniforms.u_loopDeltaR, this.refOrbitLoop.deltaR || 0);
-    gl.uniform1f(this.iterUniforms.u_loopDeltaI, this.refOrbitLoop.deltaI || 0);
-
-    // GlAdaptiveBoard-specific: initial scale uniform
     gl.uniform1i(this.iterUniforms.u_initialScale, this.initialScale);
-
-    // Bind input textures
-    const readState = this.isPingRead ? this.pingStateTex : this.pongStateTex;
-    const readCheckpoint = this.isPingRead ? this.pingCheckpointTex : this.pongCheckpointTex;
-    const readLazy = this.isPingRead ? this.pingLazyTex : this.pongLazyTex;
-    const readScale = this.isPingRead ? this.pingScaleTex : this.pongScaleTex;
-    // Write to the OPPOSITE buffer (ping-pong pattern)
-    const writeFB = this.isPingRead ? this.pongFB : this.pingFB;
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, readState);
-    gl.uniform1i(this.iterUniforms.u_state, 0);
-
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, readCheckpoint);
-    gl.uniform1i(this.iterUniforms.u_checkpoint, 1);
-
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, readLazy);
-    gl.uniform1i(this.iterUniforms.u_lazy, 2);
-
-    // GlAdaptiveBoard-specific: bind scale texture
-    gl.activeTexture(gl.TEXTURE5);
-    gl.bindTexture(gl.TEXTURE_2D, readScale);
-    gl.uniform1i(this.iterUniforms.u_scale, 5);
-
-    // Draw
-    gl.bindFramebuffer(gl.FRAMEBUFFER, writeFB);
-    gl.viewport(0, 0, this.texWidth, this.texHeight);
-    gl.bindVertexArray(this.quadVAO);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    this.isPingRead = !this.isPingRead;
-    this.it += targetIters;
+    gl.uniform1f(this.iterUniforms.u_nearCheckpoint,
+      this.epsilon2 * Math.pow(2, -this.initialScale));
   }
 
   uploadRefOrbit() {
@@ -12397,6 +12380,10 @@ class GpuZhuoranBaseBoard extends GpuBaseBoard {
     this.deadSinceCompaction = 0;
     this.wastedBandwidth = 0;  // Cumulative bytes wasted copying dead pixels
     this.compactionCount = 0;  // Number of compactions performed
+
+    // Scale for the attraction test: derivatives around a cycle in a view this
+    // deep can reach about 1/sqrt(pixel), so their squares stay within float32
+    this.sigma = Math.max(Math.sqrt(this.pixelSize), 1e-30);
     this.pendingActiveCount = this.config.dimsArea;
     this.lastBatchCompacted = false;
     this.cumulativeWastedReads = 0;
@@ -12482,8 +12469,8 @@ class GpuZhuoranBaseBoard extends GpuBaseBoard {
 // Computes high-precision reference orbit on CPU, perturbations on GPU
 // Uses DDReferenceOrbitMixin for reference orbit computation
 class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
-  static BYTES_PER_PIXEL = 60;  // 7 u32 + 8 f32 (with orig_index for compaction)
-  static STRIDE = 15;           // 15 fields per pixel
+  static BYTES_PER_PIXEL = 80;  // The 20 fields of PixelState in the shader
+  static STRIDE = 20;           // u32/f32 fields per pixel
 
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
@@ -12584,7 +12571,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       this.device.limits.maxBufferSize,
       this.device.limits.maxStorageBufferBindingSize
     );
-    // Unified PixelState struct: 7 u32 + 8 f32 = 60 bytes per pixel (with orig_index)
+    // One PixelState struct per active pixel
     const precomputedCount = this.precomputed ? this.precomputed.getPrecomputedCount() : 0;
     const activePixelCount = dimsArea - precomputedCount;
     const pixelBufferSize = Math.max(BYTES_PER_PIXEL, activePixelCount * BYTES_PER_PIXEL);
@@ -12603,9 +12590,10 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         `exceeds WebGPU limit (${(maxBufferSize / (1024 * 1024)).toFixed(1)} MB).`);
     }
 
-    // Single unified pixel state buffer (PixelState struct: 7 u32 + 8 f32 = 60 bytes per pixel)
-    // Layout per pixel: [orig_index, iter, status, period, ref_iter, ckpt_refidx, pending_refidx,
-    //                    dzr, dzi, bbr, bbi, ckpt_bbr, ckpt_bbi, dcr, dci]
+    // Single unified pixel state buffer (PixelState struct)
+    // Layout per pixel: [orig_index, iter, status, base_iter, ref_iter, ckpt_refidx, pending_refidx,
+    //                    dzr, dzi, bbr, bbi, ckpt_bbr, ckpt_bbi, dcr, dci,
+    //                    tracking, der_r, der_i, curv_r, curv_i]
     this.buffers.pixels = this.device.createBuffer({
       size: pixelBufferSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
@@ -12626,7 +12614,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
     // Uniform buffer for parameters
     this.buffers.params = this.device.createBuffer({
-      size: 256,  // Increased to hold 32 checkpoint slots
+      size: 256,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       label: 'Params buffer'
     });
@@ -12635,7 +12623,6 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     // This saves ~2x pixel buffer size in GPU memory during normal operation
 
     // Initialize pixel state buffer using overlapping typed array views
-    // ArrayBuffer holds 60 bytes per pixel (15 x 4 bytes, with orig_index)
     const pixelData = new ArrayBuffer(pixelBufferSize);
     const pixelU32 = new Uint32Array(pixelData);   // For u32 fields (indices 0-6)
     const pixelF32 = new Float32Array(pixelData);  // For f32 fields (indices 7-14)
@@ -12645,12 +12632,12 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       if (this.precomputed && this.precomputed.isPrecomputed(i)) {
         continue;
       }
-      const idx = activeIdx * STRIDE;  // 15 x 4-byte values per pixel
+      const idx = activeIdx * STRIDE;  
       // Integer fields (offsets 0-6)
       pixelU32[idx + 0] = i;                       // orig_index (for coordinate computation after compaction)
       pixelU32[idx + 1] = 1;                       // iter (start at 1, z=c is iteration 1)
       pixelU32[idx + 2] = 0;                       // status (0 = computing)
-      pixelU32[idx + 3] = 0;                       // period
+      pixelU32[idx + 3] = 0;                       // base_iter
       pixelU32[idx + 4] = this.refIter[i];        // ref_iter
       pixelU32[idx + 5] = 0xFFFFFFFF;             // ckpt_refidx (sentinel)
       pixelU32[idx + 6] = 0xFFFFFFFF;             // pending_refidx (sentinel)
@@ -12663,6 +12650,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       pixelF32[idx + 12] = 0;                      // ckpt_bbi
       pixelF32[idx + 13] = this.dc[i * 2];        // dcr
       pixelF32[idx + 14] = this.dc[i * 2 + 1];    // dci
+      pixelU32[idx + 15] = this.inSpike?.[i] ? KNOWN_INSIDE : NOT_TRACKING;
       activeIdx++;
     }
 
@@ -12710,126 +12698,10 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     });
   }
 
-  /**
-   * Process GPU results using batch-oriented approach (same as GpuBoard).
-   * This ensures results are only sent to changeList when batches complete,
-   * preventing out-of-order iteration delivery that causes striping.
-   */
-  processResultsData(data, count) {
-    const STRIDE = GpuZhuoranBoard.STRIDE;
-    const pixelU32 = new Uint32Array(data);
-    const pixelF32 = new Float32Array(data);
-    const debugReadback = hasDebugFlag(this.config, 'rb');
-
-    this.lastResultsCount = count;
-    this.resultsReadbackBatches += 1;
-    this.resultsReadbackBytes += count * this.resultsRecordBytes;
-
-    const INT_ORIG_INDEX = 0, INT_ITER = 1, INT_STATUS = 2, INT_PERIOD = 3, INT_REF_ITER = 4;
-    const FLOAT_DZR = 7, FLOAT_DZI = 8;
-
-    let dataIndex = 0;
-
-    // OUTER LOOP: Process batches in order
-    while (this.batchesToReadback.length > 0) {
-      const batch = this.batchesToReadback[0];
-
-      // Flush precomputed points before this batch's iteration range
-      if (this.precomputed) {
-        this.flushPrecomputedUpTo(this.previousBatchEndIter - 1);
-      }
-
-      // INNER LOOP: Process available data for this batch
-      while (batch.remainingPixelCount > 0 && dataIndex < count) {
-        const idx = dataIndex * STRIDE;
-        const origIndex = pixelU32[idx + INT_ORIG_INDEX];
-        const status = pixelU32[idx + INT_STATUS];
-        const period = pixelU32[idx + INT_PERIOD];
-
-        const iters = pixelU32[idx + INT_ITER];
-
-        // Skip already processed pixels (shouldn't happen, but defensive)
-        if (this.nn[origIndex] !== 0) {
-          if (debugReadback) {
-            const same = this.nn[origIndex] === iters ? ' (SAME VALUE)' : ' (DIFFERENT VALUE)';
-            console.error(`INVARIANT VIOLATION: Duplicate result for pixel ${origIndex}, existing nn=${this.nn[origIndex]}, new iters=${iters}${same}`);
-          }
-          dataIndex++;
-          continue;
-        }
-
-        // Skip non-finished pixels (status 0 = still computing)
-        if (status === 0) {
-          dataIndex++;
-          continue;
-        }
-
-        if (status === 1) {
-          // Diverged
-          this.nn[origIndex] = iters;
-          this.pp[origIndex] = period;
-          this.di++;
-          if (this.inSpike && this.inSpike[origIndex] && this.ch > 0) this.ch -= 1;
-
-          // Accumulate into batchResultsRead
-          this.batchResultsRead.push({ iter: iters, nn: [origIndex], vv: [] });
-        } else if (status === 2) {
-          // Converged
-          this.nn[origIndex] = -iters;
-          this.pp[origIndex] = period - 1;
-          if (this.inSpike && this.inSpike[origIndex] && this.ch > 0) this.ch -= 1;
-
-          // Compute final z value using DD reference orbit
-          const refIter = pixelU32[idx + INT_REF_ITER];
-          const nextRefIter = refIter + 1;
-          const dzr = pixelF32[idx + FLOAT_DZR];
-          const dzi = pixelF32[idx + FLOAT_DZI];
-
-          const ref = this.refOrbit[Math.min(nextRefIter, this.refOrbit.length - 1)];
-          
-          // Accumulate into batchResultsRead
-          this.batchResultsRead.push({
-            iter: iters,
-            nn: [],
-            vv: [{ index: origIndex, z: this.refDzNative(ref, dzr, dzi), p: this.pp[origIndex] }]
-          });
-        }
-
-        this.deadSinceCompaction++;
-        batch.remainingPixelCount--;
-        dataIndex++;
-      }
-
-      // Check if batch is complete
-      if (batch.remainingPixelCount > 0) {
-        // Batch not complete - exit and wait for more data
-        break;
-      }
-
-      // BATCH COMPLETE - Flush to changeList
-
-      // Flush precomputed points up to this batch's end iteration
-      if (this.precomputed) {
-        this.flushPrecomputedIntoResults(batch.endIter - 1);
-      }
-
-      // Queue results to changeList using queueChanges
-      for (const change of this.batchResultsRead) {
-        this.queueChanges(change);
-      }
-
-      // Clear for next batch
-      this.batchResultsRead.length = 0;
-      this.previousBatchEndIter = batch.endIter;
-      this.batchesToReadback.shift();
-    }
-
-    // Update un count
-    // deadSinceCompaction includes results in batchResultsRead that aren't flushed yet
-    // Add them back since they're not in changeList yet (view won't see them)
-    const pendingPrecomputed = this.precomputed ? this.precomputed.getPendingCount() : 0;
-    const pendingInBatchResults = this.batchResultsRead.length;
-    this.un = (this.activeCount - this.deadSinceCompaction) + pendingPrecomputed + pendingInBatchResults;
+  readZ(pixelU32, pixelF32, record) {
+    const refIter = pixelU32[record + 4];
+    const ref = this.refOrbit[Math.min(refIter, this.refOrbit.length - 1)];
+    return this.refDzNative(ref, pixelF32[record + 7], pixelF32[record + 8]);
   }
 
   // extendReferenceOrbit() inherited from DDReferenceOrbitMixin
@@ -12917,7 +12789,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   }
 
   async createComputePipeline() {
-    const shaderCode = `
+    const shaderCode = WGSL_ATTRACTION + `
       struct Params {
         dims_width: u32,
         dims_height: u32,
@@ -12927,49 +12799,23 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         exponent: u32,
         workgroups_x: u32,
         start_iter: u32,
-        checkpoint_count: u32,
         buffer_index: u32,      // 0 or 1, for per-buffer batch_active
-        ckpt0: u32, ckpt1: u32, ckpt2: u32, ckpt3: u32,
-        ckpt4: u32, ckpt5: u32, ckpt6: u32, ckpt7: u32,
-        ckpt8: u32, ckpt9: u32, ckpt10: u32, ckpt11: u32,
-        ckpt12: u32, ckpt13: u32, ckpt14: u32, ckpt15: u32,
-        ckpt16: u32, ckpt17: u32, ckpt18: u32, ckpt19: u32,
-        ckpt20: u32, ckpt21: u32, ckpt22: u32, ckpt23: u32,
-        ckpt24: u32, ckpt25: u32, ckpt26: u32, ckpt27: u32,
-        ckpt28: u32, ckpt29: u32, ckpt30: u32, ckpt31: u32,
-        _pad_ckpt: u32,         // Padding after checkpoints
         loop_enabled: u32,      // 1 if loop enabled, 0 otherwise
         loop_threshold: u32,    // ref_iter threshold to trigger loop
         loop_jump: u32,         // Amount to subtract from ref_iter
-        pixel_size: f32,
-        aspect_ratio: f32,
+        near_checkpoint: f32,   // Distance that suggests a cycle
+        sigma: f32,             // Scale of distances in the attraction test
         loop_delta_r: f32,      // Delta to add to dzr
         loop_delta_i: f32,      // Delta to add to dzi
       }
 
-      // Per-pixel state: 7 u32 + 8 f32 = 60 bytes (with orig_index for compaction)
-      // Layout (u32 view):
-      //   [0] orig_index: u32  (original pixel index for sparse processing)
-      //   [1] iter: u32
-      //   [2] status: u32
-      //   [3] period: u32
-      //   [4] ref_iter: u32
-      //   [5] ckpt_refidx: u32
-      //   [6] pending_refidx: u32
-      //   [7] dzr: f32
-      //   [8] dzi: f32
-      //   [9] bbr: f32
-      //   [10] bbi: f32
-      //   [11] ckpt_bbr: f32
-      //   [12] ckpt_bbi: f32
-      //   [13] dcr: f32
-      //   [14] dci: f32
+      // Per-pixel state (orig_index survives compaction)
       struct PixelState {
         // Integer fields (7 u32)
         orig_index: u32,
         iter: u32,
         status: u32,
-        period: u32,
+        base_iter: u32,   // Iteration of the checkpoint
         ref_iter: u32,
         ckpt_refidx: u32,
         pending_refidx: u32,
@@ -12982,6 +12828,12 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         ckpt_bbi: f32,
         dcr: f32,
         dci: f32,
+        // Convergence tracking
+        tracking: u32,    // NOT_TRACKING, TRACKING, ...
+        der_r: f32,
+        der_i: f32,
+        curv_r: f32,
+        curv_i: f32,
       }
 
       // Results buffer with 32-byte header matching staging shader expectations
@@ -13074,7 +12926,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
         // Load state from unified pixel struct
         var iter = pixels[index].iter;
-        var pp = pixels[index].period;
+        var base_iter = pixels[index].base_iter;
         var ref_iter = pixels[index].ref_iter;
         var checkpoint_refidx = pixels[index].ckpt_refidx;
         var pending_checkpoint_refidx = pixels[index].pending_refidx;
@@ -13086,17 +12938,13 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         var checkpoint_bb_i = pixels[index].ckpt_bbi;
         let dcr = pixels[index].dcr;
         let dci = pixels[index].dci;
+        var tracking = pixels[index].tracking;
+        var attraction = Attraction(
+          vec2<f32>(pixels[index].der_r, pixels[index].der_i),
+          vec2<f32>(pixels[index].curv_r, pixels[index].curv_i));
         var finished = false;
-
-        // Convergence thresholds scale with pixel size for deep zooms (no iteration-based escalation)
-        // GPU uses float32 precision, so thresholds must be larger than CPU's float64
-        let epsilon_base = params.pixel_size / 10.0;   // Final convergence threshold
-        let epsilon2_base = params.pixel_size * 10.0;  // Getting close threshold
-        let epsilon = epsilon_base;
-        let epsilon2 = epsilon2_base;
-
-        // Track next checkpoint using O(1) counter for adaptive checkpoints
-        var next_checkpoint_idx = 0u;
+        var fib = fibonacci_checkpoints(iter);
+        let distance_scale = 1.0 / params.sigma;
 
         // Iterate for the batch
         for (var batch_iter = 0u; batch_iter < params.iterations_per_batch; batch_iter++) {
@@ -13124,11 +12972,9 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
               // Reset lazy threading state after rebase:
               // - pending_checkpoint_refidx back to checkpoint_refidx
               // - bb back to checkpoint_bb (original dz at checkpoint)
-              if (checkpoint_refidx != 0xFFFFFFFFu) {
-                pending_checkpoint_refidx = checkpoint_refidx;
-                bbr = checkpoint_bb_r;
-                bbi = checkpoint_bb_i;
-              }
+              pending_checkpoint_refidx = checkpoint_refidx;
+              bbr = checkpoint_bb_r;
+              bbi = checkpoint_bb_i;
             }
           }
 
@@ -13149,15 +12995,58 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
           // NaN/Inf check: !(x <= large) catches both
           if (curr_mag_sq > 4.0 || !(curr_mag_sq <= 1e38)) {
             pixels[index].status = 1u;
-            pixels[index].period = pp;
             finished = true;
             break;
           }
 
-          // Save dz before iteration (for checkpoint timing)
-          let old_dzr = dzr;
-          let old_dzi = dzi;
-          let old_ref_iter = ref_iter;
+          // === CONVERGENCE DETECTION ===
+          var action = KEEP_CHECKPOINT;
+          if (iter == fib.y) {
+            action = MOVE_CHECKPOINT;
+            fib = vec2<u32>(fib.y, fib.x + fib.y);
+            if (tracking == CONFIRMING) { tracking = TRACKING; }
+          } else {
+            // Threads link nearby points of the reference orbit. As the pixel passes
+            // each link, shift bb so that dz - bb is still z - checkpoint.
+            if (pending_checkpoint_refidx >= 2584u &&
+                pending_checkpoint_refidx < params.ref_orbit_length) {
+              let thread = getThread(pending_checkpoint_refidx);
+              if (thread.x >= 0.0 && u32(thread.x) == ref_iter) {
+                bbr -= thread.y;
+                bbi -= thread.z;
+                pending_checkpoint_refidx = ref_iter;
+              }
+            }
+            if (ref_iter == pending_checkpoint_refidx) {
+              let distance = abs(dzr - bbr) + abs(dzi - bbi);
+              if (distance <= params.near_checkpoint) {
+                let rounding = FLOAT_ERROR * (abs(dzr) + abs(dzi));
+                let verdict = judge_return(attraction, tracking,
+                  distance * distance_scale, rounding * distance_scale, iter, base_iter);
+                action = verdict.x;
+                tracking = verdict.y;
+              }
+            }
+          }
+          if (action == CERTIFIED) {
+            pixels[index].status = 2u;
+            finished = true;
+            break;
+          }
+          if (action == MOVE_CHECKPOINT) {
+            bbr = dzr;
+            bbi = dzi;
+            checkpoint_bb_r = bbr;  // Unshifted copy, restored after each rebase
+            checkpoint_bb_i = bbi;
+            checkpoint_refidx = ref_iter;
+            pending_checkpoint_refidx = ref_iter;
+            base_iter = iter;
+            attraction = attraction_at_checkpoint();
+          }
+          if (tracking != NOT_TRACKING) {
+            attraction = advance_attraction(
+              attraction, vec2<f32>(curr_total_r, curr_total_i), params.exponent, params.sigma);
+          }
 
           // Perturbation iteration using binomial expansion (Horner's method)
           // (z_ref+dz)^n - z_ref^n = sum(k=1 to n) C(n,k) * z_ref^(n-k) * dz^k
@@ -13198,154 +13087,6 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
           dzr = result_r + dcr;
           dzi = result_i + dci;
 
-          // Check if reference orbit is long enough for next iteration
-          let next_ref_check = (ref_iter + 1u) * 2u;
-          if (next_ref_check + 1u >= params.ref_orbit_length * 2u) {
-            break;
-          }
-
-          // CONVERGENCE DETECTION: Check if this iteration is a checkpoint
-          var just_updated = false;
-          if (next_checkpoint_idx < params.checkpoint_count) {
-            // Get the offset for the next checkpoint based on index
-            var checkpoint_offset = 0u;
-            switch (next_checkpoint_idx) {
-              case 0u: { checkpoint_offset = params.ckpt0; }
-              case 1u: { checkpoint_offset = params.ckpt1; }
-              case 2u: { checkpoint_offset = params.ckpt2; }
-              case 3u: { checkpoint_offset = params.ckpt3; }
-              case 4u: { checkpoint_offset = params.ckpt4; }
-              case 5u: { checkpoint_offset = params.ckpt5; }
-              case 6u: { checkpoint_offset = params.ckpt6; }
-              case 7u: { checkpoint_offset = params.ckpt7; }
-              case 8u: { checkpoint_offset = params.ckpt8; }
-              case 9u: { checkpoint_offset = params.ckpt9; }
-              case 10u: { checkpoint_offset = params.ckpt10; }
-              case 11u: { checkpoint_offset = params.ckpt11; }
-              case 12u: { checkpoint_offset = params.ckpt12; }
-              case 13u: { checkpoint_offset = params.ckpt13; }
-              case 14u: { checkpoint_offset = params.ckpt14; }
-              case 15u: { checkpoint_offset = params.ckpt15; }
-              case 16u: { checkpoint_offset = params.ckpt16; }
-              case 17u: { checkpoint_offset = params.ckpt17; }
-              case 18u: { checkpoint_offset = params.ckpt18; }
-              case 19u: { checkpoint_offset = params.ckpt19; }
-              case 20u: { checkpoint_offset = params.ckpt20; }
-              case 21u: { checkpoint_offset = params.ckpt21; }
-              case 22u: { checkpoint_offset = params.ckpt22; }
-              case 23u: { checkpoint_offset = params.ckpt23; }
-              case 24u: { checkpoint_offset = params.ckpt24; }
-              case 25u: { checkpoint_offset = params.ckpt25; }
-              case 26u: { checkpoint_offset = params.ckpt26; }
-              case 27u: { checkpoint_offset = params.ckpt27; }
-              case 28u: { checkpoint_offset = params.ckpt28; }
-              case 29u: { checkpoint_offset = params.ckpt29; }
-              case 30u: { checkpoint_offset = params.ckpt30; }
-              case 31u: { checkpoint_offset = params.ckpt31; }
-              default: {}
-            }
-
-            // Check if current batch_iter matches this checkpoint
-            if (batch_iter == checkpoint_offset) {
-              just_updated = true;
-              // Store both bb (current) and checkpoint_bb (original, for reset after rebase)
-              bbr = old_dzr;  // dz real at checkpoint (BEFORE iteration)
-              bbi = old_dzi;  // dz imag at checkpoint
-              checkpoint_bb_r = old_dzr;  // Save original for reset
-              checkpoint_bb_i = old_dzi;
-              checkpoint_refidx = old_ref_iter;  // Store reference iteration (fixed)
-              pending_checkpoint_refidx = old_ref_iter;  // Start lazy threading at checkpoint
-              pp = 0u;
-              next_checkpoint_idx++;  // Move to next checkpoint
-            }
-          }
-          // Check convergence (if we have a checkpoint and didn't just update it)
-          // Use 0xFFFFFFFF as sentinel for "no checkpoint yet"
-          if (checkpoint_refidx != 0xFFFFFFFFu && !just_updated) {
-            // Threading buffer capacity: 64MB / 16 bytes per iteration = 4,194,304 (2^22)
-            const THREADING_CAPACITY = 1048576u;
-
-            // Fallback: when ref_iter exceeds threading buffer, use absolute position comparison
-            if (ref_iter >= THREADING_CAPACITY) {
-              // Compute absolute positions (accepts float32 precision loss)
-              let z_total_r = refr + old_dzr;
-              let z_total_i = refi + old_dzi;
-              let checkpoint_ref = getRefOrbit(checkpoint_refidx);
-              let z_checkpoint_r = checkpoint_ref.x + checkpoint_bb_r;
-              let z_checkpoint_i = checkpoint_ref.y + checkpoint_bb_i;
-
-              let diff_r = z_total_r - z_checkpoint_r;
-              let diff_i = z_total_i - z_checkpoint_i;
-              let db = max(abs(diff_r), abs(diff_i));
-
-              if (db <= epsilon2) {
-                if (pp == 0u) {
-                  pp = iter;
-                }
-                if (db <= epsilon) {
-                  pixels[index].status = 2u;
-                  pixels[index].period = pp;
-                  finished = true;
-                  break;
-                }
-              }
-            } else {
-              // LAZY THREADING convergence check (high precision)
-              // Case 1: ref_iter == checkpoint_refidx (after rebasing or naturally arriving)
-              // Compare dz - bb directly (bb equals checkpoint_bb at this point)
-              if (ref_iter == checkpoint_refidx) {
-                let dz_diff_r = old_dzr - bbr;
-                let dz_diff_i = old_dzi - bbi;
-                let db = max(abs(dz_diff_r), abs(dz_diff_i));
-
-                if (db <= epsilon2) {
-                  if (pp == 0u) {
-                    pp = iter;
-                  }
-                  if (db <= epsilon) {
-                    pixels[index].status = 2u;
-                    pixels[index].period = pp;
-                    finished = true;
-                    break;
-                  }
-                }
-              }
-
-              // Case 2: Check if thread[pending_checkpoint_refidx].next == ref_iter
-              // This handles threading case where we lazily follow thread links
-              if (pending_checkpoint_refidx >= 2584u &&
-                  pending_checkpoint_refidx < params.ref_orbit_length) {
-                let thread = getThread(pending_checkpoint_refidx);
-                if (thread.x >= 0.0 && u32(thread.x) == ref_iter) {
-                  // Check convergence: add thread delta to diff (matches old code)
-                  // total_diff = threaded_delta + dz_diff = thread.delta + (dz - bb)
-                  let dz_diff_r = old_dzr - bbr + thread.y;
-                  let dz_diff_i = old_dzi - bbi + thread.z;
-                  let db = max(abs(dz_diff_r), abs(dz_diff_i));
-
-                  if (db <= epsilon2) {
-                    if (pp == 0u) {
-                      pp = iter;
-                    }
-                    if (db <= epsilon) {
-                      pixels[index].status = 2u;
-                      pixels[index].period = pp;
-                      finished = true;
-                      break;
-                    }
-                  }
-
-                  // Update bb for future checks: bb -= thread.delta
-                  // So future: dz - bb_new + next_delta = dz - (bb - delta) + next_delta
-                  //          = (dz - bb) + delta + next_delta (accumulated)
-                  bbr -= thread.y;
-                  bbi -= thread.z;
-                  pending_checkpoint_refidx = ref_iter;
-                }
-              }
-            }
-          }
-
           iter++;
           ref_iter++;
 
@@ -13358,7 +13099,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         }
         // Write back state to unified pixel struct
         pixels[index].iter = iter;
-        pixels[index].period = pp;
+        pixels[index].base_iter = base_iter;
         pixels[index].ref_iter = ref_iter;
         pixels[index].ckpt_refidx = checkpoint_refidx;
         pixels[index].pending_refidx = pending_checkpoint_refidx;
@@ -13368,6 +13109,12 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         pixels[index].bbi = bbi;
         pixels[index].ckpt_bbr = checkpoint_bb_r;
         pixels[index].ckpt_bbi = checkpoint_bb_i;
+
+        pixels[index].tracking = tracking;
+        pixels[index].der_r = attraction.der.x;
+        pixels[index].der_i = attraction.der.y;
+        pixels[index].curv_r = attraction.curv.x;
+        pixels[index].curv_i = attraction.curv.y;
 
         if (finished) {
           let outIndex = atomicAdd(&results.count, 1u);
@@ -13396,8 +13143,8 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     if (this.isComputing) return;
     this.isComputing = true;
     this.lastBatchCompacted = false;
-    const BYTES_PER_PIXEL = GpuZhuoranBoard.BYTES_PER_PIXEL;  // 60 bytes (7 u32 + 8 f32)
-    const STRIDE = GpuZhuoranBoard.STRIDE;  // 15 fields per pixel
+    const BYTES_PER_PIXEL = GpuZhuoranBoard.BYTES_PER_PIXEL;
+    const STRIDE = GpuZhuoranBoard.STRIDE;
     const THREADING_CAPACITY = 1048576;  // 2^20
     const BYTES_PER_ITER = 20;  // 5 f32 = 20 bytes
 
@@ -13528,13 +13275,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     // ================================================================
     // STEP 4: Set up parameters and dispatch GPU (NON-BLOCKING)
     // ================================================================
-    const pixelSize = this.pixelSize;
-    const checkpointOffsets = [];
     const bufferIter = this.it;
-    for (let i = 0; i < iterationsPerBatch; i++) {
-      if (fibonacciPeriod(bufferIter + i) === 1) checkpointOffsets.push(i);
-    }
-    const checkpointCount = Math.min(checkpointOffsets.length, 32);
 
     const workgroupSize = 64;
     const numWorkgroups = Math.ceil(this.activeCount / workgroupSize);
@@ -13554,22 +13295,15 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     paramsU32[5] = this.config.exponent || 2;
     paramsU32[6] = workgroupsX * workgroupSize;
     paramsU32[7] = bufferIter;
-    paramsU32[8] = checkpointCount;
-    paramsU32[9] = bufferIndex;  // buffer_index for per-buffer batch_active
-
-    for (let i = 0; i < 32; i++) {
-      paramsU32[10 + i] = i < checkpointCount ? checkpointOffsets[i] : 0;
-    }
-
-    paramsU32[42] = 0;  // _pad_ckpt
+    paramsU32[8] = bufferIndex;  // buffer_index for per-buffer batch_active
     const loop = this.refOrbitLoop || { enabled: false };
-    paramsU32[43] = loop.enabled ? 1 : 0;
-    paramsU32[44] = loop.threshold || 0;
-    paramsU32[45] = loop.jumpAmount || 0;
-    paramsF32[46] = pixelSize;
-    paramsF32[47] = this.config.aspectRatio;
-    paramsF32[48] = loop.deltaR || 0;
-    paramsF32[49] = loop.deltaI || 0;
+    paramsU32[9] = loop.enabled ? 1 : 0;
+    paramsU32[10] = loop.threshold || 0;
+    paramsU32[11] = loop.jumpAmount || 0;
+    paramsF32[12] = this.epsilon2;
+    paramsF32[13] = this.sigma;
+    paramsF32[14] = loop.deltaR || 0;
+    paramsF32[15] = loop.deltaI || 0;
 
     this.device.queue.writeBuffer(this.buffers.params, 0, paramsBuffer);
 
@@ -13782,8 +13516,8 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
  */
 // Uses QDReferenceOrbitMixin for reference orbit computation
 class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
-  static BYTES_PER_PIXEL = 64;  // 16 × 4 bytes (7 i32 + 8 f32 + 1 i32, with orig_index)
-  static STRIDE = 16;           // 16 fields per pixel
+  static BYTES_PER_PIXEL = 84;  // The 21 fields of PixelState in the shader
+  static STRIDE = 21;           // i32/f32 fields per pixel
 
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
@@ -14005,13 +13739,13 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
   async createBuffers() {
     const dimsArea = this.config.dimsArea;
-    const STRIDE = GpuAdaptiveBoard.STRIDE;  // 16 fields per pixel
+    const STRIDE = GpuAdaptiveBoard.STRIDE;
 
     // Consolidated 3-binding layout:
     // 0: params (uniform)
-    // 1: pixels (PixelState): 7 i32 + 8 f32 + 1 i32 = 64 bytes per pixel (with orig_index)
+    // 1: pixels (PixelState): see the struct in the shader
     // 2: iters (IterState): 5 f32 = 20 bytes per iteration (refOrbit + threading combined)
-    const PIXEL_BYTES = GpuAdaptiveBoard.BYTES_PER_PIXEL;  // 64 bytes
+    const PIXEL_BYTES = GpuAdaptiveBoard.BYTES_PER_PIXEL;
     const ITER_BYTES = 20;   // 5 × 4 bytes
 
     const precomputedCount = this.precomputed ? this.precomputed.getPrecomputedCount() : 0;
@@ -14032,7 +13766,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     // This saves ~2x pixel buffer size in GPU memory during normal operation
     this.buffers = {
       params: this.device.createBuffer({
-        size: 256,  // Increased to hold 32 checkpoint slots
+        size: 256,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       }),
       pixels: this.device.createBuffer({
@@ -14046,8 +13780,9 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     };
 
     // Initialize pixels buffer with overlapping typed array views
-    // PixelState layout: [orig_index, iter, status, period, ref_iter, ckpt_refidx, pending_refidx,
-    //                     dzr, dzi, bbr, bbi, ckpt_bbr, ckpt_bbi, dcr, dci, scale]
+    // PixelState layout: [orig_index, iter, status, base_iter, ref_iter, ckpt_refidx, pending_refidx,
+    //                     dzr, dzi, bbr, bbi, ckpt_bbr, ckpt_bbi, dcr, dci, scale,
+    //                     tracking, der_r, der_i, curv_r, curv_i]  
     const pixelBuffer = new ArrayBuffer(pixelBufferSize);
     const pixelsI32 = new Int32Array(pixelBuffer);
     const pixelsF32 = new Float32Array(pixelBuffer);
@@ -14057,12 +13792,12 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       if (this.precomputed && this.precomputed.isPrecomputed(i)) {
         continue;
       }
-      const idx = activeIdx * STRIDE;  // 16 fields per pixel
+      const idx = activeIdx * STRIDE;
       // Integer fields (indices 0-6)
       pixelsI32[idx + 0] = i;                    // orig_index (for coordinate computation after compaction)
       pixelsI32[idx + 1] = 1;                    // iter starts at 1
       pixelsI32[idx + 2] = 0;                    // status = computing
-      pixelsI32[idx + 3] = 0;                    // period = 0
+      pixelsI32[idx + 3] = 0;                    // base_iter
       pixelsI32[idx + 4] = this.refIter[i];     // ref_iter
       pixelsI32[idx + 5] = -1;                   // ckpt_refidx (-1 = no checkpoint)
       pixelsI32[idx + 6] = -1;                   // pending_refidx
@@ -14077,6 +13812,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       pixelsF32[idx + 14] = this.dc[i * 2 + 1]; // dci
       // GpuAdaptiveBoard-specific field at end (index 15)
       pixelsI32[idx + 15] = this.pixelScale[i]; // scale from initPixels
+      pixelsI32[idx + 16] = this.inSpike?.[i] ? KNOWN_INSIDE : NOT_TRACKING;
       activeIdx++;
     }
     this.device.queue.writeBuffer(this.buffers.pixels, 0, pixelBuffer);
@@ -14103,126 +13839,11 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     });
   }
 
-  /**
-   * Process GPU results using batch-oriented approach (same as GpuBoard).
-   * This ensures results are only sent to changeList when batches complete,
-   * preventing out-of-order iteration delivery that causes striping.
-   */
-  processResultsData(data, count) {
-    const STRIDE = GpuAdaptiveBoard.STRIDE;
-    const pixelsI32 = new Int32Array(data);
-    const pixelsF32 = new Float32Array(data);
-    const debugReadback = hasDebugFlag(this.config, 'rb');
-
-    this.lastResultsCount = count;
-    this.resultsReadbackBatches += 1;
-    this.resultsReadbackBytes += count * this.resultsRecordBytes;
-
-    const P_ORIG_INDEX = 0, P_ITER = 1, P_STATUS = 2, P_PERIOD = 3, P_REF_ITER = 4;
-    const P_DZR = 7, P_DZI = 8, P_SCALE = 15;
-
-    let dataIndex = 0;
-
-    // OUTER LOOP: Process batches in order
-    while (this.batchesToReadback.length > 0) {
-      const batch = this.batchesToReadback[0];
-
-      // Flush precomputed points before this batch's iteration range
-      if (this.precomputed) {
-        this.flushPrecomputedUpTo(this.previousBatchEndIter - 1);
-      }
-
-      // INNER LOOP: Process available data for this batch
-      while (batch.remainingPixelCount > 0 && dataIndex < count) {
-        const idx = dataIndex * STRIDE;
-        const origIndex = pixelsI32[idx + P_ORIG_INDEX];
-        const status = pixelsI32[idx + P_STATUS];
-        const period = pixelsI32[idx + P_PERIOD];
-
-        const iters = pixelsI32[idx + P_ITER];
-
-        // Skip already processed pixels (shouldn't happen, but defensive)
-        if (this.nn[origIndex] !== 0) {
-          if (debugReadback) {
-            const same = this.nn[origIndex] === iters ? ' (SAME VALUE)' : ' (DIFFERENT VALUE)';
-            console.error(`INVARIANT VIOLATION: Duplicate result for pixel ${origIndex}, existing nn=${this.nn[origIndex]}, new iters=${iters}${same}`);
-          }
-          dataIndex++;
-          continue;
-        }
-
-        // Skip non-finished pixels (status 0 = still computing)
-        if (status === 0) {
-          dataIndex++;
-          continue;
-        }
-
-        if (status === 1) {
-          // Diverged
-          this.nn[origIndex] = iters;
-          this.pp[origIndex] = period;
-          this.di++;
-          if (this.inSpike && this.inSpike[origIndex] && this.ch > 0) this.ch -= 1;
-
-          // Accumulate into batchResultsRead
-          this.batchResultsRead.push({ iter: iters, nn: [origIndex], vv: [] });
-        } else if (status === 2) {
-          // Converged
-          this.nn[origIndex] = -iters;
-          this.pp[origIndex] = period - 1;
-          if (this.inSpike && this.inSpike[origIndex] && this.ch > 0) this.ch -= 1;
-
-          // Compute final z value using QD reference orbit with adaptive scaling
-          const refIter = pixelsI32[idx + P_REF_ITER];
-          const scale = pixelsI32[idx + P_SCALE];
-          const dzr = pixelsF32[idx + P_DZR] * Math.pow(2, scale);
-          const dzi = pixelsF32[idx + P_DZI] * Math.pow(2, scale);
-
-          const ref = this.qdRefOrbit[Math.min(refIter, this.qdRefOrbit.length - 1)];
-
-          // Accumulate into batchResultsRead
-          this.batchResultsRead.push({
-            iter: iters,
-            nn: [],
-            vv: [{ index: origIndex, z: this.refDzNative(ref, dzr, dzi), p: this.pp[origIndex] }]
-          });
-        }
-
-        this.deadSinceCompaction++;
-        batch.remainingPixelCount--;
-        dataIndex++;
-      }
-
-      // Check if batch is complete
-      if (batch.remainingPixelCount > 0) {
-        // Batch not complete - exit and wait for more data
-        break;
-      }
-
-      // BATCH COMPLETE - Flush to changeList
-
-      // Flush precomputed points up to this batch's end iteration
-      if (this.precomputed) {
-        this.flushPrecomputedIntoResults(batch.endIter - 1);
-      }
-
-      // Queue results to changeList using queueChanges
-      for (const change of this.batchResultsRead) {
-        this.queueChanges(change);
-      }
-
-      // Clear for next batch
-      this.batchResultsRead.length = 0;
-      this.previousBatchEndIter = batch.endIter;
-      this.batchesToReadback.shift();
-    }
-
-    // Update un count
-    // deadSinceCompaction includes results in batchResultsRead that aren't flushed yet
-    // Add them back since they're not in changeList yet (view won't see them)
-    const pendingPrecomputed = this.precomputed ? this.precomputed.getPendingCount() : 0;
-    const pendingInBatchResults = this.batchResultsRead.length;
-    this.un = (this.activeCount - this.deadSinceCompaction) + pendingPrecomputed + pendingInBatchResults;
+  readZ(pixelU32, pixelF32, record) {
+    const refIter = pixelU32[record + 4];
+    const unit = Math.pow(2, new Int32Array(pixelU32.buffer)[record + 15]);
+    const ref = this.qdRefOrbit[Math.min(refIter, this.qdRefOrbit.length - 1)];
+    return this.refDzNative(ref, pixelF32[record + 7] * unit, pixelF32[record + 8] * unit);
   }
 
   async createComputePipeline() {
@@ -14231,7 +13852,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     //   dz: per-pixel adaptive scale
     //   bb, checkpoint_bb, dc: global initialScale (Option C)
     // Lazy threading: bb gets modified by thread deltas, checkpoint_bb stores original for reset
-    const shaderCode = `
+    const shaderCode = WGSL_ATTRACTION + `
       struct Params {
         dims_width: u32,
         dims_height: u32,
@@ -14241,53 +13862,24 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         exponent: u32,
         workgroups_x: u32,
         start_iter: u32,
-        checkpoint_count: u32,
         buffer_index: u32,      // 0 or 1, for per-buffer batch_active
-        ckpt0: u32, ckpt1: u32, ckpt2: u32, ckpt3: u32,
-        ckpt4: u32, ckpt5: u32, ckpt6: u32, ckpt7: u32,
-        ckpt8: u32, ckpt9: u32, ckpt10: u32, ckpt11: u32,
-        ckpt12: u32, ckpt13: u32, ckpt14: u32, ckpt15: u32,
-        ckpt16: u32, ckpt17: u32, ckpt18: u32, ckpt19: u32,
-        ckpt20: u32, ckpt21: u32, ckpt22: u32, ckpt23: u32,
-        ckpt24: u32, ckpt25: u32, ckpt26: u32, ckpt27: u32,
-        ckpt28: u32, ckpt29: u32, ckpt30: u32, ckpt31: u32,
-        _pad_ckpt: u32,         // Padding after checkpoints
         loop_enabled: u32,
         loop_threshold: u32,
         loop_jump: u32,
         initial_scale: i32,    // Global scale for dc, bb, threaded_delta
-        _pad_scale: u32,       // Padding for alignment
-        pixel_size: f32,
-        aspect_ratio: f32,
+        near_checkpoint: f32,  // Distance that suggests a cycle, in units of 2^initial_scale
+        sigma: f32,            // Scale of distances in the attraction test
         loop_delta_r: f32,
         loop_delta_i: f32,
       }
 
-      // Per-pixel state: 7 i32 + 8 f32 + 1 i32 = 64 bytes (with orig_index for compaction)
-      // Layout matches GpuZhuoranBoard for first 15 fields (scale at end)
-      // Layout (i32/u32 view):
-      //   [0] orig_index: i32  (original pixel index for sparse processing)
-      //   [1] iter: i32
-      //   [2] status: i32
-      //   [3] period: i32
-      //   [4] ref_iter: i32
-      //   [5] ckpt_refidx: i32
-      //   [6] pending_refidx: i32
-      //   [7] dzr: f32
-      //   [8] dzi: f32
-      //   [9] bbr: f32
-      //   [10] bbi: f32
-      //   [11] ckpt_bbr: f32
-      //   [12] ckpt_bbi: f32
-      //   [13] dcr: f32
-      //   [14] dci: f32
-      //   [15] scale: i32  (GpuAdaptiveBoard-specific, at end for layout compatibility)
+      // Per-pixel state. The first 15 fields match GpuZhuoranBoard.
       struct PixelState {
         // Integer fields (7 i32) - orig_index first, then matches GpuZhuoranBoard
         orig_index: i32,
         iter: i32,
         status: i32,
-        period: i32,
+        base_iter: i32,   // Iteration of the checkpoint
         ref_iter: i32,
         ckpt_refidx: i32,
         pending_refidx: i32,
@@ -14300,8 +13892,13 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         ckpt_bbi: f32,
         dcr: f32,
         dci: f32,
-        // GpuAdaptiveBoard-specific field at end
-        scale: i32,
+        scale: i32,       // Exponent of dz
+        // Convergence tracking
+        tracking: u32,    // NOT_TRACKING, TRACKING, ...
+        der_r: f32,
+        der_i: f32,
+        curv_r: f32,
+        curv_i: f32,
       }
 
       // Results buffer with 32-byte header matching staging shader expectations
@@ -14391,7 +13988,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
         var iter = u32(pixels[index].iter);
         var scale = pixels[index].scale;
-        var pp = u32(pixels[index].period);
+        var base_iter = u32(pixels[index].base_iter);
         var ref_iter = u32(pixels[index].ref_iter);
         var checkpoint_refidx = u32(pixels[index].ckpt_refidx);
         var pending_checkpoint_refidx = u32(pixels[index].pending_refidx);
@@ -14405,17 +14002,14 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         var checkpoint_bb_i = pixels[index].ckpt_bbi;
         let dcr = pixels[index].dcr;
         let dci = pixels[index].dci;
+        var tracking = pixels[index].tracking;
+        var attraction = Attraction(
+          vec2<f32>(pixels[index].der_r, pixels[index].der_i),
+          vec2<f32>(pixels[index].curv_r, pixels[index].curv_i));
         var finished = false;
-
-        // Convergence thresholds - scaled by initialScale for comparison (no iteration-based escalation)
-        let epsilon_base = params.pixel_size / 10.0;
-        let epsilon2_base = params.pixel_size * 10.0;
-        // Convert to initialScale for scaled comparisons
-        let epsilon = ldexp(epsilon_base, -params.initial_scale);
-        let epsilon2 = ldexp(epsilon2_base, -params.initial_scale);
-
-        // Track next checkpoint using O(1) counter for adaptive checkpoints
-        var next_checkpoint_idx = 0u;
+        var fib = fibonacci_checkpoints(iter);
+        // Distances below are in units of 2^initial_scale
+        let distance_scale = ldexp(1.0 / params.sigma, params.initial_scale);
 
         for (var batch_iter = 0u; batch_iter < params.iterations_per_batch; batch_iter++) {
           if (pixels[index].status != 0) { break; }
@@ -14442,7 +14036,6 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
           // Check divergence (escape radius 2, or NaN/Infinity from numerical errors)
           if (z_mag_sq > 4.0 || !(z_mag_sq <= 1e38)) {  // NaN/Inf check: !(x <= large) catches both
             pixels[index].status = 1;
-            pixels[index].period = i32(pp);
             finished = true;
             break;
           }
@@ -14459,11 +14052,9 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             ref_iter = 0u;
 
             // Reset lazy threading state after rebase
-            if (checkpoint_refidx != 0xFFFFFFFFu) {
-              pending_checkpoint_refidx = checkpoint_refidx;
-              bbr = checkpoint_bb_r;
-              bbi = checkpoint_bb_i;
-            }
+            pending_checkpoint_refidx = checkpoint_refidx;
+            bbr = checkpoint_bb_r;
+            bbi = checkpoint_bb_i;
 
             let ref0 = getRefOrbit(0u);
             refr = ref0.x;
@@ -14474,115 +14065,57 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             zi = refi + dzi_actual;
           }
 
-          // === CONVERGENCE DETECTION ===
-          // bb and threaded_delta are in initialScale, so convert dz to initialScale for comparison
-          var just_updated = false;
-          if (next_checkpoint_idx < params.checkpoint_count) {
-            var checkpoint_offset = 0u;
-            switch (next_checkpoint_idx) {
-              case 0u: { checkpoint_offset = params.ckpt0; }
-              case 1u: { checkpoint_offset = params.ckpt1; }
-              case 2u: { checkpoint_offset = params.ckpt2; }
-              case 3u: { checkpoint_offset = params.ckpt3; }
-              case 4u: { checkpoint_offset = params.ckpt4; }
-              case 5u: { checkpoint_offset = params.ckpt5; }
-              case 6u: { checkpoint_offset = params.ckpt6; }
-              case 7u: { checkpoint_offset = params.ckpt7; }
-              case 8u: { checkpoint_offset = params.ckpt8; }
-              case 9u: { checkpoint_offset = params.ckpt9; }
-              case 10u: { checkpoint_offset = params.ckpt10; }
-              case 11u: { checkpoint_offset = params.ckpt11; }
-              case 12u: { checkpoint_offset = params.ckpt12; }
-              case 13u: { checkpoint_offset = params.ckpt13; }
-              case 14u: { checkpoint_offset = params.ckpt14; }
-              case 15u: { checkpoint_offset = params.ckpt15; }
-              case 16u: { checkpoint_offset = params.ckpt16; }
-              case 17u: { checkpoint_offset = params.ckpt17; }
-              case 18u: { checkpoint_offset = params.ckpt18; }
-              case 19u: { checkpoint_offset = params.ckpt19; }
-              case 20u: { checkpoint_offset = params.ckpt20; }
-              case 21u: { checkpoint_offset = params.ckpt21; }
-              case 22u: { checkpoint_offset = params.ckpt22; }
-              case 23u: { checkpoint_offset = params.ckpt23; }
-              case 24u: { checkpoint_offset = params.ckpt24; }
-              case 25u: { checkpoint_offset = params.ckpt25; }
-              case 26u: { checkpoint_offset = params.ckpt26; }
-              case 27u: { checkpoint_offset = params.ckpt27; }
-              case 28u: { checkpoint_offset = params.ckpt28; }
-              case 29u: { checkpoint_offset = params.ckpt29; }
-              case 30u: { checkpoint_offset = params.ckpt30; }
-              case 31u: { checkpoint_offset = params.ckpt31; }
-              default: {}
-            }
+          // The checkpoint and the threads are in units of 2^initial_scale
+          let dzr_scaled = ldexp(dzr, scale - params.initial_scale);
+          let dzi_scaled = ldexp(dzi, scale - params.initial_scale);
 
-            if (batch_iter == checkpoint_offset) {
-              just_updated = true;
-              // Store bb and checkpoint_bb in initialScale: bb = dz_actual / 2^initialScale
-              let bb_val_r = ldexp(dzr_actual, -params.initial_scale);
-              let bb_val_i = ldexp(dzi_actual, -params.initial_scale);
-              bbr = bb_val_r;
-              bbi = bb_val_i;
-              checkpoint_bb_r = bb_val_r;  // Save original for reset after rebase
-              checkpoint_bb_i = bb_val_i;
-              checkpoint_refidx = ref_iter;
-              pending_checkpoint_refidx = ref_iter;  // Start lazy threading at checkpoint
-              pp = 0u;
-              next_checkpoint_idx = next_checkpoint_idx + 1u;
+          // === CONVERGENCE DETECTION ===
+          var action = KEEP_CHECKPOINT;
+          if (iter == fib.y) {
+            action = MOVE_CHECKPOINT;
+            fib = vec2<u32>(fib.y, fib.x + fib.y);
+            if (tracking == CONFIRMING) { tracking = TRACKING; }
+          } else {
+            // Threads link nearby points of the reference orbit. As the pixel passes
+            // each link, shift bb so that dz - bb is still z - checkpoint.
+            if (pending_checkpoint_refidx >= 2584u &&
+                pending_checkpoint_refidx < params.ref_orbit_length) {
+              let thread = getThread(pending_checkpoint_refidx);
+              if (thread.x >= 0.0 && u32(thread.x) == ref_iter) {
+                bbr -= ldexp(thread.y, -params.initial_scale);
+                bbi -= ldexp(thread.z, -params.initial_scale);
+                pending_checkpoint_refidx = ref_iter;
+              }
+            }
+            if (ref_iter == pending_checkpoint_refidx) {
+              let distance = abs(dzr_scaled - bbr) + abs(dzi_scaled - bbi);
+              if (distance <= params.near_checkpoint) {
+                let rounding = FLOAT_ERROR * (abs(dzr_scaled) + abs(dzi_scaled));
+                let verdict = judge_return(attraction, tracking,
+                  distance * distance_scale, rounding * distance_scale, iter, base_iter);
+                action = verdict.x;
+                tracking = verdict.y;
+              }
             }
           }
-
-          // Check convergence with lazy threading (all comparisons in initialScale)
-          if (checkpoint_refidx != 0xFFFFFFFFu && !just_updated && scale >= -126) {
-              // LAZY THREADING convergence check in initialScale
-              // Convert current dz to initialScale for comparison
-              let dzr_scaled = ldexp(dzr_actual, -params.initial_scale);
-              let dzi_scaled = ldexp(dzi_actual, -params.initial_scale);
-
-              // Case 1: ref_iter == checkpoint_refidx (after rebasing or naturally arriving)
-              if (ref_iter == checkpoint_refidx) {
-                let dz_diff_r = dzr_scaled - bbr;
-                let dz_diff_i = dzi_scaled - bbi;
-                let db = max(abs(dz_diff_r), abs(dz_diff_i));
-
-                if (db <= epsilon2) {
-                  if (pp == 0u) { pp = iter; }
-                  if (db <= epsilon) {
-                    pixels[index].status = 2;
-                    pixels[index].period = i32(pp);
-                    finished = true;
-                    break;
-                  }
-                }
-              }
-
-              // Case 2: Check if thread[pending_checkpoint_refidx].next == ref_iter
-              if (pending_checkpoint_refidx >= 2584u &&
-                  pending_checkpoint_refidx < params.ref_orbit_length) {
-                let thread = getThread(pending_checkpoint_refidx);
-                if (thread.x >= 0.0 && u32(thread.x) == ref_iter) {
-                  // Check convergence: add thread delta to diff (convert to initialScale)
-                  let thread_r_scaled = ldexp(thread.y, -params.initial_scale);
-                  let thread_i_scaled = ldexp(thread.z, -params.initial_scale);
-                  let dz_diff_r = dzr_scaled - bbr + thread_r_scaled;
-                  let dz_diff_i = dzi_scaled - bbi + thread_i_scaled;
-                  let db = max(abs(dz_diff_r), abs(dz_diff_i));
-
-                  if (db <= epsilon2) {
-                    if (pp == 0u) { pp = iter; }
-                    if (db <= epsilon) {
-                      pixels[index].status = 2;
-                      pixels[index].period = i32(pp);
-                      finished = true;
-                      break;
-                    }
-                  }
-
-                  // Update bb for future checks: bb -= thread.delta
-                  bbr = bbr - thread_r_scaled;
-                  bbi = bbi - thread_i_scaled;
-                  pending_checkpoint_refidx = ref_iter;
-                }
-              }
+          if (action == CERTIFIED) {
+            pixels[index].status = 2;
+            finished = true;
+            break;
+          }
+          if (action == MOVE_CHECKPOINT) {
+            bbr = dzr_scaled;
+            bbi = dzi_scaled;
+            checkpoint_bb_r = bbr;  // Unshifted copy, restored after each rebase
+            checkpoint_bb_i = bbi;
+            checkpoint_refidx = ref_iter;
+            pending_checkpoint_refidx = ref_iter;
+            base_iter = iter;
+            attraction = attraction_at_checkpoint();
+          }
+          if (tracking != NOT_TRACKING) {
+            attraction = advance_attraction(
+              attraction, vec2<f32>(zr, zi), params.exponent, params.sigma);
           }
 
           // === PERTURBATION ITERATION ===
@@ -14700,9 +14233,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         pixels[index].ref_iter = i32(ref_iter);
         pixels[index].ckpt_refidx = i32(checkpoint_refidx);
         pixels[index].pending_refidx = i32(pending_checkpoint_refidx);
-        if (pixels[index].status == 0) {
-          pixels[index].period = i32(pp);
-        }
+        pixels[index].base_iter = i32(base_iter);
 
         // Write back float state
         pixels[index].dzr = dzr;
@@ -14711,6 +14242,12 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         pixels[index].bbi = bbi;
         pixels[index].ckpt_bbr = checkpoint_bb_r;
         pixels[index].ckpt_bbi = checkpoint_bb_i;
+
+        pixels[index].tracking = tracking;
+        pixels[index].der_r = attraction.der.x;
+        pixels[index].der_i = attraction.der.y;
+        pixels[index].curv_r = attraction.curv.x;
+        pixels[index].curv_i = attraction.curv.y;
 
         if (finished) {
           let outIndex = atomicAdd(&results.count, 1u);
@@ -14760,8 +14297,8 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
     try {
       const THREADING_CAPACITY = 1048576;
-      const BYTES_PER_PIXEL = GpuAdaptiveBoard.BYTES_PER_PIXEL;  // 64 bytes
-      const STRIDE = GpuAdaptiveBoard.STRIDE;  // 16 fields
+      const BYTES_PER_PIXEL = GpuAdaptiveBoard.BYTES_PER_PIXEL;
+      const STRIDE = GpuAdaptiveBoard.STRIDE;
 
       // ================================================================
       // STEP 1: Check if done BEFORE submitting new work
@@ -14836,18 +14373,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       // ================================================================
       // STEP 4: Set up parameters and dispatch GPU (NON-BLOCKING)
       // ================================================================
-      const checkpointOffsets = [];
       const bufferIter = this.it;
-      for (let i = 0; i < iterationsPerBatch; i++) {
-        const globalIter = bufferIter + i;
-        if (fibonacciPeriod(globalIter) === 1) {
-          checkpointOffsets.push(i);
-        }
-      }
-      const checkpointCount = Math.min(checkpointOffsets.length, 32);
-
-      const size_scalar = this.size;
-      const pixelSize = size_scalar / this.config.dimsWidth;
 
       const workgroupSize = 64;
       const numWorkgroups = Math.ceil(this.activeCount / workgroupSize);
@@ -14868,24 +14394,16 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       paramsU32[5] = this.config.exponent || 2;
       paramsU32[6] = workgroupsX * workgroupSize;
       paramsU32[7] = bufferIter;
-      paramsU32[8] = checkpointCount;
-      paramsU32[9] = bufferIndex;  // buffer_index for per-buffer batch_active
-
-      for (let i = 0; i < 32; i++) {
-        paramsU32[10 + i] = i < checkpointCount ? checkpointOffsets[i] : 0;
-      }
-
-      paramsU32[42] = 0;  // _pad_ckpt
+      paramsU32[8] = bufferIndex;  // buffer_index for per-buffer batch_active
       const loop = this.refOrbitLoop || { enabled: false };
-      paramsU32[43] = loop.enabled ? 1 : 0;
-      paramsU32[44] = loop.threshold || 0;
-      paramsU32[45] = loop.jumpAmount || 0;
-      paramsI32[46] = this.initialScale;
-      paramsU32[47] = 0;  // _pad_scale
-      paramsF32[48] = pixelSize;
-      paramsF32[49] = this.config.aspectRatio;
-      paramsF32[50] = loop.deltaR || 0;
-      paramsF32[51] = loop.deltaI || 0;
+      paramsU32[9] = loop.enabled ? 1 : 0;
+      paramsU32[10] = loop.threshold || 0;
+      paramsU32[11] = loop.jumpAmount || 0;
+      paramsI32[12] = this.initialScale;
+      paramsF32[13] = this.epsilon2 * Math.pow(2, -this.initialScale);
+      paramsF32[14] = this.sigma;
+      paramsF32[15] = loop.deltaR || 0;
+      paramsF32[16] = loop.deltaI || 0;
 
       this.device.queue.writeBuffer(this.buffers.params, 0, paramsBuffer);
 
@@ -16135,6 +15653,131 @@ function arQdSquare(r, i, a1, a2, a3, a4) {
   arQdRenorm(r, i, p0, p1, s0, s1, s2);
 }
 
+
+// Attraction certificate: proof that an orbit is inside the set.
+//
+// Seeing z return close to an earlier value is not proof that it converges:
+// orbits just outside the set linger near a cycle for a long time, then escape.
+// So measure the map F that takes the checkpoint z once around the cycle:
+//   distance = |F(z) - z|,  der = F'(z),  curv = F''(z)
+// By the Newton-Kantorovich theorem F has a fixed point near z when
+// distance * |curv| / |1 - der|^2 < 1/2, and that fixed point attracts when its
+// own derivative, at most |der| + 2 * distance * |curv| / |1 - der|, is below 1.
+// An attracting cycle exists only if c is inside the set. The test uses 4 in
+// place of 2 as a margin for the higher derivatives that it ignores; it implies
+// the first condition. Long cycles can have large higher derivatives, so an orbit
+// must pass twice, from two checkpoints, before the next Fibonacci checkpoint. The
+// shaders repeat this test in WGSL and GLSL.
+//
+// A c exactly on the boundary has no attracting cycle to find. Its orbit is
+// neutral, with |der| = 1 (as at 1/4 or -3/4), or lands on a repelling cycle and
+// repeats exactly (as at -2 or i). No finite computation can tell these from a
+// point just outside, so they are accepted after BOUNDARY_PATIENCE steps and 1000
+// trips around the cycle. An orbit that would still escape after that is about
+// 1e-11 of the cycle's own size away from the boundary, far less than a pixel.
+const BOUNDARY_PATIENCE = 1000000;
+
+// Rounding errors grow along an orbit. After this many steps a float32 orbit can be
+// caught in a cycle that the true orbit never reaches, so it needs a second opinion.
+const FLOAT32_TRUST = 2000;
+
+function isOnBoundary(distance, derR, derI, iter, baseIter) {
+  return iter >= BOUNDARY_PATIENCE && iter >= 1000 * (iter - baseIter) &&
+    (distance === 0 || Math.abs(Math.hypot(derR, derI) - 1) < 0.01);
+}
+
+function isAttracting(distance, derR, derI, curvR, curvI) {
+  const der = Math.hypot(derR, derI);
+  const gap = Math.hypot(1 - derR, derI);
+  return der + 4 * distance * Math.hypot(curvR, curvI) / gap < 1;
+}
+
+// Follow z once around a cycle: F(z) = the result of `period` steps of
+// z -> z^exponent + c. z and c are quad-double complex (8 elements) so this works
+// at any depth. Returns F(z) and its derivatives in z and c as doubles.
+function goAroundCycle(z, c, period, exponent) {
+  const cr = c.slice(0, 4), ci = c.slice(4, 8);
+  let zr = z.slice(0, 4), zi = z.slice(4, 8);
+  const mul = (a, b) => [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
+  let dz = [1, 0], dc = [0, 0], dzz = [0, 0], dzc = [0, 0];
+  for (let i = 0; i < period; i++) {
+    const w = [qdToNumber(zr), qdToNumber(zi)];
+    let pow = [1, 0];  // w^(exponent-2)
+    for (let k = 2; k < exponent; k++) pow = mul(pow, w);
+    const f2 = [exponent * (exponent - 1) * pow[0], exponent * (exponent - 1) * pow[1]];
+    pow = mul(pow, w);
+    const f1 = [exponent * pow[0], exponent * pow[1]];
+    const bend = mul(f2, dz);
+    const zz = mul(bend, dz), zc = mul(bend, dc);
+    dzz = mul(f1, dzz); dzz[0] += zz[0]; dzz[1] += zz[1];
+    dzc = mul(f1, dzc); dzc[0] += zc[0]; dzc[1] += zc[1];
+    dz = mul(f1, dz);
+    dc = mul(f1, dc); dc[0] += 1;
+    let pr = zr, pi = zi;
+    for (let k = 1; k < exponent; k++) {
+      [pr, pi] = [toQDSub(toQDMul(pr, zr), toQDMul(pi, zi)),
+                  toQDAdd(toQDMul(pr, zi), toQDMul(pi, zr))];
+    }
+    zr = toQDAdd(pr, cr);
+    zi = toQDAdd(pi, ci);
+  }
+  return { z: [...zr, ...zi], dz, dc, dzz, dzc };
+}
+
+// Is there an attracting cycle of this period near z? The same Newton's method in
+// float64, without the derivatives in c, for checking many pixels quickly.
+function hasAttractingCycle(zr, zi, cr, ci, period, exponent) {
+  let settled = false;
+  for (let step = 0; step < 20; step++) {
+    let wr = zr, wi = zi, dr = 1, di = 0;
+    for (let i = 0; i < period; i++) {
+      let pr = wr, pi = wi;  // w^(exponent-1)
+      for (let k = 2; k < exponent; k++) {
+        const t = pr * wr - pi * wi;
+        pi = pr * wi + pi * wr;
+        pr = t;
+      }
+      const t = exponent * (pr * dr - pi * di);
+      di = exponent * (pr * di + pi * dr);
+      dr = t;
+      const u = pr * wr - pi * wi + cr;
+      wi = pr * wi + pi * wr + ci;
+      wr = u;
+    }
+    if (settled) return Math.hypot(dr, di) < 1;
+    const r = 1 - dr, i = -di, size = r * r + i * i;
+    const moveR = ((wr - zr) * r + (wi - zi) * i) / size;
+    const moveI = ((wi - zi) * r - (wr - zr) * i) / size;
+    const move = Math.hypot(moveR, moveI);
+    if (!(move < 1)) return false;
+    zr += moveR;
+    zi += moveI;
+    settled = move < 1e-9;
+  }
+  return false;
+}
+
+// Move z onto the nearby cycle of the given period with Newton's method. A pixel
+// is proven to be inside before its orbit has settled, so its last z is only near
+// the cycle. Returns null if there is no attracting cycle nearby.
+function refineCycle(z, c, period, exponent) {
+  for (let step = 0; step < 20; step++) {
+    const around = goAroundCycle(z, c, period, exponent);
+    const [r, i] = [1 - around.dz[0], -around.dz[1]];
+    const size = r * r + i * i;
+    const dr = qdToNumber(toQDSub(around.z.slice(0, 4), z.slice(0, 4)));
+    const di = qdToNumber(toQDSub(around.z.slice(4, 8), z.slice(4, 8)));
+    const moveR = (dr * r + di * i) / size, moveI = (di * r - dr * i) / size;
+    const move = Math.hypot(moveR, moveI);
+    if (!(move < 1)) return null;
+    z = [...toQDAdd(z.slice(0, 4), toQD(moveR)), ...toQDAdd(z.slice(4, 8), toQD(moveI))];
+    // Newton's method doubles the number of correct digits at each step
+    if (move < 1e-9) {
+      return Math.hypot(...around.dz) < 1 ? { ...around, z } : null;
+    }
+  }
+  return null;
+}
 
 // Additional shared utility function for tracking cycles.
 

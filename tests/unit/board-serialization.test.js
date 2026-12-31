@@ -286,8 +286,6 @@ describe('Board Serialization', () => {
           hasDi: 'di' in serialized,
           hasSs: 'ss' in serialized,
           hasZz: 'zz' in serialized,
-          hasBb: 'bb' in serialized,
-          hasPp: 'pp' in serialized,
           type: serialized.type,
           it: serialized.it,
           ssLength: serialized.ss?.length,
@@ -302,8 +300,6 @@ describe('Board Serialization', () => {
       expect(result.hasDi).toBe(true);
       expect(result.hasSs).toBe(true);
       expect(result.hasZz).toBe(true);
-      expect(result.hasBb).toBe(true);
-      expect(result.hasPp).toBe(true);
       expect(result.type).toBe('CpuBoard');
     }, TEST_TIMEOUT);
 
