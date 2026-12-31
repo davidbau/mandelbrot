@@ -5748,6 +5748,11 @@ class Board {
   compact() {
   }
 
+  // Iterations for the next batch. The estimate is based on the number of pixels.
+  nextBatchSize(estimate) {
+    return this.batchSizer ? this.batchSizer.next(estimate) : estimate;
+  }
+
   // Finish unfinished pixels that must be inside, given the ones found so far.
   floodInterior(timeLimit) {
     if (!this.flood || this.un <= 0) return;
@@ -6551,6 +6556,140 @@ class QDCpuBoard extends Board {
     }
   }
 }
+
+// Bilinear approximation: lets a pixel skip many iterations at once.
+//
+// While dz is tiny, dz^2 is lost in rounding, and an iteration is linear in dz and dc:
+//   dz' = A * dz + B * dc,  with A = n * Z^(n-1) and B = 1
+// Two linear steps in a row make one linear step, so blocks of 8, 16, 32, ... iterations
+// each need only one A, one B, and the radius R that |dz| must stay below. Below R, the
+// error is within float32 rounding, z cannot escape, and z is not near 0 (where the pixel
+// would be rebased).
+//
+// Blocks are aligned: a block of size s starts at reference index 1 + k * s. They are
+// stored in the order in which they are completed, so the table can grow with the
+// reference orbit. The block that ends after u groups of 8 is preceded by
+// 2u - popcount(u) - 1 - (number of larger blocks that end there).
+class SkipTable {
+  static FIELDS = 8;  // A re, A im, B re, B im, exponent of A, exponent of B, log2 R, unused
+  static PRECISION = 2 ** -24;
+
+  // dcMax is the largest |dc| of any pixel
+  constructor(exponent, dcMax) {
+    this.exponent = exponent;
+    this.dcMax = dcMax;
+    this.points = 0;      // Reference points added, starting at index 1
+    this.blocks = 0;
+    this.data = new Float32Array(1024 * SkipTable.FIELDS);
+    this.group = null;    // The block of 8 that is not complete yet
+    this.waiting = [];    // Per size, a complete block that waits for its second half
+  }
+
+  // Add the next point of the reference orbit.
+  addPoint(re, im) {
+    const { exponent } = this;
+    let ar = exponent, ai = 0;
+    for (let k = 1; k < exponent; k++) [ar, ai] = [ar * re - ai * im, ar * im + ai * re];
+    const size = Math.hypot(re, im);
+    const radius = Math.min(SkipTable.PRECISION * 2 * size / (exponent - 1), 2 - size);
+    const step = { ar, ai, br: 1, bi: 0, radius: Math.max(0, radius) };
+    this.group = this.group ? this.join(this.group, step) : step;
+
+    this.points++;
+    if (this.points % 8 !== 0) return;
+    let block = this.group;
+    this.group = null;
+    this.store(block);
+    let level = 0;
+    for (; this.waiting[level]; level++) {
+      block = this.join(this.waiting[level], block);
+      this.waiting[level] = null;
+      this.store(block);
+    }
+    this.waiting[level] = block;
+  }
+
+  // First x, then y
+  join(x, y) {
+    const growth = Math.hypot(x.ar, x.ai);
+    const radius = Math.min(x.radius,
+      (y.radius - Math.hypot(x.br, x.bi) * this.dcMax) / growth);
+    return {
+      ar: y.ar * x.ar - y.ai * x.ai, ai: y.ar * x.ai + y.ai * x.ar,
+      br: y.ar * x.br - y.ai * x.bi + y.br, bi: y.ar * x.bi + y.ai * x.br + y.bi,
+      radius: radius > 0 ? radius : 0  // Also when it is not a number
+    };
+  }
+
+  store({ ar, ai, br, bi, radius }) {
+    const { FIELDS } = SkipTable;
+    const at = this.blocks++ * FIELDS;
+    if (at >= this.data.length) {
+      const larger = new Float32Array(this.data.length * 2);
+      larger.set(this.data);
+      this.data = larger;
+    }
+    // Separate exponents, because these can be far beyond the range of a float32
+    const aExponent = Math.floor(Math.log2(Math.max(Math.abs(ar), Math.abs(ai))));
+    const bExponent = Math.floor(Math.log2(Math.max(Math.abs(br), Math.abs(bi))));
+    if (radius === 0 || !isFinite(aExponent) || !isFinite(bExponent)) {
+      this.data[at + 6] = -1e9;  // Never usable
+      return;
+    }
+    const aScale = 2 ** -aExponent, bScale = 2 ** -bExponent;
+    this.data[at] = ar * aScale;
+    this.data[at + 1] = ai * aScale;
+    this.data[at + 2] = br * bScale;
+    this.data[at + 3] = bi * bScale;
+    this.data[at + 4] = aExponent;
+    this.data[at + 5] = bExponent;
+    this.data[at + 6] = Math.log2(radius);
+  }
+}
+
+// WGSL to look up the longest usable block in a SkipTable.
+const WGSL_SKIP = `
+  struct SkipBlock {
+    a: vec2<f32>,
+    b: vec2<f32>,
+    a_exponent: f32,
+    b_exponent: f32,
+    log2_radius: f32,
+    unused: f32,
+  }
+  struct Skip {
+    length: u32,  // 0 if no block can be used
+    block: u32,
+  }
+
+  @group(0) @binding(5) var<storage, read> skip_blocks: array<SkipBlock>;
+
+  // points is the number of reference points in the table, from index 1
+  fn find_skip(ref_iter: u32, max_length: u32, log2_dz: f32, points: u32) -> Skip {
+    var best = Skip(0u, 0u);
+    if (ref_iter == 0u || ((ref_iter - 1u) & 7u) != 0u) { return best; }
+    let start = (ref_iter - 1u) / 8u;
+    for (var level = 0u; level < 20u; level++) {
+      let groups = 1u << level;
+      let end = start + groups;
+      if ((start & (groups - 1u)) != 0u || groups * 8u > max_length || end * 8u > points) { break; }
+      let block = 2u * end - countOneBits(end) - 1u - (countTrailingZeros(end) - level);
+      if (log2_dz >= skip_blocks[block].log2_radius) { break; }
+      best = Skip(groups * 8u, block);
+    }
+    return best;
+  }
+
+  fn complex_multiply(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+  }
+
+  // Do not skip past a reference index where something must happen
+  fn stop_at(max_length: u32, ref_iter: u32, stop: u32) -> u32 {
+    if (stop <= ref_iter) { return max_length; }
+    return min(max_length, stop - ref_iter);
+  }
+`;
 
 // Threads link each point of the reference orbit to the next one that comes near it, at
 // most WINDOW steps later. They let a board notice that a pixel is back at its checkpoint
@@ -7522,7 +7661,7 @@ class GpuBaseBoard extends Board {
     this.readPixelBufferPromise = null;  // Lock for readPixelBuffer
     this.effort = 20;  // Default for GPU boards, overridden by subclasses
     this.minBatchIters = 17;  // GPU boards need minimum iterations per batch to amortize overhead
-    this.batchLimit = new BatchLimit();
+    this.batchSizer = new BatchSizer();
     this.maxBatchIters = 134567;  // Cap to avoid very long batches with few pixels
 
     // Initialize batch tracking state (will be fully setup in initResultsReadback)
@@ -7736,8 +7875,9 @@ class GpuBaseBoard extends Board {
     this.resultsRecordBytes = recordBytes;
     this.resultsHeaderBytes = 32;  // 8 u32 fields: count, lastStaged, active_count, start_iter, iterations_per_batch, pad x3
     this.resultsMaxCount = safeMax;
-    // Chunk size for incremental readback
-    this.resultsReadbackMaxRecords = Math.max(256, Math.floor(safeMax * 0.01));
+    // Most results that are read back after one batch. The results of a batch are shown
+    // when all have been read, so this must keep up when many pixels finish together.
+    this.resultsReadbackMaxRecords = Math.max(256, Math.min(32768, Math.ceil(safeMax / 8)));
 
     // Pre-staging area layout (written by staging shader, copied to staging buffer):
     // - Header: 16 bytes (firstEmpty, countInChunk, chunkStartIndex, reserved)
@@ -8105,11 +8245,17 @@ class GpuBaseBoard extends Board {
     ];
   }
 
+  // While results wait to be read, keep batches short, because each reads only some.
+  nextBatchSize(estimate) {
+    const size = super.nextBatchSize(estimate);
+    return this.batchesToReadback.length > 0 ? Math.min(size, BatchSizer.FIRST) : size;
+  }
+
   // The time includes waiting for the batch before, so it is never too low.
   async timeBatch(done, iterations) {
     const startTime = performance.now();
     await done;
-    this.batchLimit.record(iterations, performance.now() - startTime);
+    this.batchSizer.record(iterations, performance.now() - startTime);
   }
 
   // Tell the GPU to stop computing these pixels.
@@ -9384,7 +9530,7 @@ class GlBoard extends Board {
 
     // Async readback state (PBO-based to avoid blocking)
     // Double-buffered PBOs to avoid write-before-read warnings
-    this.batchLimit = new BatchLimit();
+    this.batchSizer = new BatchSizer();
     this.pendingReadback = null;  // { sync, pboIndex }
     this.pendingBatchEndIter = null;  // End iteration for pending batch (for precomputed flushing)
     this.level2PBOs = [null, null];  // Ping-pong PBOs
@@ -10072,7 +10218,7 @@ class GlBoard extends Board {
       await new Promise(resolve => setTimeout(resolve, 1));
     }
     gl.deleteSync(pending.sync);
-    this.batchLimit.record(pending.iterations, performance.now() - pending.startTime);
+    this.batchSizer.record(pending.iterations, performance.now() - pending.startTime);
 
     // getBufferSubData() reads data after sync is signaled
     const level2Data = new Float32Array(this.level2Width * this.level2Height * 4);
@@ -10728,7 +10874,7 @@ class GlPerturbationBaseBoard extends Board {
     this.reduction2Uniforms = {};
 
     // Async readback
-    this.batchLimit = new BatchLimit();
+    this.batchSizer = new BatchSizer();
     this.pendingReadback = null;
     this.pendingBatchEndIter = null;
     this.level2PBOs = [null, null];
@@ -11242,7 +11388,7 @@ class GlPerturbationBaseBoard extends Board {
       await new Promise(resolve => setTimeout(resolve, 1));
     }
     gl.deleteSync(pending.sync);
-    this.batchLimit.record(pending.iterations, performance.now() - pending.startTime);
+    this.batchSizer.record(pending.iterations, performance.now() - pending.startTime);
 
     const level2Data = new Float32Array(this.level2Width * this.level2Height * 4);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
@@ -14541,27 +14687,33 @@ function selectCpuBoardClass(pixelSize) {
 }
 
 
-// Limits the iterations of a GPU batch by how long the previous batches took.
+// Chooses the iterations of each GPU batch from the time that the batch before it took.
 //
 // Work that keeps the GPU busy for seconds freezes the screen, because the GPU also draws
-// the desktop. Then the system resets the GPU, which can crash other programs. The speed
-// of a GPU is not known in advance, so start small, and grow only while batches are quick.
-class BatchLimit {
+// the desktop. Then the system resets the GPU, which can crash other programs. But tiny
+// batches are slow too, because each round trip to the GPU takes 10 ms or more. The speed
+// of a GPU is not known in advance, so start small, and grow while batches are quick.
+class BatchSizer {
   static TARGET_MS = 100;
-  static FIRST = 2000;
+  static FIRST = 2000;  // At most this many iterations in the first batch
   static FEWEST = 17;
 
   constructor() {
-    this.iterations = BatchLimit.FIRST;
+    this.iterations = null;  // For the next batch, or null before the first is timed
   }
 
   record(iterations, ms) {
-    const { TARGET_MS, FEWEST } = BatchLimit;
+    const { TARGET_MS, FEWEST } = BatchSizer;
     if (ms > TARGET_MS) {
       this.iterations = Math.max(FEWEST, Math.floor(iterations * TARGET_MS / ms));
-    } else if (iterations >= this.iterations) {  // Only a full batch shows there is room
-      this.iterations *= ms < TARGET_MS / 8 ? 4 : ms < TARGET_MS / 2 ? 2 : 1;
+    } else {
+      this.iterations = iterations * (ms < TARGET_MS / 5 ? 4 : ms < TARGET_MS / 2 ? 2 : 1);
     }
+  }
+
+  // The size of the next batch, given an estimate to use for the first one.
+  next(estimate) {
+    return this.iterations ?? Math.min(estimate, BatchSizer.FIRST);
   }
 }
 
@@ -14881,9 +15033,9 @@ class FractalWorker {
         const pixels = Math.max(board.un + board.stillRunning, 1);
         const effort = Math.max(board.effort, 1);
         const minIters = board.minBatchIters || 1;
-        const maxIters = Math.min(
-          board.maxBatchIters || Infinity, board.batchLimit?.iterations || Infinity);
-        targetIters = Math.min(maxIters, Math.max(minIters, Math.floor(workThreshold / (pixels * effort))));
+        const maxIters = board.maxBatchIters || Infinity;
+        targetIters = Math.floor(workThreshold / (pixels * effort));
+        targetIters = Math.min(maxIters, Math.max(minIters, board.nextBatchSize(targetIters)));
       }
 
       // In step mode, wait for step() to request iterations

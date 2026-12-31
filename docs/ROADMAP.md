@@ -41,3 +41,10 @@ A pixel should be black only when it is proven to be inside the set.
 11. **Animated zoom.** Clicking animates the chosen region into its new view.
 12. **Band-free color.** Existing palettes stay as they are. Smooth coloring is
     opt-in for click-to-zoom views.
+
+## After these steps
+
+13. **Beautiful incremental drawing.** Watching a view fill in is part of the pleasure
+    of the explorer. Faster boards finish more pixels per update, so a view can now
+    appear in one jump. Tune the size and pacing of updates so that the picture grows
+    smoothly, even if that costs a little total speed.
