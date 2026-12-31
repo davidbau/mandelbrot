@@ -6551,280 +6551,107 @@ class QDCpuBoard extends Board {
   }
 }
 
-// Spatial bucket for O(1) lookup of nearby points in 2D
-// Uses a grid with cell size = 2*bucketRadius to guarantee 4-bucket coverage
-// Base class - subclasses implement precision-specific getF64Point and verifyAndGetDelta
-class SpatialBucket {
-  // Minimum bucket size to avoid f64 precision issues
-  static MIN_BUCKET_SIZE = 1e-12;
-
-  /**
-   * @param {number} threadingEpsilon - L∞ distance threshold for "nearby"
-   */
-  constructor(threadingEpsilon) {
-    this.threadingEpsilon = threadingEpsilon;
-    // Clamp bucket radius to avoid f64 precision problems
-    this.bucketRadius = Math.max(threadingEpsilon, SpatialBucket.MIN_BUCKET_SIZE);
-    this.gridSize = 2 * this.bucketRadius;  // Grid cells are 2× radius for 4-bucket guarantee
-    this.buckets = new Map();  // "bx,by" -> Set of indices
-  }
-
-  // Subclasses must override: return {re, im} as f64 for coarse bucketing
-  getF64Point(i) { throw new Error("subclass must implement getF64Point"); }
-
-  // Subclasses must override: return {deltaRe, deltaIm} if within threadingEpsilon, else null
-  // Uses precision-aware subtraction to avoid catastrophic cancellation
-  verifyAndGetDelta(i, j) { throw new Error("subclass must implement verifyAndGetDelta"); }
-
-  getBucket(re, im) {
-    const bx = Math.floor(re / this.gridSize);
-    const by = Math.floor(im / this.gridSize);
-    return { bx, by };
-  }
-
-  getKey(bx, by) {
-    return `${bx},${by}`;
-  }
-
-  /**
-   * Add point at index i to the spatial structure
-   */
-  add(i) {
-    const pt = this.getF64Point(i);
-    if (!pt) return;
-    const { bx, by } = this.getBucket(pt.re, pt.im);
-    const key = this.getKey(bx, by);
-    if (!this.buckets.has(key)) {
-      this.buckets.set(key, new Set());
-    }
-    this.buckets.get(key).add(i);
-  }
-
-  /**
-   * Find all points within threadingEpsilon L∞ distance of point i,
-   * remove them from the structure, and return [{index, deltaRe, deltaIm}, ...].
-   * Uses precision-aware verification via verifyAndGetDelta.
-   * Does NOT remove point i itself (it may not even be in the structure).
-   */
-  findAndRemoveNear(i) {
-    const pt = this.getF64Point(i);
-    if (!pt) return [];
-
-    const { bx, by } = this.getBucket(pt.re, pt.im);
-
-    // Determine which 4 buckets to check based on position within bucket
-    // Since gridSize = 2*bucketRadius, checking 4 adjacent buckets guarantees
-    // we find all points within bucketRadius distance
-    const fracX = (pt.re / this.gridSize) - bx;
-    const fracY = (pt.im / this.gridSize) - by;
-    const dx = fracX < 0.5 ? -1 : 1;
-    const dy = fracY < 0.5 ? -1 : 1;
-
-    const bucketsToCheck = [
-      [bx, by],
-      [bx + dx, by],
-      [bx, by + dy],
-      [bx + dx, by + dy]
-    ];
-
-    const found = [];
-    for (const [checkBx, checkBy] of bucketsToCheck) {
-      const key = this.getKey(checkBx, checkBy);
-      const bucket = this.buckets.get(key);
-      if (!bucket) continue;
-
-      const toRemove = [];
-      for (const j of bucket) {
-        if (j === i) continue;  // Don't return the query point itself
-
-        // Use precision-aware verification
-        const delta = this.verifyAndGetDelta(i, j);
-        if (delta !== null) {
-          found.push({ index: j, deltaRe: delta.deltaRe, deltaIm: delta.deltaIm });
-          toRemove.push(j);
-        }
-      }
-
-      for (const j of toRemove) {
-        bucket.delete(j);
-      }
-      if (bucket.size === 0) {
-        this.buckets.delete(key);
-      }
-    }
-
-    return found;
-  }
-
-  /**
-   * Remove all indices older than (less than) minIndex
-   */
-  removeOlderThan(minIndex) {
-    for (const [key, bucket] of this.buckets) {
-      for (const j of bucket) {
-        if (j < minIndex) {
-          bucket.delete(j);
-        }
-      }
-      if (bucket.size === 0) {
-        this.buckets.delete(key);
-      }
-    }
-  }
-}
-
-/**
- * DDSpatialBucket - for quad-double precision points
- * Point format: [re_hi, re_lo, im_hi, im_lo]
- */
-class DDSpatialBucket extends SpatialBucket {
-  constructor(threadingEpsilon, getDDPoint) {
-    super(threadingEpsilon);
-    this.getDDPoint = getDDPoint;
-  }
-
-  getF64Point(i) {
-    const p = this.getDDPoint(i);
-    if (!p) return null;
-    return { re: p[0] + p[1], im: p[2] + p[3] };
-  }
-
-  verifyAndGetDelta(i, j) {
-    const pi = this.getDDPoint(i);
-    const pj = this.getDDPoint(j);
-    if (!pi || !pj) return null;
-
-    // Proper qd subtraction to avoid catastrophic cancellation
-    const deltaReQd = ddSub([pi[0], pi[1]], [pj[0], pj[1]]);
-    const deltaImQd = ddSub([pi[2], pi[3]], [pj[2], pj[3]]);
-
-    // Sum qd result to f64
-    const deltaRe = deltaReQd[0] + deltaReQd[1];
-    const deltaIm = deltaImQd[0] + deltaImQd[1];
-
-    // Check L∞ distance against actual threadingEpsilon
-    if (Math.max(Math.abs(deltaRe), Math.abs(deltaIm)) <= this.threadingEpsilon) {
-      return { deltaRe, deltaIm };
-    }
-    return null;
-  }
-}
-
-/**
- * QDSpatialBucket - for quad-double precision points
- * Point format: [re0, re1, re2, re3, im0, im1, im2, im3]
- */
-class QDSpatialBucket extends SpatialBucket {
-  constructor(threadingEpsilon, getQDPoint) {
-    super(threadingEpsilon);
-    this.getQDPoint = getQDPoint;
-  }
-
-  getF64Point(i) {
-    const p = this.getQDPoint(i);
-    if (!p) return null;
-    return {
-      re: p[0] + p[1] + p[2] + p[3],
-      im: p[4] + p[5] + p[6] + p[7]
-    };
-  }
-
-  verifyAndGetDelta(i, j) {
-    const pi = this.getQDPoint(i);
-    const pj = this.getQDPoint(j);
-    if (!pi || !pj) return null;
-
-    // Proper QD subtraction to avoid catastrophic cancellation
-    const deltaReQD = toQDSub(
-      [pi[0], pi[1], pi[2], pi[3]],
-      [pj[0], pj[1], pj[2], pj[3]]
-    );
-    const deltaImQD = toQDSub(
-      [pi[4], pi[5], pi[6], pi[7]],
-      [pj[4], pj[5], pj[6], pj[7]]
-    );
-
-    // Sum QD result to f64
-    const deltaRe = qdToNumber(deltaReQD);
-    const deltaIm = qdToNumber(deltaImQD);
-
-    // Check L∞ distance against actual threadingEpsilon
-    if (Math.max(Math.abs(deltaRe), Math.abs(deltaIm)) <= this.threadingEpsilon) {
-      return { deltaRe, deltaIm };
-    }
-    return null;
-  }
-}
-
-// Reference Orbit Threading - enables robust cycle detection despite rebasing
+// Threads link each point of the reference orbit to the next one that comes near it, at
+// most WINDOW steps later. They let a board notice that a pixel is back at its checkpoint
+// even when it has moved on to another part of the reference orbit.
+//
+// The points of the window are kept in a hash table of square cells, twice as wide as
+// the distance that counts as near, so the points near any place are in 4 cells.
 class ReferenceOrbitThreading {
-  /**
-   * @param {SpatialBucket} spatialBucket - A precision-aware spatial bucket
-   *   (DDSpatialBucket or QDSpatialBucket)
-   */
-  constructor(spatialBucket) {
-    const maxCycleLength = 1e5;
-    // Window size limits bucket growth
-    this.windowSize = Math.min(1024, Math.floor(maxCycleLength));
-    // Threading links: {next: index, deltaRe: f32, deltaIm: f32}
-    this.threads = [];
-    // Spatial index for finding nearby points (precision-aware)
-    this.spatialBucket = spatialBucket;
+  static WINDOW = 1024;
+  static SLOTS = 2048;       // Point i is in slot i % SLOTS
+  static HASH_BITS = 12;
+  static MIN_CELL = 2e-12;   // Below this, cell numbers do not fit in a double
+
+  // difference(i, j) returns point i minus point j as doubles [re, im]
+  constructor(epsilon, difference) {
+    const { SLOTS, HASH_BITS, MIN_CELL } = ReferenceOrbitThreading;
+    this.epsilon = epsilon;
+    this.cell = Math.max(2 * epsilon, MIN_CELL);
+    this.difference = difference;
+    this.length = 0;
+    this.next = new Int32Array(4096);        // Linked point, or -1
+    this.delta = new Float32Array(2 * 4096); // This point minus the linked point
+    this.first = new Int32Array(1 << HASH_BITS).fill(-1);  // First point of each list
+    this.after = new Int32Array(SLOTS);      // Following point in the same list
+    this.key = new Int32Array(SLOTS);        // Which list a point is in, or -1
+    this.re = new Float64Array(SLOTS);
+    this.im = new Float64Array(SLOTS);
   }
 
-  /**
-   * Add a new orbit point and create threading links.
-   * All nearby past points are threaded to point at this new point.
-   * The spatial bucket handles precision-aware distance checking and delta computation.
-   */
-  addPoint(currentIndex) {
-    // Find and remove all nearby past points from the bucket
-    // Returns [{index, deltaRe, deltaIm}, ...] with precision-aware deltas
-    const nearbyPast = this.spatialBucket.findAndRemoveNear(currentIndex);
+  hash(cellX, cellY) {
+    return (Math.imul(cellX | 0, 0x9E3779B1) ^ Math.imul(cellY | 0, 0x85EBCA6B)) >>>
+      (32 - ReferenceOrbitThreading.HASH_BITS);
+  }
 
-    // Add placeholder for this point's thread
-    this.threads.push({next: -1, deltaRe: 0, deltaIm: 0});
+  // Add the next point of the orbit, and link the points near it to it.
+  addPoint(re, im) {
+    const { WINDOW, SLOTS } = ReferenceOrbitThreading;
+    const index = this.length++;
+    if (index >= this.next.length) this.grow();
+    this.next[index] = -1;
 
-    // Thread all nearby past points to this new point
-    // Note: deltaRe/deltaIm are (current - past), but we want (past -> current) delta
-    // So we negate the deltas returned by the bucket
-    for (const match of nearbyPast) {
-      this.threads[match.index] = {
-        next: currentIndex,
-        deltaRe: Math.fround(-match.deltaRe),  // Negate: bucket returns (query - candidate)
-        deltaIm: Math.fround(-match.deltaIm)
-      };
+    if (index > WINDOW) this.removePoint(index - WINDOW - 1);
+
+    const x = re / this.cell, y = im / this.cell;
+    const cellX = Math.floor(x), cellY = Math.floor(y);
+    const sideX = x - cellX < 0.5 ? cellX - 1 : cellX + 1;
+    const sideY = y - cellY < 0.5 ? cellY - 1 : cellY + 1;
+    const key = this.hash(cellX, cellY);
+    this.linkNear(index, re, im, key);
+    this.linkNear(index, re, im, this.hash(sideX, cellY));
+    this.linkNear(index, re, im, this.hash(cellX, sideY));
+    this.linkNear(index, re, im, this.hash(sideX, sideY));
+
+    const slot = index % SLOTS;
+    this.re[slot] = re;
+    this.im[slot] = im;
+    this.key[slot] = key;
+    this.after[slot] = this.first[key];
+    this.first[key] = index;
+  }
+
+  linkNear(index, re, im, key) {
+    const { SLOTS } = ReferenceOrbitThreading;
+    const reach = this.epsilon + 1e-15;  // Allow for the rounding of re and im
+    for (let j = this.first[key]; j >= 0; j = this.after[j % SLOTS]) {
+      const slot = j % SLOTS;
+      if (Math.abs(this.re[slot] - re) > reach || Math.abs(this.im[slot] - im) > reach) continue;
+      const [dr, di] = this.difference(j, index);
+      if (Math.abs(dr) > this.epsilon || Math.abs(di) > this.epsilon) continue;
+      this.next[j] = index;
+      this.delta[j * 2] = dr;
+      this.delta[j * 2 + 1] = di;
+      this.removePoint(j);  // Each point links only to the first one that comes near
     }
+  }
 
-    // Add this point to the bucket for future lookups
-    this.spatialBucket.add(currentIndex);
-
-    // Cleanup old entries outside the window
-    if (currentIndex >= this.windowSize) {
-      this.spatialBucket.removeOlderThan(currentIndex - this.windowSize);
+  removePoint(j) {
+    const { SLOTS } = ReferenceOrbitThreading;
+    const slot = j % SLOTS, key = this.key[slot];
+    if (key < 0) return;  // Already removed
+    this.key[slot] = -1;
+    if (this.first[key] === j) {
+      this.first[key] = this.after[slot];
+      return;
     }
+    let before = this.first[key];
+    while (this.after[before % SLOTS] !== j) before = this.after[before % SLOTS];
+    this.after[before % SLOTS] = this.after[slot];
   }
 
-  /**
-   * Get thread info for iteration i
-   */
-  getThread(i) {
-    return this.threads[i] || null;
+  grow() {
+    const { next, delta } = this;
+    this.next = new Int32Array(next.length * 2);
+    this.next.set(next);
+    this.delta = new Float32Array(delta.length * 2);
+    this.delta.set(delta);
   }
 
-  /**
-   * Manually set a thread (used for loop configuration)
-   */
-  setThread(i, next, deltaRe, deltaIm) {
-    this.threads[i] = {
-      next,
-      deltaRe: Math.fround(deltaRe),
-      deltaIm: Math.fround(deltaIm)
-    };
-  }
-
-  get length() {
-    return this.threads.length;
+  // A link can appear up to WINDOW steps after the point itself. So when points up to
+  // the given one have been uploaded to a GPU, this is where the next upload starts.
+  static uploadStart(lastUploaded) {
+    return Math.max(0, lastUploaded + 1 - ReferenceOrbitThreading.WINDOW - 1);
   }
 }
 
@@ -6882,15 +6709,12 @@ const DDReferenceOrbitMixin = (Base) => class extends Base {
 
   // Rebuild threading structure from reference orbit (for serialization restore)
   rebuildDDThreading() {
-    const threadingEpsilon = 10000 * this.epsilon;
-    const getDDPoint = (i) => this.refOrbit[i] || null;
-    const spatialBucket = new DDSpatialBucket(threadingEpsilon, getDDPoint);
-    this.threading = new ReferenceOrbitThreading(spatialBucket);
-    // Add all points from reference orbit
-    for (let i = 0; i <= this.refIterations; i++) {
-      this.threading.addPoint(i);
-    }
+    this.threading = new ReferenceOrbitThreading(
+      10000 * this.epsilon, (i, j) => this.refDifference(i, j));
+    for (let i = 0; i <= this.refIterations; i++) this.addThreadingPoint(this.refOrbit[i]);
   }
+
+  addThreadingPoint(z) { this.threading.addPoint(this.getRefReal(z), this.getRefImag(z)); }
 
   // DD accessor methods
   getRefReal(ref) { return ref[0] + ref[1]; }
@@ -6963,7 +6787,7 @@ const DDReferenceOrbitMixin = (Base) => class extends Base {
     this.refIterations++;
 
     // Build thread-following map
-    this.threading.addPoint(this.refIterations);
+    this.addThreadingPoint(newZ);
 
     // Grow array if needed
     if (this.refIterations >= this.maxRefIterations) {
@@ -7001,15 +6825,12 @@ const QDReferenceOrbitMixin = (Base) => class extends Base {
 
   // Rebuild threading structure from reference orbit (for serialization restore)
   rebuildQDThreading() {
-    const threadingEpsilon = 10000 * this.epsilon;
-    const getQDPoint = (i) => this.qdRefOrbit[i] || null;
-    const spatialBucket = new QDSpatialBucket(threadingEpsilon, getQDPoint);
-    this.threading = new ReferenceOrbitThreading(spatialBucket);
-    // Add all points from reference orbit
-    for (let i = 0; i <= this.refIterations; i++) {
-      this.threading.addPoint(i);
-    }
+    this.threading = new ReferenceOrbitThreading(
+      10000 * this.epsilon, (i, j) => this.refDifference(i, j));
+    for (let i = 0; i <= this.refIterations; i++) this.addThreadingPoint(this.qdRefOrbit[i]);
   }
+
+  addThreadingPoint(z) { this.threading.addPoint(this.getRefReal(z), this.getRefImag(z)); }
 
   // QD accessor methods
   getRefReal(ref) { return ref[0] + ref[1] + ref[2] + ref[3]; }
@@ -7087,12 +6908,12 @@ const QDReferenceOrbitMixin = (Base) => class extends Base {
     arQdAdd(nziQD, 0, tt[8], tt[9], tt[10], tt[11],
       this.refC_qd[4], this.refC_qd[5], this.refC_qd[6], this.refC_qd[7]);
 
-    this.qdRefOrbit.push([nzrQD[0], nzrQD[1], nzrQD[2], nzrQD[3],
-                          nziQD[0], nziQD[1], nziQD[2], nziQD[3]]);
+    const newZ = [...nzrQD, ...nziQD];
+    this.qdRefOrbit.push(newZ);
     this.refIterations++;
 
     // Build thread-following map
-    this.threading.addPoint(this.refIterations);
+    this.addThreadingPoint(newZ);
 
     // Grow array if needed
     if (this.refIterations >= this.maxRefIterations) {
@@ -7393,10 +7214,10 @@ class CpuZhuoranBaseBoard extends Board {
   checkpointDistance(index) {
     const refIter = this.refIter[index];
     // Advance along the thread as the pixel passes each linked iteration
-    const thread = this.threading.getThread(this.currentThreadIter[index]);
-    if (thread.next === refIter) {
-      this.threadDeltaRe[index] += thread.deltaRe;
-      this.threadDeltaIm[index] += thread.deltaIm;
+    const { next, delta } = this.threading, current = this.currentThreadIter[index];
+    if (next[current] === refIter) {
+      this.threadDeltaRe[index] += delta[current * 2];
+      this.threadDeltaIm[index] += delta[current * 2 + 1];
       this.currentThreadIter[index] = refIter;
     }
     if (this.currentThreadIter[index] !== refIter) return Infinity;
@@ -11865,23 +11686,24 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       return;
     }
 
-    const data = new Float32Array(texWidth * rowsNeeded * 4);
-
-    // Fill from 0, not lastUploadedRefIter, to avoid overwriting existing data with zeros
-    // when texSubImage2D uploads full rows
-    for (let i = 0; i < refLen; i++) {
+    // Whole rows, starting at the first one with new points or new links
+    const { next, delta } = this.threading;
+    const startRow = Math.floor(
+      ReferenceOrbitThreading.uploadStart(this.lastUploadedRefIter - 1) * 2 / texWidth);
+    const firstIter = startRow * texWidth / 2;
+    const data = new Float32Array(texWidth * (rowsNeeded - startRow) * 4);
+    for (let i = firstIter; i < refLen; i++) {
       const orbit = this.refOrbit[i];
-      const thread = this.threading.getThread(i);
-      const texelIdx = i * 2;
+      const texelIdx = (i - firstIter) * 2;
 
       const dataIdx1 = texelIdx * 4;
       data[dataIdx1 + 0] = orbit[0] + orbit[1];
       data[dataIdx1 + 1] = orbit[2] + orbit[3];
-      data[dataIdx1 + 2] = thread.next;
-      data[dataIdx1 + 3] = thread.deltaRe;
+      data[dataIdx1 + 2] = next[i];
+      data[dataIdx1 + 3] = delta[i * 2];
 
       const dataIdx2 = (texelIdx + 1) * 4;
-      data[dataIdx2 + 0] = thread.deltaIm;
+      data[dataIdx2 + 0] = delta[i * 2 + 1];
       data[dataIdx2 + 1] = 0.0;
       data[dataIdx2 + 2] = 0.0;
       data[dataIdx2 + 3] = 0.0;
@@ -11889,15 +11711,8 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
 
     gl.bindTexture(gl.TEXTURE_2D, this.refOrbitTex);
 
-    // Upload only new rows (rows that weren't fully uploaded before)
-    const startRow = Math.floor(this.lastUploadedRefIter * 2 / texWidth);
-    const endRow = Math.ceil(refLen * 2 / texWidth);
-
-    for (let row = startRow; row < endRow; row++) {
-      const rowOffset = row * texWidth * 4;
-      const rowData = data.subarray(rowOffset, rowOffset + texWidth * 4);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, texWidth, 1, gl.RGBA, gl.FLOAT, rowData);
-    }
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, startRow, texWidth, rowsNeeded - startRow,
+      gl.RGBA, gl.FLOAT, data);
 
     this.lastUploadedRefIter = refLen;
   }
@@ -12412,24 +12227,25 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       return;
     }
 
-    const data = new Float32Array(texWidth * rowsNeeded * 4);
-
-    // Fill from 0, not lastUploadedRefIter, to avoid overwriting existing data with zeros
-    // when texSubImage2D uploads full rows
-    for (let i = 0; i < refLen; i++) {
+    // Whole rows, starting at the first one with new points or new links
+    const { next, delta } = this.threading;
+    const startRow = Math.floor(
+      ReferenceOrbitThreading.uploadStart(this.lastUploadedRefIter - 1) * 2 / texWidth);
+    const firstIter = startRow * texWidth / 2;
+    const data = new Float32Array(texWidth * (rowsNeeded - startRow) * 4);
+    for (let i = firstIter; i < refLen; i++) {
       const orbit = this.qdRefOrbit[i];
-      const thread = this.threading.getThread(i);
-      const texelIdx = i * 2;
+      const texelIdx = (i - firstIter) * 2;
 
       const dataIdx1 = texelIdx * 4;
       // Sum QD components to get f32 value for ref orbit
       data[dataIdx1 + 0] = orbit ? orbit[0] + orbit[1] + orbit[2] + orbit[3] : 0;
       data[dataIdx1 + 1] = orbit ? orbit[4] + orbit[5] + orbit[6] + orbit[7] : 0;
-      data[dataIdx1 + 2] = thread.next;
-      data[dataIdx1 + 3] = thread.deltaRe;
+      data[dataIdx1 + 2] = next[i];
+      data[dataIdx1 + 3] = delta[i * 2];
 
       const dataIdx2 = (texelIdx + 1) * 4;
-      data[dataIdx2 + 0] = thread.deltaIm;
+      data[dataIdx2 + 0] = delta[i * 2 + 1];
       data[dataIdx2 + 1] = 0.0;
       data[dataIdx2 + 2] = 0.0;
       data[dataIdx2 + 3] = 0.0;
@@ -12437,15 +12253,8 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
 
     gl.bindTexture(gl.TEXTURE_2D, this.refOrbitTex);
 
-    // Upload only new rows (rows that weren't fully uploaded before)
-    const startRow = Math.floor(this.lastUploadedRefIter * 2 / texWidth);
-    const endRow = Math.ceil(refLen * 2 / texWidth);
-
-    for (let row = startRow; row < endRow; row++) {
-      const rowOffset = row * texWidth * 4;
-      const rowData = data.subarray(rowOffset, rowOffset + texWidth * 4);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, texWidth, 1, gl.RGBA, gl.FLOAT, rowData);
-    }
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, startRow, texWidth, rowsNeeded - startRow,
+      gl.RGBA, gl.FLOAT, data);
 
     this.lastUploadedRefIter = refLen;
   }
@@ -13304,31 +13113,24 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
     // INCREMENTAL UPLOAD: Only upload new iteration data
     if (this.lastUploadedIterLength < this.refIterations) {
-      const startIdx = Math.max(0, this.lastUploadedIterLength + 1);
+      const startIdx = ReferenceOrbitThreading.uploadStart(this.lastUploadedIterLength);
       const maxIters = Math.floor(this.buffers.iters.size / BYTES_PER_ITER);
       const endIdx = Math.min(this.refIterations, maxIters - 1);
       const count = endIdx - startIdx + 1;
 
       if (count > 0) {
         const iterF32 = new Float32Array(count * 5);
+        const { next, delta } = this.threading;
 
         for (let i = 0; i < count; i++) {
           const iterIdx = startIdx + i;
           const ref = this.refOrbit[iterIdx];
-          const thread = this.threading.getThread(iterIdx);
-
           const base = i * 5;
           iterF32[base + 0] = ref[0] + ref[1];
           iterF32[base + 1] = ref[2] + ref[3];
-          if (!thread) {
-            iterF32[base + 2] = -1;
-            iterF32[base + 3] = 0;
-            iterF32[base + 4] = 0;
-          } else {
-            iterF32[base + 2] = thread.next;
-            iterF32[base + 3] = thread.deltaRe;
-            iterF32[base + 4] = thread.deltaIm;
-          }
+          iterF32[base + 2] = next[iterIdx];
+          iterF32[base + 3] = delta[iterIdx * 2];
+          iterF32[base + 4] = delta[iterIdx * 2 + 1];
         }
 
         const byteOffset = startIdx * BYTES_PER_ITER;
@@ -13607,7 +13409,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   // Upload combined ref orbit + threading to iters buffer
   async uploadIters() {
     const ITER_BYTES = 20;  // 5 f32 per iteration
-    const threadingData = this.threading.threads;
+    const { next, delta } = this.threading;
     const totalIters = this.refIterations + 1;
 
     // Resize iters buffer if needed
@@ -13625,7 +13427,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
     // Upload incrementally from lastUploadedItersLength
     if (this.lastUploadedItersLength < this.refIterations) {
-      const startIdx = Math.max(0, this.lastUploadedItersLength + 1);
+      const startIdx = ReferenceOrbitThreading.uploadStart(this.lastUploadedItersLength);
       const count = this.refIterations - startIdx + 1;
 
       // IterState: [ref_re, ref_im, thread_next, thread_delta_re, thread_delta_im]
@@ -13633,15 +13435,14 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       for (let i = 0; i < count; i++) {
         const orbitIdx = startIdx + i;
         const ref = this.qdRefOrbit[orbitIdx];
-        const thread = threadingData[orbitIdx] || { next: -1, deltaRe: 0, deltaIm: 0 };
 
         const idx = i * 5;
         // Sum QD components to get f32 value for ref orbit
         itersF32[idx + 0] = ref ? ref[0] + ref[1] + ref[2] + ref[3] : 0;  // ref_re
         itersF32[idx + 1] = ref ? ref[4] + ref[5] + ref[6] + ref[7] : 0;  // ref_im
-        itersF32[idx + 2] = thread.next;      // thread_next
-        itersF32[idx + 3] = thread.deltaRe;   // thread_delta_re
-        itersF32[idx + 4] = thread.deltaIm;   // thread_delta_im
+        itersF32[idx + 2] = next[orbitIdx];           // thread_next
+        itersF32[idx + 3] = delta[orbitIdx * 2];      // thread_delta_re
+        itersF32[idx + 4] = delta[orbitIdx * 2 + 1];  // thread_delta_im
       }
 
       this.device.queue.writeBuffer(this.buffers.iters, startIdx * ITER_BYTES, itersF32);

@@ -175,50 +175,13 @@ Deep zoom cycle detection is tricky because pixels can rebase. Without rebasing,
 
 The solution is "thread following": tracking when the reference orbit comes close to a previous position. When the reference at iteration 1000 is close to where it was at iteration 200, we record a "thread." If a pixel later finds itself near iteration 200 of the reference, the thread tells us its future path.
 
-### Spatial Bucketing
+### Finding Nearby Points
 
-The naive approach—checking every previous iteration—is O(n²). For orbits with millions of iterations, this is prohibitive. The code uses spatial hashing to reduce this to O(1) amortized:
+Comparing each new reference point with all earlier ones would take quadratic time. Instead, `ReferenceOrbitThreading` keeps the last 1024 points in a hash table of square cells. A cell is twice as wide as the distance that counts as near, so all points near a given place are in at most 4 cells. Each point links to the first later point that comes near it, and then leaves the table. A point that finds no neighbor leaves when it is 1024 steps old. So the work per step does not depend on the size of the window.
 
-```javascript
-class ReferenceOrbitThreading {
-  constructor(epsilon) {
-    this.bucketSize = 2 * epsilon;
-    this.spatialBuckets = new Map();  // "x,y" -> [indices]
-  }
+Cells are found from ordinary doubles, but the distance itself is computed by subtracting the points in the precision of the reference orbit (DD or QD), because at deep zoom two nearby points can be equal as doubles.
 
-  addOrbitPoint(currentIndex, re, im, getPoint) {
-    const bx = Math.floor(re / this.bucketSize);
-    const by = Math.floor(im / this.bucketSize);
-
-    // Check 3x3 neighborhood of buckets
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        const bucket = this.spatialBuckets.get(`${bx+dx},${by+dy}`);
-        if (!bucket) continue;
-        for (const j of bucket) {
-          const pt = getPoint(j);
-          if (distance(re, im, pt) < epsilon) {
-            this.recordThread(j, currentIndex);  // Found a thread!
-          }
-        }
-      }
-    }
-    this.addToBucket(bx, by, currentIndex);
-  }
-}
-```
-
-The bucket size is `2 * epsilon`, so any two points within epsilon are guaranteed to be in the same or adjacent buckets. Checking 9 buckets instead of the entire history transforms O(n²) into O(n).
-
-### SpatialBucket Classes
-
-The implementation uses a class hierarchy to handle different precision levels:
-
-- **`SpatialBucket`**: Base class with the core bucketing logic
-- **`DDSpatialBucket`**: For double-double precision reference orbits (used by `GpuZhuoranBoard`, `PerturbationBoard`)
-- **`QDSpatialBucket`**: For quad-double precision reference orbits (used by `QDZhuoranBoard`, `GpuAdaptiveBoard`)
-
-Each subclass implements precision-appropriate distance calculations and bucket key generation while sharing the O(1) lookup strategy.
+A link can appear up to 1024 steps after the point itself, so each upload to the GPU starts that far back and sends those points again.
 
 ## Algorithm Selection
 
