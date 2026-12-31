@@ -138,6 +138,10 @@ describe('A frame of the zoom-out movie', () => {
     expect(settlesAt(() => 1)).toBeNull();
   });
 
+  test('settles at once when hardly any pixels are left', () => {
+    expect(settlesAt(n => n < 700 ? 0.5 : 0.0005)).toBe(700);
+  });
+
   test('settles when more iterations hardly change it', () => {
     expect(settlesAt(n => n < 1000 ? 1 : 0.3)).toBeLessThan(5000);
   });

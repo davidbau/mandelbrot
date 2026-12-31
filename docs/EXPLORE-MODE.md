@@ -41,11 +41,12 @@ Pixels that no layer knows yet are drawn black, with one exception. A coarse lay
 
 ## The Zoom Out
 
-The path of the movie is known in advance, so the renderer computes *frames* ahead of the camera: layers with a quarter of the pixels, one for each doubling of the size. They all use the reference orbit of the deepest place. The zoom keeps one point fixed on the screen, so each frame lies inside the next one, and the frames ahead always cover the edges.
+The path of the movie is known in advance, so the renderer computes *frames* ahead of the camera: layers with pixels 1.5 times as wide as those of the screen, one for each doubling of the size. They all use the reference orbit of the deepest place. The zoom keeps one point fixed on the screen, so each frame lies inside the next one, and the frames ahead always cover the edges.
 
 - **Before it starts**, it computes frames for up to 30 seconds, until the others can be ready in time at full speed, if they take as long as those before. The deepest frames come first, and usually take longest.
-- **The speed** is chosen then, at most 1.5 doublings per second. It gets lower when the frames ahead run out, but never higher, even though the last frames are quick to compute.
-- **A frame is ready** when twice as many iterations change less than 0.1% of its pixels, or after 2 seconds. The pixels that are left are drawn as inside. In a deep place, none escape for thousands of iterations, so this counts only once some are known.
+- **The speed** is chosen then, at most 0.4 doublings per second. It gets lower when fewer than three frames are ahead, but never higher, even though the last frames are quick to compute.
+- **A frame is ready** when less than 0.1% of its pixels are left, when twice as many iterations change less than that, or after 4 seconds. The pixels that are left are drawn as inside. In a deep place, none escape for thousands of iterations, so this counts only once some are known.
+- **Frames fade into each other** at their edges, and before a finer one is dropped. Otherwise they look like rectangles, because the inner ones are sharper.
 
 Frames are kept until the next movie, so the way back needs no computing.
 
@@ -53,7 +54,9 @@ Frames are kept until the next movie, so the way back needs no computing.
 
 The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a quad-double reference orbit, rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points, so inside tiny deep copies of the set, black pixels may never be proven. Those are followed for a million iterations. And short cycles are found by not skipping for 64 iterations after each checkpoint.
 
-The GPU gets one batch at a time. `BatchSizer` aims for 8 ms while the camera moves and 30 ms at rest.
+The GPU gets one batch at a time. `BatchSizer` aims for 8 ms while the camera moves and 30 ms at rest. A batch never has fewer than 64 iterations for a pixel of the screen (16 while you move the camera): every batch has some fixed cost, which is large while other pages use the GPU, and smaller batches would get almost nothing done.
+
+The GPU runs threads in groups that take as long as their slowest pixel. In grainy places slow pixels are everywhere, so the renderer lists the unknown pixels again each time a tenth of them is done, and computes only that list. This made frames there more than three times as fast.
 
 ## Colors Without Bands
 

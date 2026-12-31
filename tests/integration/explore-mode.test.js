@@ -93,6 +93,10 @@ describe('Explore mode', () => {
   }, TEST_TIMEOUT);
 
   describe('M zooms out to the whole set', () => {
+    const openQuick = async () => {
+      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      await page.evaluate(() => { ExploreTour.FASTEST = 1.5; });  // To save time
+    };
     const tour = () => page.evaluate(() => {
       const { tour, camera } = explorer.exploreMode;
       return tour && { position: tour.position, length: tour.length, cruise: tour.cruise,
@@ -104,7 +108,7 @@ describe('Explore mode', () => {
     }, part, { timeout: 40000 });
 
     test('at a speed that never rises, and M again returns to the same place', async () => {
-      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      await openQuick();
       if (!await hasWebGPU()) return;
       await finished();
       const start = await page.evaluate(() => explorer.exploreMode.camera.position());
@@ -136,7 +140,7 @@ describe('Explore mode', () => {
     }, TEST_TIMEOUT);
 
     test('the picture at the end is right', async () => {
-      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      await openQuick();
       if (!await hasWebGPU()) return;
       await finished();
       await page.keyboard.press('m');
@@ -146,7 +150,7 @@ describe('Explore mode', () => {
     }, TEST_TIMEOUT);
 
     test('M cancels the preparation, and a drag stops the movie', async () => {
-      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      await openQuick();
       if (!await hasWebGPU()) return;
       await finished();
       await page.evaluate(() => { ExploreTour.prototype.prepare = () => false; });  // Never ready
@@ -155,7 +159,7 @@ describe('Explore mode', () => {
       await page.keyboard.press('m');
       expect(await tour()).toBeNull();
 
-      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      await openQuick();
       await finished();
       await page.keyboard.press('m');
       await page.waitForFunction(() => explorer.exploreMode.tour.position > 1);
@@ -170,7 +174,7 @@ describe('Explore mode', () => {
     }, TEST_TIMEOUT);
 
     test('leaving on the way shows the path to where it started', async () => {
-      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      await openQuick();
       if (!await hasWebGPU()) return;
       await finished();
       await page.keyboard.press('i');  // Move, so that leaving makes a path

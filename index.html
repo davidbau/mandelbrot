@@ -4938,8 +4938,8 @@ class ExploreColors {
 class ExploreTour {
   static PREPARE_MS = 30000;  // Compute frames for at most this long before it starts
   static SAMPLE = 10;         // Frames that show how long the others will take
-  static FASTEST = 1.5;       // Doublings per second
-  static SLOWEST = 0.2;
+  static FASTEST = 0.4;       // Doublings per second
+  static SLOWEST = 0.15;
   static EASE_MS = 600;       // Time in which the speed adapts
 
   // start and end are positions of the camera. region is what to return to.
@@ -16278,6 +16278,7 @@ class ExploreLayer {
     this.im = camera.im;
     this.iterations = 1;               // Every unfinished pixel got this far, or further
     this.unfinished = this.width * this.height;
+    this.listed = Infinity;            // Length of the list of unknown pixels
     this.done = false;
     this.settled = false;              // Its unknown pixels are taken to be inside
     this.checked = { iterations: 500, unfinished: Infinity };
@@ -16288,14 +16289,15 @@ class ExploreLayer {
   // them are known, the others say nothing about being inside.
   hasPicture() { return this.unfinished < 0.9 * this.width * this.height; }
 
-  // Whether doing twice as many iterations hardly helped, so that the pixels that are left
-  // are probably inside.
+  // Whether hardly any pixels are left, or doing twice as many iterations hardly helped, so
+  // that they are probably inside.
   settles() {
     const { iterations, unfinished, checked } = this;
+    const few = 0.001 * this.width * this.height;
+    if (unfinished < few) return true;
     if (iterations < 2 * checked.iterations) return false;
     this.checked = { iterations, unfinished };
-    return this.hasPicture() &&
-      checked.unfinished - unfinished < 0.001 * this.width * this.height;
+    return this.hasPicture() && checked.unfinished - unfinished < few;
   }
 
   // How far the camera is to the right and above the center of this layer, in its pixels.
@@ -16317,6 +16319,9 @@ class ExploreLayer {
     return Math.max(ratio, 1 / ratio);
   }
 }
+
+// A dispatch can have at most 65535 groups in one direction, so they are in rows
+const EXPLORE_GROUPS_PER_ROW = 256;
 
 const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
   const INSIDE = -1.0;
@@ -16351,6 +16356,12 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
   @group(0) @binding(3) var<storage, read_write> unfinished: atomic<u32>;
   @group(0) @binding(4) var<storage, read> orbit: array<vec2<f32>>;
   // Binding 5 is skip_blocks
+  @group(0) @binding(6) var<storage, read> list: PixelList;
+
+  struct PixelList {
+    count: u32,
+    indices: array<u32>,
+  }
 
   var<workgroup> unfinished_here: atomic<u32>;
 
@@ -16449,20 +16460,43 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
     return value;
   }
 
-  @compute @workgroup_size(8, 8)
-  fn main(@builtin(global_invocation_id) id: vec3<u32>,
+  @compute @workgroup_size(64)
+  fn main(@builtin(workgroup_id) group: vec3<u32>,
       @builtin(local_invocation_index) local: u32) {
-    if (id.x < params.width && id.y < params.height) {
-      let index = id.y * params.width + id.x;
+    let at = (group.y * ${EXPLORE_GROUPS_PER_ROW}u + group.x) * 64u + local;
+    if (at < list.count) {
+      let index = list.indices[at];
       if (values[index] == 0.0) {
-        let right = f32(id.x) + 0.5 - 0.5 * f32(params.width);
-        let up = 0.5 * f32(params.height) - f32(id.y) - 0.5;
+        let x = index % params.width;
+        let y = index / params.width;
+        let right = f32(x) + 0.5 - 0.5 * f32(params.width);
+        let up = 0.5 * f32(params.height) - f32(y) - 0.5;
         values[index] = iterate(index, params.offset + params.pixel * vec2<f32>(right, up));
         if (values[index] == 0.0) { atomicAdd(&unfinished_here, 1u); }
       }
     }
     workgroupBarrier();
     if (local == 0u) { atomicAdd(&unfinished, atomicLoad(&unfinished_here)); }
+  }
+`;
+
+// Lists the pixels that are not known yet. The GPU runs its threads in groups that take as
+// long as their slowest pixel, and slow pixels are often scattered over the whole layer.
+// With the list, they fill groups of their own.
+const EXPLORE_LIST_SHADER = `
+  struct PixelList {
+    count: atomic<u32>,
+    indices: array<u32>,
+  }
+  @group(0) @binding(0) var<uniform> size: vec4<u32>;
+  @group(0) @binding(1) var<storage, read> values: array<f32>;
+  @group(0) @binding(2) var<storage, read_write> list: PixelList;
+
+  @compute @workgroup_size(8, 8)
+  fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (any(id.xy >= size.xy)) { return; }
+    let index = id.y * size.x + id.x;
+    if (values[index] == 0.0) { list.indices[atomicAdd(&list.count, 1u)] = index; }
   }
 `;
 
@@ -16500,7 +16534,7 @@ const WGSL_EXPLORE_LAYERS = `
     state: u32,               // LAYER_NONE, LAYER_PARTIAL or LAYER_DONE
     size: vec2<i32>,
     reached: f32,             // Iterations that every unknown pixel did, or 0 to ignore them
-    unused: u32,
+    fade: f32,                // Width of the edge that fades into the next layer, or 0
   }
   struct Scene {
     layers: array<Layer, 3>,
@@ -16557,24 +16591,41 @@ const EXPLORE_DRAW_SHADER = WGSL_EXPLORE_LAYERS + `
     return mix(unpack4x8unorm(colors[i]), unpack4x8unorm(colors[i + 1u]), fract(position));
   }
 
+  // Blend the four nearest pixels, leaving out the ones that are not known
+  fn layer_color(which: u32, at: vec2<f32>) -> vec3<f32> {
+    let corner = floor(at - 0.5);
+    let part = at - 0.5 - corner;
+    var sum = vec4<f32>();
+    for (var i = 0; i < 4; i++) {
+      let step = vec2<i32>(i & 1, i >> 1);
+      let value = layer_value(which, vec2<i32>(corner) + step);
+      if (value == 0.0) { continue; }
+      let weight = mix(1.0 - part, part, vec2<f32>(step));
+      sum += weight.x * weight.y * color(value);
+    }
+    return sum.rgb / sum.a;
+  }
+
+  // The frames of a tour fade at their edges, and when their pixels get smaller than those
+  // of the screen. Otherwise they would look like rectangles inside each other.
+  fn opacity(which: u32, at: vec2<f32>) -> f32 {
+    let layer = scene.layers[which];
+    if (layer.fade == 0.0) { return 1.0; }
+    let inside = min(at, vec2<f32>(layer.size) - at);
+    let edge = smoothstep(0.0, layer.fade, min(inside.x, inside.y));
+    let size = smoothstep(0.7, 1.0, 1.0 / layer.scale);
+    return max(edge * size, 0.001);  // Not 0, in case no other layer knows this pixel
+  }
+
   @fragment
   fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    for (var which = 0u; which < 3u; which++) {
+    var shown = vec4<f32>();    // The sum of layers so far. Its alpha is their weight
+    for (var which = 0u; which < 3u && shown.a < 1.0; which++) {
       let at = layer_position(which, position.xy);
       if (layer_value(which, vec2<i32>(floor(at))) == 0.0) { continue; }
-      // Blend the four nearest pixels, leaving out the ones that are not known
-      let corner = floor(at - 0.5);
-      let part = at - 0.5 - corner;
-      var sum = vec4<f32>();
-      for (var i = 0; i < 4; i++) {
-        let step = vec2<i32>(i & 1, i >> 1);
-        let value = layer_value(which, vec2<i32>(corner) + step);
-        if (value == 0.0) { continue; }
-        let weight = mix(1.0 - part, part, vec2<f32>(step));
-        sum += weight.x * weight.y * color(value);
-      }
-      return vec4<f32>(sum.rgb / sum.a, 1.0);
+      shown += (1.0 - shown.a) * opacity(which, at) * vec4<f32>(layer_color(which, at), 1.0);
     }
+    if (shown.a > 0.0) { return vec4<f32>(shown.rgb / shown.a, 1.0); }
     // No layer knows this pixel. It probably escapes a little later than it was followed.
     for (var which = 0u; which < 3u; which++) {
       let layer = scene.layers[which];
@@ -16614,9 +16665,13 @@ class ExploreRenderer {
   static RESTING_MS = 30;     // ...and while it rests
   static COARSE_MS = 150;     // Show at least this many ms of work on a coarse layer
   static HISTOGRAM_MS = 50;   // Time between histograms
-  static TOUR_MS = 12;        // Length of a GPU batch during a tour
-  static TOUR_STRIDE = 2;     // Of the frames of a tour
-  static FRAME_MS = 2000;     // Longest time to compute one...
+  static TOUR_MS = 12;        // Length of a GPU batch during a tour...
+  static PREPARING_MS = 150;  // ...and before it moves
+  static LEAST_WORK = 64;     // Iterations in a batch, at least, for a pixel of the screen...
+  static LEAST_WORK_MOVING = 16;  // ...and while the user moves the camera
+  static TOUR_STRIDE = 1.5;   // Of the frames of a tour
+  static FADE = 0.2;          // Part of the height of a frame that fades into the next
+  static FRAME_MS = 4000;     // Longest time to compute one...
   static EMPTY_FRAME_MS = 10000;  // ...while hardly any of its pixels are known
 
   static async create(canvas, exponent, send) {
@@ -16675,6 +16730,7 @@ class ExploreRenderer {
     });
     this.computePipeline = compute(EXPLORE_COMPUTE_SHADER);
     this.startPipeline = compute(EXPLORE_START_SHADER);
+    this.listPipeline = compute(EXPLORE_LIST_SHADER);
     this.histogramPipeline = compute(EXPLORE_HISTOGRAM_SHADER);
     const module = device.createShaderModule({ code: EXPLORE_DRAW_SHADER });
     this.drawPipeline = device.createRenderPipeline({
@@ -16691,6 +16747,7 @@ class ExploreRenderer {
     this.buffers = {
       params: create(48, UNIFORM | COPY_DST),
       start: create(32, UNIFORM | COPY_DST),
+      listSize: create(16, UNIFORM | COPY_DST),
       scene: create(112, UNIFORM | COPY_DST),
       orbit: create(points * 8, STORAGE | COPY_DST),
       skipBlocks: create(points / 4 * SkipTable.FIELDS * 4, STORAGE | COPY_DST),
@@ -16704,13 +16761,16 @@ class ExploreRenderer {
 
   // The page sends the size of the screen in pixels. It never exceeds maxPixels.
   resize(width, height) {
-    const { STORAGE, COPY_SRC } = GPUBufferUsage;
+    const { STORAGE, COPY_SRC, COPY_DST } = GPUBufferUsage;
     this.canvas.width = width;
     this.canvas.height = height;
     this.work = null;
     this.buffers.pixels?.destroy();
     this.buffers.pixels = this.device.createBuffer({
       size: width * height * ExploreRenderer.PIXEL_BYTES, usage: STORAGE });
+    this.buffers.list?.destroy();
+    this.buffers.list = this.device.createBuffer({
+      size: (width * height + 1) * 4, usage: STORAGE | COPY_DST });
     this.startTour([]);
     this.touring = false;
     for (const layer of this.layers) layer.buffer.destroy();
@@ -16851,16 +16911,17 @@ class ExploreRenderer {
     const encoder = device.createCommandEncoder();
     this.dispatch(encoder, this.startPipeline, [this.buffers.start,
       (earlier ?? this.layers.find(other => other !== layer)).buffer,
-      layer.buffer, this.buffers.pixels], layer.width, layer.height);
+      layer.buffer, this.buffers.pixels],
+      Math.ceil(layer.width / 8), Math.ceil(layer.height / 8));
     device.queue.submit([encoder.finish()]);
     this.changed = true;
   }
 
-  dispatch(encoder, pipeline, buffers, width, height) {
+  dispatch(encoder, pipeline, buffers, columns, rows) {
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, this.bindGroup(pipeline, buffers));
-    pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+    pass.dispatchWorkgroups(columns, rows);
     pass.end();
   }
 
@@ -16919,15 +16980,33 @@ class ExploreRenderer {
   }
 
   batchTime() {
-    const { TOUR_MS, MOVING_MS, RESTING_MS } = ExploreRenderer;
-    return !this.moving ? RESTING_MS : this.touring ? TOUR_MS : MOVING_MS;
+    const { TOUR_MS, PREPARING_MS, MOVING_MS, RESTING_MS } = ExploreRenderer;
+    if (this.touring) return this.moving ? TOUR_MS : PREPARING_MS;
+    return this.moving ? MOVING_MS : RESTING_MS;
+  }
+
+  // Make the list of pixels to compute shorter
+  listPixels(encoder, layer) {
+    const { device, buffers } = this;
+    const { width, height } = layer;
+    device.queue.writeBuffer(buffers.listSize, 0, new Uint32Array([width, height, 0, 0]));
+    encoder.clearBuffer(buffers.list, 0, 4);
+    this.dispatch(encoder, this.listPipeline, [buffers.listSize, layer.buffer, buffers.list],
+      Math.ceil(width / 8), Math.ceil(height / 8));
+    layer.listed = layer.unfinished;
   }
 
   // Compute some iterations of the layer in work. The GPU never has more than one batch
   // waiting.
   async runBatch() {
     const { device, buffers, work, orbit } = this;
-    const wanted = this.batchSizer.next(200 * work.stride ** 2);
+    // Every batch takes some time besides its iterations, much more while other pages use the
+    // GPU. Then small batches would hardly be shorter, and get almost nothing done.
+    // While the user moves the camera, short batches matter more.
+    const { LEAST_WORK, LEAST_WORK_MOVING } = ExploreRenderer;
+    const least = this.moving && !this.touring ? LEAST_WORK_MOVING : LEAST_WORK;
+    const wanted = Math.max(this.batchSizer.next(200 * work.stride ** 2),
+      least * work.stride ** 2);
     this.extendReference(work.iterations + wanted);
     const end = orbit.refOrbitEscaped ? ExploreRenderer.MAX_ITERATIONS : orbit.refIterations;
     const iterations = Math.min(wanted, end - work.iterations);
@@ -16942,9 +17021,12 @@ class ExploreRenderer {
       orbit.refIterations, orbit.refOrbitEscaped ? 1 : 0], 4);
     device.queue.writeBuffer(buffers.params, 0, params);
     const encoder = device.createCommandEncoder();
+    if (work.unfinished < 0.9 * work.listed) this.listPixels(encoder, work);
     encoder.clearBuffer(buffers.unfinished);
+    const groups = Math.ceil(work.listed / 64);
     this.dispatch(encoder, this.computePipeline, [buffers.params, buffers.pixels, work.buffer,
-      buffers.unfinished, buffers.orbit, buffers.skipBlocks], work.width, work.height);
+      buffers.unfinished, buffers.orbit, buffers.skipBlocks, buffers.list],
+      Math.min(groups, EXPLORE_GROUPS_PER_ROW), Math.ceil(groups / EXPLORE_GROUPS_PER_ROW));
     encoder.copyBufferToBuffer(buffers.unfinished, 0, buffers.unfinishedRead, 0, 4);
     const startTime = performance.now();
     device.queue.submit([encoder.finish()]);
@@ -16957,7 +17039,8 @@ class ExploreRenderer {
     if (work !== this.work) return;  // Resized in the meantime
 
     work.iterations += iterations;
-    if (unfinished < work.unfinished) this.changed = true;
+    const shown = !this.touring;  // Frames of a tour are shown when they are ready
+    if (shown && unfinished < work.unfinished) this.changed = true;
     work.unfinished = unfinished;
     if (unfinished === 0 || work.iterations >= ExploreRenderer.MAX_ITERATIONS) {
       work.done = true;
@@ -17010,6 +17093,7 @@ class ExploreRenderer {
         layer.height / 2 - up - height / 2 * scale, scale], i * 8);
       ints.set([layer.settled || (layer.done && layer.stride === 1) ? 2 : 1, layer.width, layer.height], i * 8 + 3);
       floats[i * 8 + 6] = this.reached(layer);
+      floats[i * 8 + 7] = this.touring ? ExploreRenderer.FADE * layer.height : 0;
     });
     ints.set([width, height], 24);
     this.device.queue.writeBuffer(this.buffers.scene, 0, scene);
@@ -17038,7 +17122,7 @@ class ExploreRenderer {
     if (countNow) {
       encoder.clearBuffer(buffers.counts);
       this.dispatch(encoder, this.histogramPipeline, [buffers.scene, ...shown, buffers.counts],
-        this.canvas.width / 4, this.canvas.height / 4);
+        Math.ceil(this.canvas.width / 32), Math.ceil(this.canvas.height / 32));
       encoder.copyBufferToBuffer(buffers.counts, 0, buffers.countsRead, 0, buffers.counts.size);
     }
     device.queue.submit([encoder.finish()]);
