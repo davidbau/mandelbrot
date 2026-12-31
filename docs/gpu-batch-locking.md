@@ -114,12 +114,17 @@ The staging shader releases the lock after copying results:
 fn staging_main(@builtin(local_invocation_id) local_id: vec3<u32>) {
   // ... copy results ...
 
-  if (tid == 0u) {
+  if (tid == 0u && batch_was_active) {
     // Release the batch lock
     atomicStore(&lockBuf.lock, 0u);
   }
 }
 ```
+
+If the batch was skipped, the staging shader copies nothing and leaves the lock alone,
+because it does not hold it. Results left over from earlier batches stay in the results
+buffer for the next batch. On the CPU side, `processPendingReadback()` takes back the
+iterations that were counted for the skipped batch.
 
 ### Dispatch Sequence
 

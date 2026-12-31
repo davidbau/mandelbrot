@@ -6674,6 +6674,27 @@ class ReferenceOrbitThreading {
 // https://mathr.co.uk/blog/2021-05-14_stretching_deep_zoom.html
 // Rebasing implementation follows Imagina: https://github.com/ImaginaFractal/Imagina
 
+// Longest reference orbit that is kept (2^20 points).
+const REFERENCE_CAPACITY = 1048576;
+
+// When the reference orbit is full, pixels still need more of it. So find the recent
+// point nearest to the last one, and send pixels from the end back to that point,
+// adding the difference to their dz.
+function findReferenceOrbitLoop(board) {
+  const SEARCH_WINDOW = 12000;
+  const end = REFERENCE_CAPACITY;
+  let nearest = null, nearestDistance = Infinity;
+  for (let i = end - SEARCH_WINDOW; i < end; i++) {
+    const [dr, di] = board.refDifference(end, i);
+    const distance = Math.max(Math.abs(dr), Math.abs(di));
+    if (distance <= nearestDistance) {  // Prefer the latest of equals
+      nearestDistance = distance;
+      nearest = { enabled: true, threshold: end, jumpAmount: end - i, deltaR: dr, deltaI: di };
+    }
+  }
+  return nearest;
+}
+
 // Mixin that adds DD-precision reference orbit methods to any board class.
 // Used by both DDZhuoranBoard (CPU) and GpuZhuoranBoard (GPU) to share
 // the reference orbit computation logic.
@@ -6717,6 +6738,15 @@ const DDReferenceOrbitMixin = (Base) => class extends Base {
   getRefImag(ref) { return ref[2] + ref[3]; }
   getRefOrbit(iter) { return this.refOrbit[iter]; }
   getRefOrbitLength() { return this.refOrbit.length; }
+
+  // Reference point i minus point j, as doubles
+  refDifference(i, j) {
+    const a = this.refOrbit[i], b = this.refOrbit[j], tt = this.tt;
+    arDdAdd(tt, 0, a[0], a[1], -b[0], -b[1]);
+    arDdAdd(tt, 2, a[2], a[3], -b[2], -b[3]);
+    return [tt[0] + tt[1], tt[2] + tt[3]];
+  }
+
   getRefCReal() { return this.refC[0] + this.refC[1]; }
   getRefCImag() { return this.refC[2] + this.refC[3]; }
 
@@ -6827,6 +6857,15 @@ const QDReferenceOrbitMixin = (Base) => class extends Base {
   getRefImag(ref) { return ref[4] + ref[5] + ref[6] + ref[7]; }
   getRefOrbit(iter) { return this.qdRefOrbit[iter]; }
   getRefOrbitLength() { return this.qdRefOrbit.length; }
+
+  // Reference point i minus point j, as doubles
+  refDifference(i, j) {
+    const a = this.qdRefOrbit[i], b = this.qdRefOrbit[j], tt = this.tt;
+    arQdAdd(tt, 0, a[0], a[1], a[2], a[3], -b[0], -b[1], -b[2], -b[3]);
+    arQdAdd(tt, 4, a[4], a[5], a[6], a[7], -b[4], -b[5], -b[6], -b[7]);
+    return [tt[0] + tt[1] + tt[2] + tt[3], tt[4] + tt[5] + tt[6] + tt[7]];
+  }
+
   getRefCReal() { return this.refC_qd[0] + this.refC_qd[1] + this.refC_qd[2] + this.refC_qd[3]; }
   getRefCImag() { return this.refC_qd[4] + this.refC_qd[5] + this.refC_qd[6] + this.refC_qd[7]; }
 
@@ -7695,7 +7734,6 @@ class GpuBaseBoard extends Board {
   initDoubleBuffering() {
     this.stagingBufferIndex = 0;
     this.hasPendingResults = false;
-    this.pendingIterationsPerBatch = 0;
     this.baseIt = 1;  // Committed iteration count
 
     // Compaction state - uses bandwidth cost model
@@ -7954,9 +7992,6 @@ class GpuBaseBoard extends Board {
         if (tid == 0u) {
           sharedFirstEmpty = buffer[0];
           sharedLastStaged = buffer[1];
-          sharedMaxToCheck = min(sharedFirstEmpty - sharedLastStaged, params.chunkSize);
-          atomicStore(&firstNotReady, sharedMaxToCheck);  // "all ready" sentinel
-
           // Check if batch was skipped due to collision
           var batch_active: u32;
           if (params.bufferIndex == 0u) {
@@ -7965,6 +8000,12 @@ class GpuBaseBoard extends Board {
             batch_active = atomicLoad(&lockBuf.batch_active_1);
           }
           sharedBatchSkipped = select(0u, 1u, batch_active == 0u);
+
+          // A skipped batch copies nothing. Results left over from earlier batches
+          // stay for the next one.
+          sharedMaxToCheck = min(sharedFirstEmpty - sharedLastStaged, params.chunkSize);
+          if (sharedBatchSkipped == 1u) { sharedMaxToCheck = 0u; }
+          atomicStore(&firstNotReady, sharedMaxToCheck);  // "all ready" sentinel
         }
 
         workgroupBarrier();
@@ -8005,8 +8046,9 @@ class GpuBaseBoard extends Board {
           // Update lastStaged (only advance by ready records)
           buffer[1] = lastStaged + actualCount;
 
-          // Release the batch lock (atomic provides memory ordering)
-          atomicStore(&lockBuf.lock, 0u);
+          // Release the batch lock (atomic provides memory ordering). A skipped batch
+          // does not hold it.
+          if (skipped == 0u) { atomicStore(&lockBuf.lock, 0u); }
         }
       }
     `;
@@ -8122,9 +8164,9 @@ class GpuBaseBoard extends Board {
     const chunkStartIndex = headerView[2];
     const skipped = headerView[3] !== 0;  // Batch collision flag (see docs/gpu-batch-locking.md)
 
-    // Copy records data (only if not skipped)
+    // Copy records data (a skipped batch has none)
     let data = null;
-    if (countInChunk > 0 && !skipped) {
+    if (countInChunk > 0) {
       const dataBytes = countInChunk * this.resultsRecordBytes;
       data = new ArrayBuffer(dataBytes);
       const src = new Uint8Array(mapped, this.preStagingHeaderBytes, dataBytes);
@@ -8143,13 +8185,18 @@ class GpuBaseBoard extends Board {
     const { firstEmpty, countInChunk, chunkStartIndex, skipped, data } = await this.readResultsChunk(
       this.pendingReadbackIndex
     );
+    this.hasPendingResults = false;
+    this.pendingReadbackIndex = null;
+    this.pendingReadbackPromise = null;
 
     // Track collision stats (see docs/gpu-batch-locking.md)
     this.batchTotalCount++;
     if (skipped) {
       this.batchCollisionCount++;
-      // Skipped batch: no work was done, no results to process
-      // Don't update previousFirstEmpty or add to batchesToReadback
+      // No pixel moved, so take back the iterations that were counted for this batch.
+      // The batch after it, which the GPU may be computing now, starts where this one
+      // should have: compute() works out its range after this returns.
+      this.baseIt -= this.pendingBatchEndIter - this.pendingBatchStartIter;
       // Always log since collisions are rare and indicate GPU backpressure
       console.log(`Board ${this.id}: Batch skipped (collision #${this.batchCollisionCount}/${this.batchTotalCount})`);
       return;
@@ -8179,12 +8226,6 @@ class GpuBaseBoard extends Board {
       // No GPU results in this chunk, but still need to flush complete batches
       this.flushCompleteBatches();
     }
-
-    this.hasPendingResults = false;
-    this.pendingReadbackIndex = null;
-    this.pendingReadbackPromise = null;
-    this.pendingBatchStartIter = 0;
-    this.pendingBatchEndIter = 0;
   }
 
   /**
@@ -8949,13 +8990,7 @@ class GpuBoard extends GpuBaseBoard {
       this.queueResultsReadback(commandEncoder, bufferIndex);
 
       this.device.queue.submit([commandEncoder.finish()]);
-      // Save batch iter range using half-open interval [start, end)
-      // - start = first iter processed in this batch
-      // - end = first iter of the next batch (one past the last iter of this batch)
-      // Results from this batch have iter in [start, end)
-      const batchStartIter = this.baseIt;
       this.baseIt += iterationsPerBatch;
-      const batchEndIter = this.baseIt;  // = start + iterationsPerBatch
       const currentPromise = this.device.queue.onSubmittedWorkDone();
       // GPU is now computing in parallel!
 
@@ -8968,11 +9003,11 @@ class GpuBoard extends GpuBaseBoard {
       this.pendingReadbackIndex = bufferIndex;
       this.pendingReadbackPromise = currentPromise;
       this.readbackBufferIndex = 1 - bufferIndex;
-      this.pendingIterationsPerBatch = iterationsPerBatch;
       this.hasPendingResults = true;
-      // Batch tracking: half-open interval [start, end) for proper invariant checking
-      this.pendingBatchStartIter = batchStartIter;
-      this.pendingBatchEndIter = batchEndIter;
+      // Results of this batch have iterations in [start, end). Read baseIt only now,
+      // because processPendingReadback() moves it back if the previous batch was skipped.
+      this.pendingBatchStartIter = this.baseIt - iterationsPerBatch;
+      this.pendingBatchEndIter = this.baseIt;
 
     } catch (error) {
       console.error(`GpuBoard.compute() ERROR:`, error);
@@ -9217,6 +9252,15 @@ const GLSL_ATTRACTION = `
       }
 `;
 
+// A lost context reads back as zeros, so without this message a WebGL board would
+// just seem to stop.
+function reportLostContext(canvas, board) {
+  canvas.addEventListener('webglcontextlost', () => {
+    console.error(`${board.constructor.name} ${board.k}: WebGL context lost, ` +
+      `${board.un} pixels will not be computed. Reload to try again.`);
+  });
+}
+
 // WebGL2 board using fragment shaders for gap-free GPU iteration.
 // Unlike WebGPU, WebGL's driver manages cross-command synchronization,
 // allowing continuous GPU pipelining without CPU round-trips between batches.
@@ -9306,6 +9350,7 @@ class GlBoard extends Board {
   async initWebGL() {
     // Create offscreen canvas for WebGL context
     this.canvas = new OffscreenCanvas(this.texWidth, this.texHeight);
+    reportLostContext(this.canvas, this);
     this.gl = this.canvas.getContext('webgl2', {
       alpha: false,
       antialias: false,
@@ -10610,7 +10655,6 @@ class GlPerturbationBaseBoard extends Board {
 
     // Reference orbit loop (for very deep zoom)
     this.refOrbitLoop = { enabled: false };
-    this.refOrbitLoopConfigured = false;
 
     // Per-pixel perturbation data
     this.dc = new Float32Array(config.dimsArea * 2);
@@ -10625,6 +10669,7 @@ class GlPerturbationBaseBoard extends Board {
 
   async initGL() {
     this.canvas = new OffscreenCanvas(this.texWidth, this.texHeight);
+    reportLostContext(this.canvas, this);
     this.gl = this.canvas.getContext('webgl2', {
       antialias: false,
       depth: false,
@@ -10932,9 +10977,12 @@ class GlPerturbationBaseBoard extends Board {
     if (this.un <= 0) return;
 
     // Extend reference orbit if needed
-    const targetRefIter = this.it + (targetIters || 1000);
-    while (this.refIterations < targetRefIter + 100 && !this.refOrbitEscaped) {
-      this.extendReferenceOrbit(Math.min(10000, targetRefIter + 100 - this.refIterations));
+    const targetRefIter = Math.min(this.it + (targetIters || 1000) + 100, REFERENCE_CAPACITY);
+    while (this.refIterations < targetRefIter && !this.refOrbitEscaped) {
+      this.extendReferenceOrbit();
+    }
+    if (this.refIterations >= REFERENCE_CAPACITY && !this.refOrbitLoop.enabled) {
+      this.refOrbitLoop = findReferenceOrbitLoop(this);
     }
     this.uploadRefOrbit();
 
@@ -12038,11 +12086,12 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
             ref_iter++;
 
             if (u_loopEnabled != 0 && ref_iter >= u_loopThreshold) {
-              // Loop delta is in actual units, need to convert to scaled
-              float loop_dzr = ldexp(u_loopDeltaR, -scale);
-              float loop_dzi = ldexp(u_loopDeltaI, -scale);
-              dzr += loop_dzr;
-              dzi += loop_dzi;
+              // Use a scale that fits both dz and the delta, which may be far larger
+              float delta_norm = max(abs(u_loopDeltaR), abs(u_loopDeltaI));
+              int loop_scale = delta_norm == 0.0 ? scale : max(scale, int(floor(log2(delta_norm))));
+              dzr = ldexp(dzr, scale - loop_scale) + ldexp(u_loopDeltaR, -loop_scale);
+              dzi = ldexp(dzi, scale - loop_scale) + ldexp(u_loopDeltaI, -loop_scale);
+              scale = loop_scale;
               ref_iter -= u_loopJump;
             }
 
@@ -12238,8 +12287,8 @@ class GpuZhuoranBaseBoard extends GpuBaseBoard {
   initDoubleBuffering() {
     this.stagingBufferIndex = 0;
     this.hasPendingResults = false;
-    this.pendingIterationsPerBatch = 0;
     this.baseIt = 1;  // Committed iteration count
+    this.refOrbitLoop = { enabled: false };  // See findReferenceOrbitLoop
 
     // Compaction state - uses bandwidth cost model
     // Compact when cumulative wasted bandwidth > compaction cost
@@ -12569,90 +12618,6 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     const refIter = pixelU32[record + 4];
     const ref = this.refOrbit[Math.min(refIter, this.refOrbit.length - 1)];
     return this.refDzNative(ref, pixelF32[record + 7], pixelF32[record + 8]);
-  }
-
-  // extendReferenceOrbit() inherited from DDReferenceOrbitMixin
-
-  setupReferenceOrbitLoop() {
-    // When reference orbit hits threading limit, find a close point to loop back to
-    const THREADING_CAPACITY = 1048576;  // 2^20
-    const SEARCH_WINDOW = 12000;
-
-    if (this.refIterations < THREADING_CAPACITY || this.refOrbitLoopConfigured) {
-      return; // Not at limit yet, or already configured
-    }
-
-    // Get endpoint (current position at threading limit)
-    const endpoint = this.refOrbit[THREADING_CAPACITY];
-    const endR = endpoint[0] + endpoint[1];
-    const endI = endpoint[2] + endpoint[3];
-
-    // Search back to find closest point
-    let closestIter = THREADING_CAPACITY - SEARCH_WINDOW;
-    let closestDist = Infinity;
-
-    for (let i = THREADING_CAPACITY - SEARCH_WINDOW; i < THREADING_CAPACITY; i++) {
-      const pt = this.refOrbit[i];
-      const ptR = pt[0] + pt[1];
-      const ptI = pt[2] + pt[3];
-      const dr = endR - ptR;
-      const di = endI - ptI;
-      const dist = Math.max(Math.abs(dr), Math.abs(di)); // Chebyshev distance
-
-      if (dist <= closestDist) {  // Use <= to take latest point when tied
-        closestDist = dist;
-        closestIter = i;
-      }
-    }
-
-    // Compute delta in DD precision
-    const closestPt = this.refOrbit[closestIter];
-    const tt = this.tt;
-    arDdAdd(tt, 0, endpoint[0], endpoint[1], -closestPt[0], -closestPt[1]); // real delta
-    arDdAdd(tt, 2, endpoint[2], endpoint[3], -closestPt[2], -closestPt[3]); // imag delta
-
-    // Store loop parameters
-    this.refOrbitLoop = {
-      enabled: true,
-      threshold: THREADING_CAPACITY,
-      jumpAmount: THREADING_CAPACITY - closestIter,
-      deltaR: tt[0] + tt[1], // Convert to float64
-      deltaI: tt[2] + tt[3]
-    };
-
-    this.refOrbitLoopConfigured = true;
-
-    // Update threading for loop segment to wrap around
-    const loopDeltaR = this.refOrbitLoop.deltaR;
-    const loopDeltaI = this.refOrbitLoop.deltaI;
-    const epsilon3 = this.threading.epsilon3;
-
-    // For each iteration in the loop segment, check if it can thread to another iteration
-    // considering the loop wrap (iterations will repeat with a delta offset)
-    for (let i = closestIter; i <= THREADING_CAPACITY; i++) {
-      const iPt = this.refOrbit[i];
-      const iR = iPt[0] + iPt[1];
-      const iI = iPt[2] + iPt[3];
-
-      // Check if we can thread to same or later iteration (considering it will wrap with delta)
-      // Allow j = i for self-threading within the loop (period-N orbits repeat with delta)
-      for (let j = i; j <= THREADING_CAPACITY; j++) {
-        const jPt = this.refOrbit[j];
-        // After loop, iteration j will be at position refOrbit[j] + loop_delta
-        const jR = jPt[0] + jPt[1] + loopDeltaR;
-        const jI = jPt[2] + jPt[3] + loopDeltaI;
-
-        const dr = iR - jR;
-        const di = iI - jI;
-        const dist = Math.max(Math.abs(dr), Math.abs(di));
-
-        if (dist <= epsilon3) {
-          // Thread i -> j (wrapping through the loop)
-          this.threading.setThread(i, j, jR - iR, jI - iI);
-          break;  // Take first match
-        }
-      }
-    }
   }
 
   async createComputePipeline() {
@@ -13012,7 +12977,6 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     this.lastBatchCompacted = false;
     const BYTES_PER_PIXEL = GpuZhuoranBoard.BYTES_PER_PIXEL;
     const STRIDE = GpuZhuoranBoard.STRIDE;
-    const THREADING_CAPACITY = 1048576;  // 2^20
     const BYTES_PER_ITER = 20;  // 5 f32 = 20 bytes
 
     try {
@@ -13071,14 +13035,14 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     }
     // Extend reference orbit to exactly what this batch needs
     const currentNeed = this.it + iterationsPerBatch;
-    const targetRefIterations = Math.min(currentNeed, THREADING_CAPACITY);
+    const targetRefIterations = Math.min(currentNeed, REFERENCE_CAPACITY);
     while (!this.refOrbitEscaped && this.refIterations < targetRefIterations) {
       this.extendReferenceOrbit();
     }
 
     // Setup reference orbit loop when we hit the threading capacity
-    if (this.refIterations >= THREADING_CAPACITY && !this.refOrbitLoopConfigured) {
-      this.setupReferenceOrbitLoop();
+    if (this.refIterations >= REFERENCE_CAPACITY && !this.refOrbitLoop.enabled) {
+      this.refOrbitLoop = findReferenceOrbitLoop(this);
     }
 
     // ================================================================
@@ -13163,7 +13127,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     paramsU32[6] = workgroupsX * workgroupSize;
     paramsU32[7] = bufferIter;
     paramsU32[8] = bufferIndex;  // buffer_index for per-buffer batch_active
-    const loop = this.refOrbitLoop || { enabled: false };
+    const loop = this.refOrbitLoop;
     paramsU32[9] = loop.enabled ? 1 : 0;
     paramsU32[10] = loop.threshold || 0;
     paramsU32[11] = loop.jumpAmount || 0;
@@ -13192,10 +13156,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
     const gpuStartTime = performance.now();
     this.device.queue.submit([commandEncoder.finish()]);
-    // Save batch iter range using half-open interval [start, end)
-    const batchStartIter = this.baseIt;
     this.baseIt += iterationsPerBatch;
-    const batchEndIter = this.baseIt;
     const currentPromise = this.device.queue.onSubmittedWorkDone();
     // GPU is now computing in parallel!
 
@@ -13214,7 +13175,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     const nextBatchNeed = nextBatchIt + iterationsPerBatch;
     const speculativeTarget = Math.min(
       Math.max(nextBatchNeed + 10000, Math.round(nextBatchNeed * 1.1)),
-      THREADING_CAPACITY
+      REFERENCE_CAPACITY
     );
 
     while (!this.refOrbitEscaped &&
@@ -13229,11 +13190,11 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     this.pendingReadbackIndex = bufferIndex;
     this.pendingReadbackPromise = currentPromise;
     this.readbackBufferIndex = 1 - bufferIndex;
-    this.pendingIterationsPerBatch = iterationsPerBatch;
     this.hasPendingResults = true;
-    // Batch tracking: half-open interval [start, end) (see docs/gpu-results-readback-design.md)
-    this.pendingBatchStartIter = batchStartIter;
-    this.pendingBatchEndIter = batchEndIter;
+    // Results of this batch have iterations in [start, end). Read baseIt only now,
+    // because processPendingReadback() moves it back if the previous batch was skipped.
+    this.pendingBatchStartIter = this.baseIt - iterationsPerBatch;
+    this.pendingBatchEndIter = this.baseIt;
 
     } catch (error) {
       console.error(`GpuZhuoranBoard.compute() ERROR:`, error);
@@ -13280,8 +13241,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       refC: this.refC,
       refIterations: this.refIterations,
       refOrbitEscaped: this.refOrbitEscaped,
-      refOrbitLoop: this.refOrbitLoop || null,
-      refOrbitLoopConfigured: this.refOrbitLoopConfigured || false,
+      refOrbitLoop: this.refOrbitLoop,
       // Board state
       effort: this.effort,
       completedIndexes,
@@ -13335,8 +13295,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       board.refC = serialized.refC || [0, 0, 0, 0];
       board.refIterations = serialized.refIterations || 1;
       board.refOrbitEscaped = serialized.refOrbitEscaped || false;
-      board.refOrbitLoop = serialized.refOrbitLoop || null;
-      board.refOrbitLoopConfigured = serialized.refOrbitLoopConfigured || false;
+      board.refOrbitLoop = serialized.refOrbitLoop;
 
       // Rebuild threading structure from restored reference orbit
       board.rebuildDDThreading();
@@ -13407,99 +13366,6 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
   // get it(), set it() inherited from GpuZhuoranBaseBoard
   // extendReferenceOrbit() inherited from QDReferenceOrbitMixin
-
-  // Setup reference orbit loop for very long orbits
-  setupReferenceOrbitLoop() {
-    // When reference orbit hits threading limit, find a close point to loop back to
-    const THREADING_CAPACITY = 1048576;  // 2^20
-    const SEARCH_WINDOW = 12000;
-
-    if (this.refIterations < THREADING_CAPACITY || this.refOrbitLoopConfigured) {
-      return; // Not at limit yet, or already configured
-    }
-
-    // Get endpoint (current position at threading limit) - QD precision
-    const endpoint = this.qdRefOrbit[THREADING_CAPACITY];
-
-    // Search back to find closest point (using QD arithmetic)
-    let closestIter = THREADING_CAPACITY - SEARCH_WINDOW;
-    let closestDist = Infinity;
-    const tt = this.tt;
-
-    for (let i = THREADING_CAPACITY - SEARCH_WINDOW; i < THREADING_CAPACITY; i++) {
-      const pt = this.qdRefOrbit[i];
-      // Compute difference in QD precision
-      arQdAdd(tt, 0, endpoint[0], endpoint[1], endpoint[2], endpoint[3],
-                     -pt[0], -pt[1], -pt[2], -pt[3]); // dr
-      arQdAdd(tt, 4, endpoint[4], endpoint[5], endpoint[6], endpoint[7],
-                     -pt[4], -pt[5], -pt[6], -pt[7]); // di
-
-      // Chebyshev distance: max(|dr|, |di|)
-      const dr = tt[0] + tt[1] + tt[2] + tt[3];
-      const di = tt[4] + tt[5] + tt[6] + tt[7];
-      const dist = Math.max(Math.abs(dr), Math.abs(di));
-
-      if (dist <= closestDist) {  // Use <= to take latest point when tied
-        closestDist = dist;
-        closestIter = i;
-      }
-    }
-
-    // Compute delta in QD precision
-    const closestPt = this.qdRefOrbit[closestIter];
-    arQdAdd(tt, 0, endpoint[0], endpoint[1], endpoint[2], endpoint[3],
-                   -closestPt[0], -closestPt[1], -closestPt[2], -closestPt[3]); // real delta
-    arQdAdd(tt, 4, endpoint[4], endpoint[5], endpoint[6], endpoint[7],
-                   -closestPt[4], -closestPt[5], -closestPt[6], -closestPt[7]); // imag delta
-
-    // Store loop parameters with QD precision delta
-    const deltaR_qd = [tt[0], tt[1], tt[2], tt[3]];
-    const deltaI_qd = [tt[4], tt[5], tt[6], tt[7]];
-
-    this.refOrbitLoop = {
-      enabled: true,
-      threshold: THREADING_CAPACITY,
-      jumpAmount: THREADING_CAPACITY - closestIter,
-      deltaR_qd: deltaR_qd,
-      deltaI_qd: deltaI_qd,
-      deltaR: deltaR_qd[0] + deltaR_qd[1] + deltaR_qd[2] + deltaR_qd[3], // f64 for GPU
-      deltaI: deltaI_qd[0] + deltaI_qd[1] + deltaI_qd[2] + deltaI_qd[3]
-    };
-
-    this.refOrbitLoopConfigured = true;
-
-    // Update threading for loop segment to wrap around (using QD precision)
-    const loopDeltaR = deltaR_qd[0] + deltaR_qd[1] + deltaR_qd[2] + deltaR_qd[3];
-    const loopDeltaI = deltaI_qd[0] + deltaI_qd[1] + deltaI_qd[2] + deltaI_qd[3];
-    const epsilon3 = this.threading.epsilon3;
-
-    // For each iteration in the loop segment, check if it can thread to another iteration
-    // considering the loop wrap (iterations will repeat with a delta offset)
-    for (let i = closestIter; i <= THREADING_CAPACITY; i++) {
-      const iPt = this.qdRefOrbit[i];
-      const iR = iPt[0] + iPt[1] + iPt[2] + iPt[3];
-      const iI = iPt[4] + iPt[5] + iPt[6] + iPt[7];
-
-      // Check if we can thread to same or later iteration (considering it will wrap with delta)
-      // Allow j = i for self-threading within the loop (period-N orbits repeat with delta)
-      for (let j = i; j <= THREADING_CAPACITY; j++) {
-        const jPt = this.qdRefOrbit[j];
-        // After loop, iteration j will be at position qdRefOrbit[j] + loop_delta
-        const jR = jPt[0] + jPt[1] + jPt[2] + jPt[3] + loopDeltaR;
-        const jI = jPt[4] + jPt[5] + jPt[6] + jPt[7] + loopDeltaI;
-
-        const dr = iR - jR;
-        const di = iI - jI;
-        const dist = Math.max(Math.abs(dr), Math.abs(di));
-
-        if (dist <= epsilon3) {
-          // Thread i -> j (wrapping through the loop)
-          this.threading.setThread(i, j, jR - iR, jI - iI);
-          break;  // Take first match
-        }
-      }
-    }
-  }
 
   // Upload combined ref orbit + threading to iters buffer
   async uploadIters() {
@@ -14092,6 +13958,18 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
           scale = new_scale;
           ref_iter = ref_iter + 1u;
           iter = iter + 1u;
+
+          // At the end of the reference orbit, jump back to a nearby point
+          if (params.loop_enabled != 0u && ref_iter >= params.loop_threshold) {
+            // Use a scale that fits both dz and the delta, which may be far larger
+            let delta_norm = max(abs(params.loop_delta_r), abs(params.loop_delta_i));
+            var loop_scale = scale;
+            if (delta_norm > 0.0) { loop_scale = max(scale, i32(floor(log2(delta_norm)))); }
+            dzr = ldexp(dzr, scale - loop_scale) + ldexp(params.loop_delta_r, -loop_scale);
+            dzi = ldexp(dzi, scale - loop_scale) + ldexp(params.loop_delta_i, -loop_scale);
+            scale = loop_scale;
+            ref_iter -= params.loop_jump;
+          }
         }
 
         // Write back integer state
@@ -14163,7 +14041,6 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     }
 
     try {
-      const THREADING_CAPACITY = 1048576;
       const BYTES_PER_PIXEL = GpuAdaptiveBoard.BYTES_PER_PIXEL;
       const STRIDE = GpuAdaptiveBoard.STRIDE;
 
@@ -14222,14 +14099,14 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       }
       // Extend reference orbit to exactly what this batch needs
       const currentNeed = this.it + iterationsPerBatch;
-      const targetRefIterations = Math.min(currentNeed, THREADING_CAPACITY);
+      const targetRefIterations = Math.min(currentNeed, REFERENCE_CAPACITY);
       while (!this.refOrbitEscaped && this.refIterations < targetRefIterations) {
         this.extendReferenceOrbit();
       }
 
       // Setup reference orbit loop when we hit the threading capacity
-      if (this.refIterations >= THREADING_CAPACITY && !this.refOrbitLoopConfigured) {
-        this.setupReferenceOrbitLoop();
+      if (this.refIterations >= REFERENCE_CAPACITY && !this.refOrbitLoop.enabled) {
+        this.refOrbitLoop = findReferenceOrbitLoop(this);
       }
 
       // ================================================================
@@ -14262,7 +14139,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       paramsU32[6] = workgroupsX * workgroupSize;
       paramsU32[7] = bufferIter;
       paramsU32[8] = bufferIndex;  // buffer_index for per-buffer batch_active
-      const loop = this.refOrbitLoop || { enabled: false };
+      const loop = this.refOrbitLoop;
       paramsU32[9] = loop.enabled ? 1 : 0;
       paramsU32[10] = loop.threshold || 0;
       paramsU32[11] = loop.jumpAmount || 0;
@@ -14294,10 +14171,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
       const gpuStartTime = performance.now();
       this.device.queue.submit([commandEncoder.finish()]);
-      // Save batch iter range using half-open interval [start, end)
-      const batchStartIter = this.baseIt;
       this.baseIt += iterationsPerBatch;
-      const batchEndIter = this.baseIt;
       const currentPromise = this.device.queue.onSubmittedWorkDone();
       // GPU is now computing in parallel!
 
@@ -14316,7 +14190,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       const nextBatchNeed = nextBatchIt + iterationsPerBatch;
       const speculativeTarget = Math.min(
         Math.max(nextBatchNeed + 10000, Math.round(nextBatchNeed * 1.1)),
-        THREADING_CAPACITY
+        REFERENCE_CAPACITY
       );
 
       while (!this.refOrbitEscaped &&
@@ -14331,11 +14205,11 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       this.pendingReadbackIndex = bufferIndex;
       this.pendingReadbackPromise = currentPromise;
       this.readbackBufferIndex = 1 - bufferIndex;
-      this.pendingIterationsPerBatch = iterationsPerBatch;
       this.hasPendingResults = true;
-      // Batch tracking: half-open interval [start, end) (see docs/gpu-results-readback-design.md)
-      this.pendingBatchStartIter = batchStartIter;
-      this.pendingBatchEndIter = batchEndIter;
+      // Results of this batch have iterations in [start, end). Read baseIt only now,
+      // because processPendingReadback() moves it back if the previous batch was skipped.
+      this.pendingBatchStartIter = this.baseIt - iterationsPerBatch;
+      this.pendingBatchEndIter = this.baseIt;
 
     } catch (error) {
       console.error('GpuAdaptiveBoard.compute() ERROR:',
@@ -14383,8 +14257,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       refC_qd: this.refC_qd,
       refIterations: this.refIterations,
       refOrbitEscaped: this.refOrbitEscaped,
-      refOrbitLoop: this.refOrbitLoop || null,
-      refOrbitLoopConfigured: this.refOrbitLoopConfigured || false,
+      refOrbitLoop: this.refOrbitLoop,
       // Per-pixel adaptive scaling
       initialScale: this.initialScale,
       // Board state
@@ -14439,8 +14312,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       board.refC_qd = serialized.refC_qd || new Array(8).fill(0);
       board.refIterations = serialized.refIterations || 1;
       board.refOrbitEscaped = serialized.refOrbitEscaped || false;
-      board.refOrbitLoop = serialized.refOrbitLoop || null;
-      board.refOrbitLoopConfigured = serialized.refOrbitLoopConfigured || false;
+      board.refOrbitLoop = serialized.refOrbitLoop;
 
       // Restore per-pixel adaptive scaling
       if (serialized.initialScale !== undefined) {
