@@ -184,6 +184,43 @@ describe('Explore mode', () => {
     }, TEST_TIMEOUT);
   });
 
+  test('a click zooms in 3 times at that point, a drag or a long press does not', async () => {
+    await open('explore=1&c=-0.7463+0.1102i&z=20');
+    if (!await hasWebGPU()) return;
+    await finished();
+    // The point c that is shown at (x, y)
+    const at = (x, y) => page.evaluate(([x, y]) => {
+      const { camera, ratio } = explorer.exploreMode;
+      return { pixel: camera.pixel,
+        re: camera.re[0] + (x - innerWidth / 2) * ratio * camera.pixel,
+        im: camera.im[0] - (y - innerHeight / 2) * ratio * camera.pixel };
+    }, [x, y]);
+    const rested = () => page.waitForFunction(() => explorer.exploreMode.camera.zoomLeft === 0);
+    const start = await at(120, 30);
+    const expectZoom = async factor => {
+      await rested();
+      const now = await at(120, 30);
+      expect(start.pixel / now.pixel).toBeCloseTo(factor, 5);
+      expect(Math.abs(now.re - start.re)).toBeLessThan(start.pixel / 100);
+      expect(Math.abs(now.im - start.im)).toBeLessThan(start.pixel / 100);
+    };
+    await page.mouse.click(120, 30);
+    await expectZoom(3);
+    await page.mouse.dblclick(120, 30);
+    await expectZoom(27);
+    await page.mouse.move(120, 30);
+    await page.mouse.down();
+    await page.waitForTimeout(500);
+    await page.mouse.up();
+    await expectZoom(27);
+    await page.mouse.down();
+    await page.mouse.move(90, 30, { steps: 5 });
+    await page.waitForTimeout(100);
+    await page.mouse.up();
+    await rested();
+    expect(start.pixel / (await at(90, 30)).pixel).toBeCloseTo(27, 5);
+  }, TEST_TIMEOUT);
+
   test('on a touch screen, the hint names the x, and a touch near it leaves', async () => {
     const context = await page.context().browser().newContext({
       viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });

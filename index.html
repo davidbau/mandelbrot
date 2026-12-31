@@ -5019,6 +5019,9 @@ class ExploreMode {
   static AHEAD_MS = 100;      // Compute for where the camera will be after this time
   static WHEEL_SPEED = 0.002; // Logarithm of the zoom factor per pixel of wheel movement
   static PINCH_SPEED = 0.01;  // The same for a pinch on a trackpad
+  static TAP_ZOOM = 3;        // Zoom factor of a click or tap
+  static TAP_DISTANCE = 6;    // It moves less than this, in CSS pixels...
+  static TAP_MS = 400;        // ...and is shorter than this
 
   constructor(explorer) {
     this.explorer = explorer;
@@ -5091,10 +5094,6 @@ class ExploreMode {
     this.canvas.onpointerdown = e => this.onpointerdown(e);
     this.canvas.onpointermove = e => this.onpointermove(e);
     this.canvas.onpointerup = this.canvas.onpointercancel = e => this.onpointerup(e);
-    this.canvas.ondblclick = e => {
-      this.stopTour();
-      this.camera?.zoomSmoothly(4, ...this.point(e));
-    };
     this.canvas.addEventListener('wheel', e => this.onwheel(e), { passive: false });
     // Safari reports a pinch on a trackpad this way. A pinch on a touch screen also has
     // pointers, which are handled above.
@@ -5297,6 +5296,10 @@ class ExploreMode {
   onpointerdown(e) {
     if (e.button !== 0 || !this.camera) return;
     this.canvas.setPointerCapture(e.pointerId);
+    // A touch that stops a movie or a glide, or that is part of a pinch, is not a tap
+    const still = !this.tour && !this.camera.velocity.some(v => v) && this.pointers.size === 0;
+    this.tap = still ? { x: e.clientX, y: e.clientY, time: e.timeStamp,
+      zoomLeft: this.camera.zoomLeft } : null;
     this.stopTour();
     this.camera.stop();
     this.pointers.set(e.pointerId, this.point(e));
@@ -5307,6 +5310,11 @@ class ExploreMode {
   // One pointer drags. With two, their middle drags, and the distance between them zooms.
   onpointermove(e) {
     if (!this.pointers.has(e.pointerId)) return;
+    if (this.tap) {
+      const { x, y } = this.tap;
+      if (Math.hypot(e.clientX - x, e.clientY - y) < ExploreMode.TAP_DISTANCE) return;
+      this.tap = null;  // It is a drag
+    }
     const before = this.middleAndSpread();
     this.pointers.set(e.pointerId, this.point(e));
     const after = this.middleAndSpread();
@@ -5324,6 +5332,16 @@ class ExploreMode {
 
   onpointerup(e) {
     if (!this.pointers.delete(e.pointerId) || this.pointers.size > 0) return;
+    if (this.tap) {
+      const short = e.timeStamp - this.tap.time < ExploreMode.TAP_MS;
+      // The point stays where it is, so that more taps go deeper there. A quick second tap
+      // adds to what is left of the first zoom.
+      if (short && e.type === 'pointerup') {
+        this.camera.zoomSmoothly(
+          ExploreMode.TAP_ZOOM * Math.exp(this.tap.zoomLeft), ...this.point(e));
+      }
+      return;
+    }
     const still = e.timeStamp - this.drag.time > 60 ||
       matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (!still) this.camera.glide(...this.drag.velocity);
@@ -19072,7 +19090,7 @@ href="#github-icon"/></svg></a></p>
 const Messages = {
   en: {
     explore_tap: 'Tap ⛶ to explore fullscreen',
-    explore_hint: 'Drag to move. Scroll or pinch to zoom. Esc to leave.',
+    explore_hint: 'Drag to move. Tap, scroll or pinch to zoom. Esc to leave.',
     explore_preparing: 'Preparing zoom-out movie',
     explore_failed: 'Explore mode needs WebGPU, which is not available here. Press Esc to leave.',
     center_at_: 'center at ',
@@ -19087,7 +19105,7 @@ const Messages = {
   },
   es: {
     explore_tap: 'Toca ⛶ para explorar a pantalla completa',
-    explore_hint: 'Arrastra para mover. Rueda o pellizco para ampliar. Esc para salir.',
+    explore_hint: 'Arrastra para mover. Toque, rueda o pellizco para ampliar. Esc para salir.',
     explore_preparing: 'Preparando el video de alejamiento',
     explore_failed: 'El modo de exploración necesita WebGPU, que no está disponible aquí. Pulsa Esc para salir.',
     center_at_: 'centro en ',
@@ -19102,7 +19120,7 @@ const Messages = {
   },
   zh: {
     explore_tap: '点按 ⛶ 全屏探索',
-    explore_hint: '拖动以移动，滚动或双指缩放，按 Esc 退出。',
+    explore_hint: '拖动以移动，点按、滚动或双指缩放，按 Esc 退出。',
     explore_preparing: '正在准备缩小动画',
     explore_failed: '探索模式需要 WebGPU，此处不可用。按 Esc 退出。',
     center_at_: '中心位于 ',
@@ -19117,7 +19135,7 @@ const Messages = {
   },
   'zh-TW': {
     explore_tap: '點按 ⛶ 全螢幕探索',
-    explore_hint: '拖曳以移動，捲動或雙指縮放，按 Esc 離開。',
+    explore_hint: '拖曳以移動，點按、捲動或雙指縮放，按 Esc 離開。',
     explore_preparing: '正在準備縮小動畫',
     explore_failed: '探索模式需要 WebGPU，此處無法使用。按 Esc 離開。',
     center_at_: '中心位於 ',
@@ -19132,7 +19150,7 @@ const Messages = {
   },
   ar: {
     explore_tap: 'اضغط على ⛶ للاستكشاف بملء الشاشة',
-    explore_hint: 'اسحب للتحريك. مرّر أو اقرص للتكبير. Esc للخروج.',
+    explore_hint: 'اسحب للتحريك. انقر أو مرّر أو اقرص للتكبير. Esc للخروج.',
     explore_preparing: 'جارٍ تحضير فيلم التصغير',
     explore_failed: 'يحتاج وضع الاستكشاف إلى WebGPU وهو غير متاح هنا. اضغط Esc للخروج.',
     center_at_: 'المركز في ',
@@ -19147,7 +19165,7 @@ const Messages = {
   },
   id: {
     explore_tap: 'Ketuk ⛶ untuk menjelajah layar penuh',
-    explore_hint: 'Seret untuk menggeser. Gulir atau cubit untuk zoom. Esc untuk keluar.',
+    explore_hint: 'Seret untuk menggeser. Ketuk, gulir, atau cubit untuk zoom. Esc untuk keluar.',
     explore_preparing: 'Menyiapkan film perkecil',
     explore_failed: 'Mode jelajah memerlukan WebGPU, yang tidak tersedia di sini. Tekan Esc untuk keluar.',
     center_at_: 'pusat di ',
@@ -19162,7 +19180,7 @@ const Messages = {
   },
   pt: {
     explore_tap: 'Toque em ⛶ para explorar em tela cheia',
-    explore_hint: 'Arraste para mover. Role ou pince para ampliar. Esc para sair.',
+    explore_hint: 'Arraste para mover. Toque, role ou pince para ampliar. Esc para sair.',
     explore_preparing: 'Preparando o vídeo de afastamento',
     explore_failed: 'O modo de exploração precisa de WebGPU, que não está disponível aqui. Pressione Esc para sair.',
     center_at_: 'centro em ',
@@ -19177,7 +19195,7 @@ const Messages = {
   },
   fr: {
     explore_tap: 'Touchez ⛶ pour explorer en plein écran',
-    explore_hint: 'Glissez pour déplacer. Molette ou pincement pour zoomer. Échap pour quitter.',
+    explore_hint: 'Glissez pour déplacer. Touchez, molette ou pincement pour zoomer. Échap pour quitter.',
     explore_preparing: 'Préparation du film de zoom arrière',
     explore_failed: 'Le mode exploration nécessite WebGPU, indisponible ici. Appuyez sur Échap pour quitter.',
     center_at_: 'centre à ',
@@ -19192,7 +19210,7 @@ const Messages = {
   },
   ja: {
     explore_tap: '⛶ をタップして全画面探索',
-    explore_hint: 'ドラッグで移動、スクロールかピンチでズーム、Esc で終了。',
+    explore_hint: 'ドラッグで移動、タップ、スクロール、ピンチでズーム、Esc で終了。',
     explore_preparing: 'ズームアウト映像を準備中',
     explore_failed: '探索モードには WebGPU が必要ですが、ここでは利用できません。Esc で終了します。',
     center_at_: '中心: ',
@@ -19207,7 +19225,7 @@ const Messages = {
   },
   ru: {
     explore_tap: 'Нажмите ⛶, чтобы исследовать на весь экран',
-    explore_hint: 'Перетаскивайте для перемещения. Колесо или щипок для масштаба. Esc для выхода.',
+    explore_hint: 'Перетаскивайте для перемещения. Нажатие, колесо или щипок для масштаба. Esc для выхода.',
     explore_preparing: 'Подготовка видео с отдалением',
     explore_failed: 'Режиму исследования нужен WebGPU, который здесь недоступен. Нажмите Esc для выхода.',
     center_at_: 'центр в ',
@@ -19222,7 +19240,7 @@ const Messages = {
   },
   de: {
     explore_tap: 'Tippe auf ⛶ zum Erkunden im Vollbild',
-    explore_hint: 'Ziehen zum Bewegen. Scrollen oder Aufziehen zum Zoomen. Esc zum Beenden.',
+    explore_hint: 'Ziehen zum Bewegen. Tippen, Scrollen oder Aufziehen zum Zoomen. Esc zum Beenden.',
     explore_preparing: 'Herauszoom-Film wird vorbereitet',
     explore_failed: 'Der Erkundungsmodus braucht WebGPU, das hier nicht verfügbar ist. Esc zum Beenden.',
     center_at_: 'Zentrum bei ',
