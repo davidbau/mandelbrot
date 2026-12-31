@@ -92,6 +92,98 @@ describe('Explore mode', () => {
     expect(await page.$('.toast')).toBeNull();
   }, TEST_TIMEOUT);
 
+  describe('M zooms out to the whole set', () => {
+    const tour = () => page.evaluate(() => {
+      const { tour, camera } = explorer.exploreMode;
+      return tour && { position: tour.position, length: tour.length, cruise: tour.cruise,
+        re: camera.re[0], im: camera.im[0], pixel: camera.pixel };
+    });
+    const at = (part) => page.waitForFunction(part => {
+      const { tour } = explorer.exploreMode;
+      return Math.abs(tour.position - part * tour.length) < 0.01;
+    }, part, { timeout: 40000 });
+
+    test('at a speed that never rises, and M again returns to the same place', async () => {
+      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      if (!await hasWebGPU()) return;
+      await finished();
+      const start = await page.evaluate(() => explorer.exploreMode.camera.position());
+      await page.evaluate(() => {
+        window.fastest = 0;
+        const watch = () => {
+          const { tour } = explorer.exploreMode;
+          if (tour) window.fastest = Math.max(window.fastest, tour.speed - (tour.cruise ?? 0));
+          requestAnimationFrame(watch);
+        };
+        watch();
+      });
+      await page.keyboard.press('m');
+      expect(await page.textContent('.explore-hint')).not.toBe('');
+      await at(1);
+      const whole = await tour();
+      expect(whole.length).toBeCloseTo(Math.log2(300), 1);
+      expect(whole.re).toBeCloseTo(-0.5, 2);
+      expect(whole.im).toBeCloseTo(0, 2);
+      expect(await page.evaluate(() => window.fastest)).toBeLessThan(1e-6);
+
+      await page.keyboard.press('m');
+      await at(0);
+      const back = await tour();
+      expect(Math.abs(back.re - start.re[0])).toBeLessThan(start.pixel);
+      expect(back.pixel / start.pixel).toBeCloseTo(1, 1);
+      await page.keyboard.press('Escape');
+      expect(await page.evaluate(() => explorer.grid.views.length)).toBe(1);  // It did not move
+    }, TEST_TIMEOUT);
+
+    test('the picture at the end is right', async () => {
+      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      if (!await hasWebGPU()) return;
+      await finished();
+      await page.keyboard.press('m');
+      await at(1);
+      await finished();
+      expect((await compareWithSimpleIteration()).falseBlack).toBe(0);
+    }, TEST_TIMEOUT);
+
+    test('M cancels the preparation, and a drag stops the movie', async () => {
+      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      if (!await hasWebGPU()) return;
+      await finished();
+      await page.evaluate(() => { ExploreTour.prototype.prepare = () => false; });  // Never ready
+      await page.keyboard.press('m');
+      expect(await tour()).not.toBeNull();
+      await page.keyboard.press('m');
+      expect(await tour()).toBeNull();
+
+      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      await finished();
+      await page.keyboard.press('m');
+      await page.waitForFunction(() => explorer.exploreMode.tour.position > 1);
+      await page.mouse.move(80, 60);
+      await page.mouse.down();
+      await page.mouse.move(70, 60);
+      await page.waitForTimeout(100);
+      await page.mouse.up();
+      expect(await tour()).toBeNull();
+      await finished();
+      expect((await compareWithSimpleIteration()).falseBlack).toBe(0);
+    }, TEST_TIMEOUT);
+
+    test('leaving on the way shows the path to where it started', async () => {
+      await open('explore=1&c=-0.7463+0.1102i&z=300');
+      if (!await hasWebGPU()) return;
+      await finished();
+      await page.keyboard.press('i');  // Move, so that leaving makes a path
+      await page.waitForFunction(() => explorer.exploreMode.moving);
+      await finished();
+      await page.keyboard.press('m');
+      await page.waitForFunction(() => explorer.exploreMode.tour.position > 2);
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => !explorer.grid.currentUpdateProcess);
+      expect(await page.evaluate(() => explorer.grid.views.at(-1).zoomFactor)).toBeCloseTo(600, -1);
+    }, TEST_TIMEOUT);
+  });
+
   test('on a touch screen, the hint names the x, and a touch near it leaves', async () => {
     const context = await page.context().browser().newContext({
       viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });

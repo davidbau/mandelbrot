@@ -9,12 +9,15 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 | Enter | **Alt-Enter** (**Cmd-Enter** on a Mac) or just **Enter**, the full-screen icon, the link in the help text, or `?explore=1` |
 | Move | Drag, or the arrow keys |
 | Zoom | Scroll, pinch, double-click, or **I** / **O** or **+** / **-** |
+| Zoom out to the whole set, and back | **M** |
 | Change colors | **T** (Shift-**T** for reverse) |
 | Leave | **Esc**, **Enter** or the × (on touch screens, anywhere near it) |
 
 It starts at the most zoomed-in visible view, and when you leave, the grid shows a path of views to where you ended, each zoomed in 5 times as far as the one before. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
 
 It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have them. It stops zooming in when a pixel is 1e-30 wide, because differences between pixels are kept as float32. The regular views go much deeper.
+
+**M** starts a movie: a smooth zoom from where you are out to the whole set. **M** again turns around. Dragging or zooming stops it at any place. When you leave during the movie, the grid shows the path to where it started.
 
 ## Structure
 
@@ -35,6 +38,16 @@ A *layer* is one computed picture: a smooth iteration count for each pixel, and 
 Copying happens only between pixels at the *same point c*. Nothing is guessed from neighbors or from other zoom levels.
 
 Pixels that no layer knows yet are drawn black, with one exception. A coarse layer is given up when a few pixels are left, which would look like black specks in bright regions. They get the color of the number of iterations they did, until a full layer has followed them further.
+
+## The Zoom Out
+
+The path of the movie is known in advance, so the renderer computes *frames* ahead of the camera: layers with a quarter of the pixels, one for each doubling of the size. They all use the reference orbit of the deepest place. The zoom keeps one point fixed on the screen, so each frame lies inside the next one, and the frames ahead always cover the edges.
+
+- **Before it starts**, it computes frames for up to 30 seconds, until the others can be ready in time at full speed, if they take as long as those before. The deepest frames come first, and usually take longest.
+- **The speed** is chosen then, at most 1.5 doublings per second. It gets lower when the frames ahead run out, but never higher, even though the last frames are quick to compute.
+- **A frame is ready** when twice as many iterations change less than 0.1% of its pixels, or after 3 seconds. The pixels that are left are drawn as inside.
+
+Frames are kept until the next movie, so the way back needs no computing.
 
 ## Computing a Pixel
 

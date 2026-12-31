@@ -136,6 +136,9 @@ body.starting div#b_0:after { display: flex; position: absolute;
   background: rgba(0, 0, 0, 0.6); color: white; pointer-events: none;
   transition: opacity 0.5s; animation: explore-hint 1s 6s forwards; }
 #explore .explore-hint.explore-hidden { opacity: 0; }
+#explore .explore-hint.explore-waiting { animation: none; opacity: 1; }
+#explore .explore-hint progress { display: block; width: 100%; margin-top: 6px; }
+#explore .explore-hint progress[hidden] { display: none; }
 #explore .explore-hint.explore-failed { animation: none; opacity: 1; bottom: 50%; }
 @keyframes explore-hint { to { opacity: 0; } }
 #explore .explore-zoom { position: absolute; right: 12px; bottom: 8px; color: yellow;
@@ -4930,6 +4933,87 @@ class ExploreColors {
   }
 }
 
+// A smooth zoom from a place out to the whole set, and back. Its frames are computed ahead
+// of the camera, one for every doubling of the size, see ExploreRenderer.
+class ExploreTour {
+  static PREPARE_MS = 30000;  // Compute frames for at most this long before it starts
+  static SAMPLE = 6;          // Frames that show how long the others will take
+  static FASTEST = 1.5;       // Doublings per second
+  static SLOWEST = 0.2;
+  static EASE_MS = 600;       // Time in which the speed adapts
+
+  // start and end are positions of the camera. region is what to return to.
+  constructor(start, end, region) {
+    this.start = start;
+    this.end = end;
+    this.region = region;
+    this.length = Math.log2(end.pixel / start.pixel);  // In doublings
+    this.position = 0;        // Of the camera, from 0 to length
+    this.outward = true;
+    this.cruise = null;       // The speed in doublings per second, or null while preparing
+    this.speed = 0;
+    this.elapsed = 0;
+    this.ready = 0;           // Frames that were computed
+    this.prepared = 0;        // From 0 to 1
+  }
+
+  // The zoom keeps one point fixed on the screen, so that each frame lies inside the next.
+  // Then the center moves in proportion to the size of the pixels.
+  camera(position) {
+    const { start, end } = this;
+    const pixel = start.pixel * 2 ** position;
+    const part = (pixel - start.pixel) / (end.pixel - start.pixel);
+    const between = (a, b) => toQDAdd(a, toQDScale(toQDSub(b, a), part));
+    return { re: between(start.re, end.re), im: between(start.im, end.im), pixel };
+  }
+
+  // Positions 0, 1, 2 ... and the end
+  frames() {
+    return [...Array(Math.ceil(this.length)).keys(), this.length].map(at => this.camera(at));
+  }
+
+  // Doublings that the camera can still move before it gets to frames that are not ready
+  lead() {
+    const last = this.ready > this.length ? this.length : this.ready - 1;
+    return this.outward ? Math.max(0, last - this.position) : this.position;
+  }
+
+  // Wait until the frames that are left can be computed while the camera moves at full speed,
+  // if they take as long as those before. The deepest ones, which come first, usually take
+  // longest. Returns whether to start.
+  prepare(ms) {
+    const { PREPARE_MS, FASTEST, SLOWEST } = ExploreTour;
+    this.elapsed += ms;
+    const left = Math.ceil(this.length) + 1 - this.ready;
+    const timeLeft = left * this.elapsed / this.ready / 1000;  // In seconds
+    const speed = left === 0 ? FASTEST : 0.9 * this.length / timeLeft;
+    // Too few frames say little about the others
+    const part = left === 0 ? 1 : this.ready < ExploreTour.SAMPLE ? 0 : speed / FASTEST;
+    this.prepared = Math.min(1, Math.max(this.prepared, part, this.elapsed / PREPARE_MS));
+    if (this.prepared < 1 || this.ready < 2) return false;
+    this.cruise = Math.min(FASTEST, Math.max(SLOWEST, speed));
+    return true;
+  }
+
+  // Returns the new position of the camera, or null while it does not move.
+  advance(ms) {
+    if (this.cruise === null && !this.prepare(ms)) return null;
+    // Never faster than at the start, though the last frames are quick to compute. Slower
+    // when the frames ahead run out, and at the end.
+    const wanted = Math.min(this.cruise, this.lead() / 0.8);
+    this.speed += (wanted - this.speed) * (1 - Math.exp(-ms / ExploreTour.EASE_MS));
+    const step = Math.min(this.lead(), Math.min(this.speed, this.lead() / 0.3) * ms / 1000);
+    if (step < 1e-5) return null;
+    this.position += this.outward ? step : -step;
+    return this.camera(this.position);
+  }
+
+  turn() {
+    this.outward = !this.outward;
+    this.speed = 0;
+  }
+}
+
 class ExploreMode {
   static REST_MS = 120;       // The camera rests when it has not moved for this long
   static AHEAD_MS = 100;      // Compute for where the camera will be after this time
@@ -4951,6 +5035,7 @@ class ExploreMode {
     const visible = grid.views.filter((view, k) => view && !grid.hiddencanvas(k));
     this.region = visible.reduce((a, b) => b.sizesQD[0] <= a.sizesQD[0] ? b : a).sizesQD;
     this.moved = false;
+    this.tour = null;
     this.wasFullscreen = !!document.fullscreenElement;
     this.pointers = new Map();
     this.colors = new ExploreColors();
@@ -4977,7 +5062,10 @@ class ExploreMode {
     grid.scheduler.pauseComputation(false);
     urlHandler.updateurl();
     // Continue at the same place. The back button returns to the previous views.
-    if (this.moved) grid.updateLayout({ hidden: [], sizes: this.pathTo(this.currentRegion()) });
+    if (this.moved) {
+      const region = this.tour ? this.tour.region : this.currentRegion();
+      grid.updateLayout({ hidden: [], sizes: this.pathTo(region) });
+    }
   }
 
   // Views that zoom in to a region in the same steps as clicks do. The first one is about
@@ -5003,7 +5091,10 @@ class ExploreMode {
     this.canvas.onpointerdown = e => this.onpointerdown(e);
     this.canvas.onpointermove = e => this.onpointermove(e);
     this.canvas.onpointerup = this.canvas.onpointercancel = e => this.onpointerup(e);
-    this.canvas.ondblclick = e => this.camera?.zoomSmoothly(4, ...this.point(e));
+    this.canvas.ondblclick = e => {
+      this.stopTour();
+      this.camera?.zoomSmoothly(4, ...this.point(e));
+    };
     this.canvas.addEventListener('wheel', e => this.onwheel(e), { passive: false });
     // Safari reports a pinch on a trackpad this way. A pinch on a touch screen also has
     // pointers, which are handled above.
@@ -5014,6 +5105,7 @@ class ExploreMode {
     this.canvas.addEventListener('gesturechange', e => {
       e.preventDefault();
       if (this.pointers.size > 0) return;
+      this.stopTour();
       this.camera?.zoom(e.scale / this.gestureScale, ...this.point(e));
       this.gestureScale = e.scale;
       this.moved = this.cameraChanged = true;
@@ -5045,6 +5137,7 @@ class ExploreMode {
         break;
       case 'histogram': this.colors.setHistogram(data.counts); break;
       case 'progress': this.progress = data; break;
+      case 'tourProgress': if (this.tour) this.tour.ready = data.ready; break;
       case 'layer': this.onlayer?.(data.layer); break;
       case 'failed': this.fail(data.message); break;
     }
@@ -5062,11 +5155,54 @@ class ExploreMode {
   }
 
   // ---------------------------------------------------------------------------
+  // The zoom out to the whole set
+
+  // Start it, or turn around
+  toggleTour() {
+    if (this.tour) {
+      if (this.tour.cruise === null) this.stopTour(); else this.tour.turn();
+      return;
+    }
+    const { firstrQD, firstjQD, firstsize } = this.config;
+    const end = { re: firstrQD, im: firstjQD, pixel: this.pixelFor(firstsize) };
+    const start = this.camera.position();
+    if (end.pixel < 2 * start.pixel) return;  // It shows the whole set already
+    this.camera.stop();
+    this.tour = new ExploreTour(start, end, this.currentRegion());
+    this.worker.postMessage({ type: 'tour', frames: this.tour.frames() });
+    this.showHint(MSG.explore_preparing);
+    this.hint.className = 'explore-hint explore-waiting';
+    this.progressBar = document.createElement('progress');
+    this.progressBar.hidden = true;
+    this.hint.append(this.progressBar);
+  }
+
+  advanceTour(ms) {
+    const position = this.tour.advance(ms);
+    this.progressBar.value = this.tour.prepared;
+    this.progressBar.hidden = this.tour.elapsed < 2000;
+    if (!position) return false;
+    this.hint.className = 'explore-hint explore-hidden';
+    Object.assign(this.camera, position);
+    return true;
+  }
+
+  // The user takes over
+  stopTour() {
+    if (!this.tour) return;
+    if (this.tour.cruise !== null) this.moved = true;
+    this.tour = null;
+    this.hint.className = 'explore-hint explore-hidden';
+    this.worker.postMessage({ type: 'endTour' });
+  }
+
+  // ---------------------------------------------------------------------------
   // Size and position
 
   resize() {
     const { clientWidth, clientHeight } = this.element;
     if (!clientWidth || !clientHeight) return;
+    this.stopTour();
     if (this.camera) this.region = this.currentRegion();
     // More pixels than the screen has make smoother edges, if there is room for them
     this.ratio = Math.min(Math.max(devicePixelRatio, this.config.pixelRatio),
@@ -5087,7 +5223,7 @@ class ExploreMode {
 
   // The largest view of the grid that fits inside the screen, as [size, re, im]
   currentRegion() {
-    if (!this.moved) return this.region;
+    if (!this.moved && !this.tour) return this.region;
     const { re, im, pixel } = this.camera;
     return [Math.min(this.width, this.height * this.config.aspectRatio) * pixel, re, im];
   }
@@ -5101,8 +5237,8 @@ class ExploreMode {
     const { camera } = this;
     if (!camera) return;
 
-    const animated = camera.advance(ms);
-    if (animated) this.moved = true;
+    const animated = this.tour ? this.advanceTour(ms) : camera.advance(ms);
+    if (animated && !this.tour) this.moved = true;
     if (animated || this.cameraChanged) {
       this.cameraChanged = false;
       this.moveTime = now;
@@ -5128,7 +5264,7 @@ class ExploreMode {
   updateUrl() {
     clearTimeout(this.urlTimer);
     this.urlTimer = setTimeout(() => {
-      if (this.moved) history.replaceState(null, '', this.url());
+      if (this.moved && !this.tour) history.replaceState(null, '', this.url());
     }, 500);
   }
 
@@ -5161,6 +5297,7 @@ class ExploreMode {
   onpointerdown(e) {
     if (e.button !== 0 || !this.camera) return;
     this.canvas.setPointerCapture(e.pointerId);
+    this.stopTour();
     this.camera.stop();
     this.pointers.set(e.pointerId, this.point(e));
     this.drag = { time: e.timeStamp, velocity: [0, 0] };
@@ -5208,6 +5345,7 @@ class ExploreMode {
     // Browsers report a pinch on a trackpad as a wheel with the control key
     const speed = e.ctrlKey ? ExploreMode.PINCH_SPEED : ExploreMode.WHEEL_SPEED;
     const zoom = Math.min(1, Math.max(-1, -distance * speed));
+    this.stopTour();
     this.camera.zoomSmoothly(Math.exp(zoom), ...this.point(e));
   }
 
@@ -5222,8 +5360,10 @@ class ExploreMode {
       const zoom = { '+': 2, '=': 2, 'i': 2, '-': 0.5, 'o': 0.5 }[key];
       const direction = { arrowleft: [-1, 0], arrowright: [1, 0],
         arrowup: [0, 1], arrowdown: [0, -1] }[key];
+      if (key === 'm' && !e.repeat) this.toggleTour();
       if (!zoom && !direction) return;
       e.preventDefault();
+      this.stopTour();
       if (zoom) this.camera.zoomSmoothly(zoom, 0, 0);
       const speed = 0.2 * this.height / ExploreCamera.GLIDE_MS;  // Go a fifth of the screen
       if (direction) this.camera.glide(...direction.map(x => x * speed));
@@ -16120,7 +16260,18 @@ class ExploreLayer {
     this.iterations = 1;               // Every unfinished pixel got this far, or further
     this.unfinished = this.width * this.height;
     this.done = false;
+    this.settled = false;              // Its unknown pixels are taken to be inside
+    this.checked = { iterations: 500, unfinished: Infinity };
     this.startTime = performance.now();
+  }
+
+  // Whether doing twice as many iterations hardly helped, so that the pixels that are left
+  // are probably inside.
+  settles() {
+    const { iterations, unfinished, checked } = this;
+    if (iterations < 2 * checked.iterations) return false;
+    this.checked = { iterations, unfinished };
+    return checked.unfinished - unfinished < 0.001 * this.width * this.height;
   }
 
   // How far the camera is to the right and above the center of this layer, in its pixels.
@@ -16439,6 +16590,9 @@ class ExploreRenderer {
   static RESTING_MS = 30;     // ...and while it rests
   static COARSE_MS = 150;     // Show at least this many ms of work on a coarse layer
   static HISTOGRAM_MS = 50;   // Time between histograms
+  static TOUR_MS = 12;        // Length of a GPU batch during a tour
+  static TOUR_STRIDE = 2;     // Of the frames of a tour
+  static FRAME_MS = 3000;     // Longest time to compute one
 
   static async create(canvas, exponent, send) {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
@@ -16465,6 +16619,9 @@ class ExploreRenderer {
     this.moving = false;
     this.layers = [];
     this.layersStarted = 0;
+    this.tour = [];             // The frames of a tour, as { camera, layer }, from small to large
+    this.tourReady = 0;         // How many of them were computed
+    this.touring = false;       // The camera follows the tour
     this.work = null;           // The layer being computed
     this.coarseStride = 6;
     this.orbit = null;
@@ -16529,6 +16686,8 @@ class ExploreRenderer {
     this.buffers.pixels?.destroy();
     this.buffers.pixels = this.device.createBuffer({
       size: width * height * ExploreRenderer.PIXEL_BYTES, usage: STORAGE });
+    this.startTour([]);
+    this.touring = false;
     for (const layer of this.layers) layer.buffer.destroy();
     this.layers = Array.from({ length: ExploreRenderer.LAYERS }, () => new ExploreLayer(
       this.device.createBuffer({ size: width * height * 4, usage: STORAGE | COPY_SRC })));
@@ -16543,6 +16702,18 @@ class ExploreRenderer {
     this.changed = true;
   }
 
+  // Compute layers for these cameras, in this order. They are kept after the tour, because
+  // they are a good background for what is computed later.
+  startTour(cameras) {
+    for (const { layer } of this.tour) layer?.buffer.destroy();
+    this.tour = cameras.map(camera => ({ camera, layer: null }));
+    this.tourReady = 0;
+    this.touring = true;
+    this.work = null;
+  }
+
+  endTour() { this.touring = false; }
+
   setColors(colors) {
     this.device.queue.writeBuffer(this.buffers.colors, 0, colors);
     this.changed = true;
@@ -16551,17 +16722,44 @@ class ExploreRenderer {
   // Called once per frame
   update() {
     if (!this.camera || !this.layers.length) return;
-    if (!this.batchRunning) {
-      this.chooseWork();
-      if (this.work) this.runBatch();
-    }
+    this.compute();
     if (this.changed || (this.histogramStale && !this.histogramRunning)) this.draw();
   }
 
   // ---------------------------------------------------------------------------
   // Computing layers
 
+  compute() {
+    if (this.batchRunning) return;
+    this.chooseWork();
+    if (this.work) this.runBatch();
+  }
+
+  // The next frame of the tour. Returns whether there was one.
+  chooseFrame() {
+    const { tour, work } = this;
+    if (work && work === tour[this.tourReady]?.layer) {
+      const late = performance.now() - work.startTime > ExploreRenderer.FRAME_MS;
+      if (!work.done && !late && !work.settles()) return true;
+      work.settled = true;
+      this.tourReady++;
+      this.work = null;
+      this.send({ type: 'tourProgress', ready: this.tourReady });
+    }
+    const next = tour[this.tourReady];
+    if (!next) return false;
+    const { width, height } = this.canvas, stride = ExploreRenderer.TOUR_STRIDE;
+    next.layer = new ExploreLayer(this.device.createBuffer({
+      size: Math.ceil(width / stride) * Math.ceil(height / stride) * 4,
+      usage: GPUBufferUsage.STORAGE }));
+    this.startLayer(next.layer, stride, next.camera, null);
+    return true;
+  }
+
   chooseWork() {
+    if (this.touring) {
+      if (this.chooseFrame() || this.moving) return;
+    }
     const { work, moving } = this;
     const camera = this.ahead ?? this.layerCamera(this.camera);
     if (work && !work.done) {
@@ -16572,7 +16770,15 @@ class ExploreRenderer {
     const stride = moving ? this.coarseStride : 1;
     const shown = this.layers.some(layer => layer.done && layer.stride <= stride &&
       layer.shows(camera));
-    if (shown) this.work = null; else this.startLayer(stride, camera);
+    if (shown) {
+      this.work = null;
+      return;
+    }
+    const latestFull = this.latestFullLayer();
+    const earlier = stride === 1 && latestFull?.pixel === camera.pixel ? latestFull : null;
+    const oldest = this.layers.filter(layer => layer !== latestFull)
+      .reduce((a, b) => a.order < b.order ? a : b);
+    this.startLayer(oldest, stride, camera, earlier);
   }
 
   // While the camera moves, a coarse layer is given up when nearly all of it is known, or
@@ -16604,12 +16810,9 @@ class ExploreRenderer {
     };
   }
 
-  startLayer(stride, camera) {
+  // Pixels are copied from the earlier layer, if there is one.
+  startLayer(layer, stride, camera, earlier) {
     const { device, canvas } = this;
-    const latestFull = this.latestFullLayer();
-    const earlier = stride === 1 && latestFull?.pixel === camera.pixel ? latestFull : null;
-    const layer = this.layers.filter(layer => layer !== latestFull)
-      .reduce((a, b) => a.order < b.order ? a : b);  // The oldest
     layer.start(++this.layersStarted, stride, camera, canvas.width, canvas.height);
     this.work = layer;
     this.batchSizer = new BatchSizer(this.batchTime());
@@ -16689,7 +16892,8 @@ class ExploreRenderer {
   }
 
   batchTime() {
-    return this.moving ? ExploreRenderer.MOVING_MS : ExploreRenderer.RESTING_MS;
+    const { TOUR_MS, MOVING_MS, RESTING_MS } = ExploreRenderer;
+    return !this.moving ? RESTING_MS : this.touring ? TOUR_MS : MOVING_MS;
   }
 
   // Compute some iterations of the layer in work. The GPU never has more than one batch
@@ -16734,6 +16938,8 @@ class ExploreRenderer {
     }
     this.send({ type: 'progress', unfinished, iterations: work.iterations,
       done: work.done, full: work.stride === 1 });
+    // Do not wait for the next frame of the screen while the page waits for the tour
+    if (this.touring && !this.moving) this.compute();
   }
 
   // ---------------------------------------------------------------------------
@@ -16741,9 +16947,20 @@ class ExploreRenderer {
 
   // The three layers that suit the camera best
   layersToDraw(camera) {
-    return this.layers.filter(layer => layer.order > 0 && layer.mismatch(camera) < 1e4)
-      .sort((a, b) => a.mismatch(camera) - b.mismatch(camera) || b.order - a.order)
-      .slice(0, 3);
+    const byMismatch = (a, b) => a.mismatch(camera) - b.mismatch(camera) || b.order - a.order;
+    const frames = this.tour.slice(0, this.tourReady).map(({ layer }) => layer);
+    if (this.touring) {
+      // Those with much smaller pixels than the screen cover too little of it. Three of the
+      // others always include one that covers all of it.
+      const latestFull = this.latestFullLayer();
+      return [...(latestFull ? [latestFull] : []), ...frames]
+        .filter(layer => layer.pixel >= 0.7 * camera.pixel).sort(byMismatch).slice(0, 3);
+    }
+    const layers = this.layers.filter(layer => layer.order > 0 && layer.mismatch(camera) < 1e4)
+      .sort(byMismatch);
+    // Behind them, the frame of the last tour that surrounds the camera
+    const behind = frames.find(layer => layer.pixel >= 2 * camera.pixel);
+    return behind ? [...layers.slice(0, 2), behind] : layers.slice(0, 3);
   }
 
   // A coarse layer is given up when few pixels are left. Those would look like black specks,
@@ -16764,7 +16981,7 @@ class ExploreRenderer {
       const [right, up] = layer.offsetTo(camera);
       floats.set([layer.width / 2 + right - width / 2 * scale,
         layer.height / 2 - up - height / 2 * scale, scale], i * 8);
-      ints.set([layer.done && layer.stride === 1 ? 2 : 1, layer.width, layer.height], i * 8 + 3);
+      ints.set([layer.settled || (layer.done && layer.stride === 1) ? 2 : 1, layer.width, layer.height], i * 8 + 3);
       floats[i * 8 + 6] = this.reached(layer);
     });
     ints.set([width, height], 24);
@@ -16848,6 +17065,8 @@ self.onmessage = async ({ data }) => {
       }
       case 'resize': exploreRenderer.resize(data.width, data.height); break;
       case 'camera': exploreRenderer.setCamera(data.camera, data.ahead); break;
+      case 'tour': exploreRenderer.startTour(data.frames); break;
+      case 'endTour': exploreRenderer.endTour(); break;
       case 'colors': exploreRenderer.setColors(data.colors); break;
       case 'readLayer': send({ type: 'layer', layer: await exploreRenderer.readLayer() }); break;
     }
@@ -18854,6 +19073,7 @@ const Messages = {
   en: {
     explore_tap: 'Tap ⛶ to explore fullscreen',
     explore_hint: 'Drag to move. Scroll or pinch to zoom. Esc to leave.',
+    explore_preparing: 'Preparing zoom-out movie',
     explore_failed: 'Explore mode needs WebGPU, which is not available here. Press Esc to leave.',
     center_at_: 'center at ',
     percent_done_after_: '% done after ',
@@ -18868,6 +19088,7 @@ const Messages = {
   es: {
     explore_tap: 'Toca ⛶ para explorar a pantalla completa',
     explore_hint: 'Arrastra para mover. Rueda o pellizco para ampliar. Esc para salir.',
+    explore_preparing: 'Preparando el video de alejamiento',
     explore_failed: 'El modo de exploración necesita WebGPU, que no está disponible aquí. Pulsa Esc para salir.',
     center_at_: 'centro en ',
     percent_done_after_: '% completado después de ',
@@ -18882,6 +19103,7 @@ const Messages = {
   zh: {
     explore_tap: '点按 ⛶ 全屏探索',
     explore_hint: '拖动以移动，滚动或双指缩放，按 Esc 退出。',
+    explore_preparing: '正在准备缩小动画',
     explore_failed: '探索模式需要 WebGPU，此处不可用。按 Esc 退出。',
     center_at_: '中心位于 ',
     percent_done_after_: '% 完成，已迭代 ',
@@ -18896,6 +19118,7 @@ const Messages = {
   'zh-TW': {
     explore_tap: '點按 ⛶ 全螢幕探索',
     explore_hint: '拖曳以移動，捲動或雙指縮放，按 Esc 離開。',
+    explore_preparing: '正在準備縮小動畫',
     explore_failed: '探索模式需要 WebGPU，此處無法使用。按 Esc 離開。',
     center_at_: '中心位於 ',
     percent_done_after_: '% 完成，已迭代 ',
@@ -18910,6 +19133,7 @@ const Messages = {
   ar: {
     explore_tap: 'اضغط على ⛶ للاستكشاف بملء الشاشة',
     explore_hint: 'اسحب للتحريك. مرّر أو اقرص للتكبير. Esc للخروج.',
+    explore_preparing: 'جارٍ تحضير فيلم التصغير',
     explore_failed: 'يحتاج وضع الاستكشاف إلى WebGPU وهو غير متاح هنا. اضغط Esc للخروج.',
     center_at_: 'المركز في ',
     percent_done_after_: '% مكتمل بعد ',
@@ -18924,6 +19148,7 @@ const Messages = {
   id: {
     explore_tap: 'Ketuk ⛶ untuk menjelajah layar penuh',
     explore_hint: 'Seret untuk menggeser. Gulir atau cubit untuk zoom. Esc untuk keluar.',
+    explore_preparing: 'Menyiapkan film perkecil',
     explore_failed: 'Mode jelajah memerlukan WebGPU, yang tidak tersedia di sini. Tekan Esc untuk keluar.',
     center_at_: 'pusat di ',
     percent_done_after_: '% selesai setelah ',
@@ -18938,6 +19163,7 @@ const Messages = {
   pt: {
     explore_tap: 'Toque em ⛶ para explorar em tela cheia',
     explore_hint: 'Arraste para mover. Role ou pince para ampliar. Esc para sair.',
+    explore_preparing: 'Preparando o vídeo de afastamento',
     explore_failed: 'O modo de exploração precisa de WebGPU, que não está disponível aqui. Pressione Esc para sair.',
     center_at_: 'centro em ',
     percent_done_after_: '% concluído após ',
@@ -18952,6 +19178,7 @@ const Messages = {
   fr: {
     explore_tap: 'Touchez ⛶ pour explorer en plein écran',
     explore_hint: 'Glissez pour déplacer. Molette ou pincement pour zoomer. Échap pour quitter.',
+    explore_preparing: 'Préparation du film de zoom arrière',
     explore_failed: 'Le mode exploration nécessite WebGPU, indisponible ici. Appuyez sur Échap pour quitter.',
     center_at_: 'centre à ',
     percent_done_after_: '% terminé après ',
@@ -18966,6 +19193,7 @@ const Messages = {
   ja: {
     explore_tap: '⛶ をタップして全画面探索',
     explore_hint: 'ドラッグで移動、スクロールかピンチでズーム、Esc で終了。',
+    explore_preparing: 'ズームアウト映像を準備中',
     explore_failed: '探索モードには WebGPU が必要ですが、ここでは利用できません。Esc で終了します。',
     center_at_: '中心: ',
     percent_done_after_: '% 完了、',
@@ -18980,6 +19208,7 @@ const Messages = {
   ru: {
     explore_tap: 'Нажмите ⛶, чтобы исследовать на весь экран',
     explore_hint: 'Перетаскивайте для перемещения. Колесо или щипок для масштаба. Esc для выхода.',
+    explore_preparing: 'Подготовка видео с отдалением',
     explore_failed: 'Режиму исследования нужен WebGPU, который здесь недоступен. Нажмите Esc для выхода.',
     center_at_: 'центр в ',
     percent_done_after_: '% завершено после ',
@@ -18994,6 +19223,7 @@ const Messages = {
   de: {
     explore_tap: 'Tippe auf ⛶ zum Erkunden im Vollbild',
     explore_hint: 'Ziehen zum Bewegen. Scrollen oder Aufziehen zum Zoomen. Esc zum Beenden.',
+    explore_preparing: 'Herauszoom-Film wird vorbereitet',
     explore_failed: 'Der Erkundungsmodus braucht WebGPU, das hier nicht verfügbar ist. Esc zum Beenden.',
     center_at_: 'Zentrum bei ',
     percent_done_after_: '% abgeschlossen nach ',
