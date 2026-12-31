@@ -68,6 +68,30 @@ describe('Explore mode', () => {
     expect(region).toEqual(smallest);
   }, TEST_TIMEOUT);
 
+  test('on a touch screen, the hint names the x, and a touch near it leaves', async () => {
+    const context = await page.context().browser().newContext({
+      viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
+    const mousePage = page;
+    page = await context.newPage();
+    try {
+      await open('explore=1&lang=en&c=-0.5+0i');
+      expect(await page.textContent('.explore-hint')).toMatch(/× to leave/);
+      await page.touchscreen.tap(330, 60);  // Too far away
+      expect(await active()).toBe(true);
+      const box = await page.locator('#explore .closebox').boundingBox();
+      expect(box.width).toBeLessThan(20);
+      await page.touchscreen.tap(390 - 40, 40);
+      expect(await active()).toBe(false);
+    } finally {
+      await context.close();
+      page = mousePage;
+    }
+    await open('explore=1&lang=en&c=-0.5+0i');
+    expect(await page.textContent('.explore-hint')).toMatch(/Esc to leave/);
+    await page.mouse.click(160 - 40, 40);  // With a mouse, only the x itself counts
+    expect(await active()).toBe(true);
+  }, TEST_TIMEOUT);
+
   test('it says so when WebGPU is not available', async () => {
     await page.addInitScript(() => {
       Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined });

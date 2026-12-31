@@ -140,6 +140,10 @@ body.starting div#b_0:after { display: flex; position: absolute;
 #explore .closebox { right: 10px; top: 4px; color: white; text-shadow: 0 0 3px black;
   opacity: 0.6; }
 #explore .closebox:hover { opacity: 1; }
+@media (pointer: coarse) {
+  /* Fingers can touch a larger area around the small x, up to the corner */
+  #explore .closebox:before { content: ''; position: absolute; inset: -4px -10px -21px -26px; }
+}
 </style>
 </head>
 <body class="starting">
@@ -4975,7 +4979,7 @@ class ExploreMode {
     this.canvas = this.element.querySelector('canvas');
     this.hint = this.element.querySelector('.explore-hint');
     this.zoomLabel = this.element.querySelector('.explore-zoom');
-    this.hint.textContent = MSG.explore_hint;
+    this.showHint(MSG.explore_hint);
     this.element.querySelector('.closebox').onclick = () => this.stop();
 
     this.canvas.onpointerdown = e => this.onpointerdown(e);
@@ -5028,9 +5032,15 @@ class ExploreMode {
     }
   }
 
+  // Touch screens have no Esc key, but the x does the same.
+  showHint(text) {
+    const touch = matchMedia('(pointer: coarse)').matches;
+    this.hint.textContent = touch ? text.replace(/Esc|Échap/, '×') : text;
+  }
+
   fail(message) {
     console.warn(`Explore mode: ${message}`);
-    this.hint.textContent = MSG.explore_failed;
+    this.showHint(MSG.explore_failed);
     this.hint.className = 'explore-hint explore-failed';
   }
 

@@ -10,7 +10,7 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 | Move | Drag, or the arrow keys |
 | Zoom | Scroll, pinch, double-click, or **I** / **O** or **+** / **-** |
 | Change colors | **T** (Shift-**T** for reverse) |
-| Leave | **Esc**, **Enter** or the × |
+| Leave | **Esc**, **Enter** or the × (on touch screens, anywhere near it) |
 
 It starts at the most zoomed-in visible view, and when you leave, the grid shows a path of views to where you ended, each zoomed in 5 times as far as the one before. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
 
