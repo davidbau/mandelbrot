@@ -3,7 +3,7 @@
  */
 const http = require('http');
 const fs = require('fs');
-const { TEST_TIMEOUT, setupBrowser, setupPage, closeBrowser } = require('./test-utils');
+const { TEST_TIMEOUT, setupBrowser, setupPage, closeBrowser, waitForDrawing } = require('./test-utils');
 
 describe('Transparent pixel stripe bug', () => {
   let browser;
@@ -52,6 +52,7 @@ describe('Transparent pixel stripe bug', () => {
     }, { timeout: 30000 });
 
     // Check for transparent pixels in both canvases
+    await waitForDrawing(page);
     const result = await page.evaluate(() => {
       const results = [];
 

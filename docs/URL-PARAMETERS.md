@@ -95,6 +95,10 @@ Sets the color palette for rendering.
 
 `smooth=1` removes the bands between iteration counts. The **S** key switches it on and off. See [Colors](COLORS.md#smooth-colors).
 
+### `reveal` - Drawing Time
+
+New pixels are drawn in the order of their iterations. `reveal=1000` spreads this over about 1000 ms after results arrive, or longer if they arrive slowly; the default is 300, and `reveal=0` draws them at once. The **[** and **]** keys change it, and **P** plays the filling of all views again. See [Computation](COMPUTATION.md#drawing-in-order).
+
 ### `unk` - Unknown Pixel Color
 
 Sets the color for pixels that are still being computed.

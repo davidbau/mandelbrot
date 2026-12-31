@@ -195,6 +195,16 @@ This adapts to the speed of the GPU, and to the number of pixels that are left. 
 
 If the GPU fails anyway, the worker continues the view on the CPU, with the results found so far.
 
+### Drawing in Order
+
+A picture should fill in from the pixels that escape early to those that escape late. Running one iteration per batch would give this order, but at 1e20 it takes about 30 times as long, because every batch has a fixed cost.
+
+Results carry their iteration numbers, so large batches do not lose the order. `Reveal` keeps new results in a sorted queue, and draws a few more in each animation frame. It does not slow down the computation.
+
+The pace hides when batches arrive. Each doubling of the iterations takes about the same time, however many pixels it has, and the speed changes gradually. The queue is meant to last `reveal` ms (300 by default) after the latest results arrived, or longer if results have been arriving more slowly than that.
+
+A few slow pixels can be reported after others with more iterations. They are drawn when they arrive.
+
 ### Change Lists and View Updates
 
 To minimize data transfer, workers send a `changeList` containing only the pixels that finished in the last batch. The format groups pixels by iteration:

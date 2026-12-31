@@ -4,7 +4,7 @@
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
-const { TEST_TIMEOUT, setupBrowser, setupPage, closeBrowser } = require('./test-utils');
+const { TEST_TIMEOUT, setupBrowser, setupPage, closeBrowser, waitForDrawing } = require('./test-utils');
 
 // On Linux, swiftshader (software WebGPU) is very slow - use CPU-only
 const useCpuOnly = os.platform() === 'linux';
@@ -343,6 +343,7 @@ describe('Inheritance color behavior', () => {
     }, { timeout: 60000 });
 
     // Get pixel colors from a horizontal row in the middle of view 1
+    await waitForDrawing(page);
     const result = await page.evaluate(() => {
       const canvas = window.explorer.grid.canvas(1);
       const ctx = canvas.getContext('2d');
@@ -451,6 +452,7 @@ describe('Inheritance color behavior', () => {
     }, { timeout: 120000 });
 
     // Get pixel colors from a horizontal row in the middle of view 2
+    await waitForDrawing(page);
     const result = await page.evaluate(() => {
       const canvas = window.explorer.grid.canvas(2);
       const ctx = canvas.getContext('2d');
@@ -551,6 +553,7 @@ describe('Inheritance color behavior', () => {
     }, { timeout: 60000 });
 
     // Get pixel colors from a horizontal row in the middle of view 1
+    await waitForDrawing(page);
     const result = await page.evaluate(() => {
       const canvas = window.explorer.grid.canvas(1);
       const ctx = canvas.getContext('2d');

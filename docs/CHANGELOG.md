@@ -182,6 +182,7 @@ causes were guesses, made when reusing results of a coarser view and when detect
 - **Explore mode.** A full-screen view to drag and pinch, with colors that flow as the
   visible region changes. Press Alt-Enter.
 - **Smooth colors** without bands, with the **S** key.
+- **Pixels appear in the order of their iterations.** **P** replays it, **[** and **]** change the speed.
 - A zoomed view grows out of the part that was clicked.
 
 ## Technical Milestones

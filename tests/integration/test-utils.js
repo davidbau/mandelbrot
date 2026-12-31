@@ -31,6 +31,12 @@ async function waitForViewReady(page, viewIndex = 0) {
 }
 
 // Standard browser setup for tests
+// Wait until all known pixels are on the canvas. They are drawn over several frames.
+async function waitForDrawing(page) {
+  await page.waitForFunction(() =>
+    window.explorer.grid.views.every(view => !view || view.reveal.frame === null));
+}
+
 async function setupBrowser() {
   // Use cloud provider if enabled
   if (browserStackUtils) {
@@ -308,6 +314,7 @@ module.exports = {
   TEST_TIMEOUT,
   TEST_VIEWPORT,
   waitForViewReady,
+  waitForDrawing,
   setupBrowser,
   setupPage,
   teardownPage,

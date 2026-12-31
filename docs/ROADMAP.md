@@ -1,7 +1,7 @@
 # Roadmap: Correct, Fast, and Pleasant to Explore
 
 Goals agreed after a code review on 2026-12-31. Each step lands as at least one
-commit, and each commit message records what was measured.
+commit, and each commit message records what was measured. All steps are implemented.
 
 ## Phase 1: Correct
 
@@ -47,6 +47,6 @@ A pixel should be black only when it is proven to be inside the set.
 ## After these steps
 
 13. **Beautiful incremental drawing.** Watching a view fill in is part of the pleasure
-    of the explorer. Faster boards finish more pixels per update, so a view can now
-    appear in one jump. Tune the size and pacing of updates so that the picture grows
-    smoothly, even if that costs a little total speed.
+    of the explorer. Pixels appear in the order of their iterations, at a pace that
+    changes smoothly and hides when batches arrive. The GPU keeps its large batches,
+    because one iteration per batch would be about 30 times slower.

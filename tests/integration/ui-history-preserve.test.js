@@ -4,7 +4,7 @@
  */
 
 const path = require('path');
-const { TEST_TIMEOUT, setupBrowser, setupPage, navigateToApp, navigateToUrl, getAppUrl, waitForViewReady, closeBrowser } = require('./test-utils');
+const { TEST_TIMEOUT, setupBrowser, setupPage, navigateToApp, navigateToUrl, getAppUrl, waitForViewReady, closeBrowser, waitForDrawing } = require('./test-utils');
 
 describe('Browser History View Preservation Tests', () => {
   let browser;
@@ -158,6 +158,7 @@ describe('Browser History View Preservation Tests', () => {
 
     // Now verify the canvas has the correct pixels drawn
     // Get canvas pixel data and verify it matches the nn array
+    await waitForDrawing(page);
     const canvasCheck = await page.evaluate(() => {
       const grid = window.explorer.grid;
       const view = grid.views[2];
@@ -269,6 +270,7 @@ describe('Browser History View Preservation Tests', () => {
     );
 
     // Check that view 2 retained its computed pixels and draws correctly
+    await waitForDrawing(page);
     const afterState = await page.evaluate(() => {
       const grid = window.explorer.grid;
       const view = grid.views[2];

@@ -27,6 +27,7 @@ URL options: ?grid=3           to select 3-column view,
          &exponent=3           exponent (default is 2),
             &theme=warm        color theme (warm/neon/iceblue/tiedye/gray),
            &smooth=1           smooth colors without bands,
+           &reveal=300         time in ms to draw new pixels in order (0 = at once),
               &unk=000         unknown pixel color (hex or CSS color name),
                 &h=1,2         hide views by index (comma-separated),
        &pixelratio=2           subpixel resolution,
@@ -119,6 +120,9 @@ body.starting div#b_0:after { display: flex; position: absolute;
 :fullscreen .zoomnum { bottom: 0; }
 :fullscreen #moviestatus { bottom: 0; }
 :fullscreen div a div.status { top: auto; bottom: 100%; }
+.toast { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); color: #fff;
+  padding: 12px 20px; border-radius: 20px; z-index: 10001; transition: opacity 0.3s ease;
+  font: 14px -apple-system, BlinkMacSystemFont, sans-serif; }
 /* Explore mode */
 #explore { position: fixed; inset: 0; z-index: 1000; background: black; overflow: hidden; }
 #explore canvas { width: 100%; height: 100%; display: block; cursor: grab;
@@ -219,6 +223,7 @@ increased to create more precise displays</span>.
 <b>C</b> recenters all;
 <b>T</b> changes color theme;
 <b>S</b> smooths the color bands;
+<b>P</b> replays how the picture filled in, <b>[</b> slower or <b>]</b> faster;
 <b>U</b> highlights unfinished pixels;
 <b mac="Return">Enter</b> toggles full-screen;
 <b mac="&#8997;Return">Alt-Enter</b> <a class="exploremode">drags and zooms one full-screen view</a>;
@@ -453,6 +458,17 @@ class MandelbrotExplorer {
     this.config.setTheme(themes[nextIndex]);
     this.redrawProcess.start();
     this.urlHandler.updateurl();
+  }
+
+  changeRevealTime(step) {
+    const times = Config.REVEAL_TIMES;
+    const faster = times.filter(ms => ms < this.config.revealMs).pop() ?? times[0];
+    const slower = times.find(ms => ms > this.config.revealMs) ?? times[times.length - 1];
+    const revealMs = step > 0 ? slower : faster;
+    this.store.dispatch(this.store.actions.updateConfig({ revealMs }));
+    this.urlHandler.updateurl();
+    this.grid.replay();
+    showToast(`${revealMs} ms`);
   }
 
   toggleFullscreen() {
@@ -859,6 +875,8 @@ class StateStore {
 
 // Global configuration: display dimensions, palettes, and render settings.
 class Config {
+  static REVEAL_MS = 300;  // Default time for drawing new pixels in order, see Reveal
+  static REVEAL_TIMES = [0, 100, 200, 300, 500, 1000, 2000, 4000, 8000];
   // Constants for iteration and convergence
   static MAX_CHAOTIC_ITERATIONS = 100000;
 
@@ -899,6 +917,7 @@ class Config {
       exponent: 2,
       enableInheritance: true,
       smooth: false,
+      revealMs: Config.REVEAL_MS,
       forceBoard: null,
       firstrQD: [-0.5, 0, 0, 0],
       firstjQD: [0.0, 0, 0, 0],
@@ -928,6 +947,7 @@ class Config {
   get mobile() { return this.store.getState().config.mobile; }
   get mac() { return this.store.getState().config.mac; }
   get exponent() { return this.store.getState().config.exponent; }
+  get revealMs() { return this.store.getState().config.revealMs; }  // See Reveal
   get smooth() { return this.store.getState().config.smooth; }  // Colors without bands
   get enableInheritance() { return this.store.getState().config.enableInheritance; }
   get forceBoard() { return this.store.getState().config.forceBoard; }
@@ -1196,6 +1216,119 @@ class Config {
 }
 
 // Rendering layer that draws computed pixel data to canvas.
+// Draws the pixels of a view in the order of their iterations, a few more in each frame.
+//
+// The GPU does many iterations at once, because one at a time would be about 30 times
+// slower. So results arrive in large groups. They are known at once, and only drawing them
+// is spread out, at a pace that hides when the groups arrived.
+//
+// The pace depends on iterations and not on pixels, so an iteration with many pixels shows
+// as a pulse. Each doubling of the iterations takes the same time: half of the pixels may
+// escape within 100 iterations and the last after millions, so equal time for each
+// iteration would show the first half in one frame.
+class Reveal {
+  static LONGEST_STEP = 0.1;    // In doublings. Passes quickly over iterations without pixels
+  static EASE_MS = 150;         // Time in which the speed adapts
+  static LONGEST_WAIT = 1500;   // Results that come less often than this are not waited for
+
+  constructor(view) {
+    this.view = view;
+    this.waiting = [];     // Changes { iter, nn, vv } to draw, in order, from index this.next
+    this.next = 0;
+    this.left = 0;         // Doublings of the iterations that wait
+    this.position = null;  // The iteration that was drawn last
+    this.speed = null;     // In doublings per ms, or null when not drawing
+    this.due = 0;          // Doublings to draw, saved up for the next iteration
+    this.interval = 0;     // Recent time between results
+    this.arrival = null;   // Time of the latest results
+    this.frame = null;     // The pending animation frame
+  }
+
+  // Doublings from one iteration to a later one
+  step(from, to) {
+    return Math.min(Reveal.LONGEST_STEP, Math.max(0, Math.log2(to / from)));
+  }
+
+  add(changeList) {
+    const { view } = this;
+    if (changeList.length === 0) return;
+    if (view.config.revealMs === 0) {
+      view.grid.drawRevealed(view, changeList, false);
+      return;
+    }
+    this.waiting = this.waiting.slice(this.next).concat(changeList).sort((a, b) => a.iter - b.iter);
+    this.next = 0;
+    this.left = 0;
+    let from = this.position ?? this.waiting[0].iter;
+    for (const { iter } of this.waiting) {
+      this.left += this.step(from, iter);
+      from = Math.max(from, iter);
+    }
+    const now = performance.now();
+    if (this.arrival !== null) {
+      this.interval = Math.min(Reveal.LONGEST_WAIT, Math.max(now - this.arrival, 0.7 * this.interval));
+    }
+    this.arrival = now;
+    // Make what waits last until more is expected
+    this.deadline = now + Math.max(view.config.revealMs, 1.2 * this.interval);
+    if (this.frame === null) {
+      this.time = now;
+      this.requestFrame();
+    }
+  }
+
+  requestFrame() {
+    this.frame = requestAnimationFrame(() => this.draw(performance.now()));
+  }
+
+  // Draw what is due
+  draw(now) {
+    const late = now >= this.deadline;
+    const elapsed = now - this.time;
+    const wanted = this.left / Math.max(50, this.deadline - now);
+    this.speed = this.speed === null ? wanted :
+      this.speed + (wanted - this.speed) * (1 - Math.exp(-elapsed / Reveal.EASE_MS));
+    this.time = now;
+    this.due += this.speed * elapsed;
+    const start = this.next;
+    while (this.next < this.waiting.length) {
+      const { iter } = this.waiting[this.next];
+      const step = this.step(this.position ?? iter, iter);
+      if (step > this.due && !late) break;
+      this.due -= step;
+      this.left -= step;
+      this.position = Math.max(this.position ?? iter, iter);
+      this.next++;
+    }
+    const changes = this.waiting.slice(start, this.next);
+    const more = this.next < this.waiting.length;
+    if (more) {
+      this.requestFrame();
+    } else {
+      this.waiting = [];
+      this.next = 0;
+      this.speed = null;
+      this.due = 0;
+      this.frame = null;
+    }
+    if (changes.length) this.view.grid.drawRevealed(this.view, changes, more);
+  }
+
+  // Draw all known pixels again from the first iteration
+  restart() {
+    cancelAnimationFrame(this.frame);
+    Object.assign(this, new Reveal(this.view));
+    const changes = new Map();
+    this.view.nn.forEach((n, index) => {
+      if (n === 0) return;
+      const iter = Math.abs(n);
+      if (!changes.has(iter)) changes.set(iter, { iter, nn: [], vv: [] });
+      changes.get(iter)[n > 0 ? 'nn' : 'vv'].push(index);
+    });
+    this.add([...changes.values()].sort((a, b) => a.iter - b.iter));
+  }
+}
+
 // What is known about the cycles of black pixels: a point z of the cycle and its length p.
 // It keeps the arrays in which the results arrived, and where in them each pixel is.
 class CycleStore {
@@ -1303,11 +1436,8 @@ class View {
     // For smooth colors, what to add to the iteration count of each escaped pixel
     this.fractions = this.config.smooth ? new Float32Array(this.config.dimsArea) : null;
 
-    // ImageData cache for fast incremental updates (avoids getImageData)
-    // Only created on first batch if large enough; once skipped, never created
-    this.imageDataCache = null;
-    this.imageDataCacheSkipped = false;
-    this.largeUpdateLastPainted = 0;
+    this.newPixels = null;  // Created by drawchanges()
+    this.reveal = new Reveal(this);
     this.di = 0;
     this.ch = 0;
     this.it = 0;
@@ -1411,8 +1541,6 @@ class View {
     // Freeze stats timing when board completes (unfinished() === 0 means done)
     if (this.unfinished() === 0 && !this.boardEndTime) {
       this.boardEndTime = Date.now();
-      // Free ImageData cache memory now that computation is complete
-      this.clearImageDataCache();
     }
 
     // Propagate updates to child view
@@ -1482,8 +1610,7 @@ class View {
   }
 
   draw(ctx, colorview = null, unknownColor = 'transparent') {
-    // The cached copy of the canvas has the old colors
-    this.clearImageDataCache();
+    this.forgetNewPixels();
     if (colorview === null) {
       colorview = this;
     }
@@ -1695,76 +1822,45 @@ class View {
     }
   }
 
-  drawchange(ctx, change) {
-    if (change.nn.length) {
-      // Draw diverged pixels - nn contains plain indices
-      ctx.fillStyle = this.makecolor(change.iter);
-      for (let m of change.nn) {
-        if (this.fractions) ctx.fillStyle = `rgb(${this.escapedColor(m).slice(0, 3)})`;
-        const x = m % this.config.dimsWidth;
-        const y = (m - x) / this.config.dimsWidth;
-        ctx.fillRect(x, y, 1, 1);
-      }
-    }
-    if (change.vv.length) {
-      // Draw converged pixels - vv contains plain indices
-      ctx.fillStyle = this.makecolor(-change.iter);
-      for (let v of change.vv) {
-        const x = v % this.config.dimsWidth;
-        const y = (v - x) / this.config.dimsWidth;
-        ctx.fillRect(x, y, 1, 1);
-      }
-    }
-  }
-
-  // Fast ImageData-based drawing for large changeList updates
-  // Uses cached ImageData to avoid getImageData readback
-  drawchangesFast(ctx, changeList, keepAlive = true) {
+  // Draw pixels that became known, on top of what the canvas shows
+  drawchanges(ctx, changeList) {
     const { dimsWidth, dimsHeight } = this.config;
-    // Create or get cached ImageData
-    if (!this.imageDataCache) {
-      // Always initialize from canvas to capture any pixels drawn via the slow path
-      // (e.g. small updates that occurred before the first large update).
-      // This incurs a one-time readback cost but prevents data loss.
-      this.imageDataCache = ctx.getImageData(0, 0, dimsWidth, dimsHeight);
+    if (!this.newPixels) {
+      const canvas = document.createElement('canvas');
+      canvas.width = dimsWidth;
+      canvas.height = dimsHeight;
+      const context = canvas.getContext('2d');
+      const image = context.createImageData(dimsWidth, dimsHeight);
+      this.newPixels = { canvas, context, image, colors: new Uint32Array(image.data.buffer) };
     }
-    if (keepAlive) {
-      this.largeUpdateLastPainted = performance.now();
-    }
-    const data = this.imageDataCache.data;
-
-    for (const change of changeList) {
-      // Draw diverged pixels
-      if (change.nn?.length) {
-        let rgba = this.escapedColor(change.nn[0]);  // The same for all, unless smooth
-        for (const index of change.nn) {
-          if (this.fractions) rgba = this.escapedColor(index);
-          const offset = index * 4;
-          data[offset] = rgba[0];
-          data[offset + 1] = rgba[1];
-          data[offset + 2] = rgba[2];
-          data[offset + 3] = rgba[3];
-        }
+    const { canvas, context, image, colors } = this.newPixels;
+    const pack = ([r, g, b]) => (0xff000000 | b << 16 | g << 8 | r) >>> 0;
+    const black = pack([0, 0, 0]);
+    let first = dimsWidth * dimsHeight, last = -1;
+    for (const { nn, vv } of changeList) {
+      let color = nn.length && pack(this.escapedColor(nn[0]));  // The same for all, unless smooth
+      for (const index of nn) {
+        if (this.fractions) color = pack(this.escapedColor(index));
+        colors[index] = color;
+        if (index < first) first = index;
+        if (index > last) last = index;
       }
-
-      // Draw converged pixels (black)
-      if (change.vv?.length) {
-        for (const v of change.vv) {
-          const offset = v * 4;
-          data[offset] = 0;
-          data[offset + 1] = 0;
-          data[offset + 2] = 0;
-          data[offset + 3] = 255;
-        }
+      for (const index of vv) {
+        colors[index] = black;
+        if (index < first) first = index;
+        if (index > last) last = index;
       }
     }
-
-    ctx.putImageData(this.imageDataCache, 0, 0);
+    if (last < 0) return;
+    const top = Math.floor(first / dimsWidth);
+    const height = Math.floor(last / dimsWidth) + 1 - top;
+    context.putImageData(image, 0, 0, 0, top, dimsWidth, height);
+    ctx.drawImage(canvas, 0, top, dimsWidth, height, 0, top, dimsWidth, height);
   }
 
-  // Clear the image data cache to free memory
-  clearImageDataCache() {
-    this.imageDataCache = null;
+  // The copy has colors of the present palette, and takes memory
+  forgetNewPixels() {
+    this.newPixels = null;
   }
 
   makecolor(i, histogram = null, scale = null, unknownColor = 'transparent') {
@@ -2187,49 +2283,34 @@ class Grid {
           console.log(`[timing] First paint: ${totalPx} px at ${performance.now().toFixed(0)}ms`);
         }
       }
-      const ctx = canvas.getContext('2d');
-      const view = this.views[k];
-      let redrewComposite = false;
-      if (view && view.parentView && !view.parentFadeComplete) {
-        const computedFrac = 1 - (view.un / view.config.dimsArea);
-        if (computedFrac >= 0.95) {
-          view.parentFadeComplete = true;
-          view.drawComposite(ctx);
-          // Clear any stale ImageData cache after re-compositing
-          view.clearImageDataCache();
-          redrewComposite = true;
-        }
-      }
-      if (!redrewComposite) {
-        // Count total pixels in update
-        let totalPixels = 0;
-        for (const change of data.changeList) {
-          totalPixels += (change.nn?.length || 0) + (change.vv?.length || 0);
-        }
-
-        // Use fast ImageData path for large updates (>100k pixels)
-        // Cache must be used from first batch or not at all (late creation would lose earlier pixels)
-        const largeUpdate = totalPixels > 100000;
-        const cacheIsActive = !!(view.imageDataCache && (performance.now() - view.largeUpdateLastPainted <= 500));
-        const canUseCache = (largeUpdate || cacheIsActive) && !view.imageDataCacheSkipped;
-
-        if (canUseCache) {
-          view.drawchangesFast(ctx, data.changeList, largeUpdate);
-        } else {
-          // Abandon cache if it exists, and mark as skipped so we don't try to
-          // Abandon cache if it exists, and mark as skipped so we don't try to
-          // recreate it later (which would wipe the canvas for root views).
-          if (view.imageDataCache && performance.now() - view.largeUpdateLastPainted > 500) {
-            view.clearImageDataCache();
-            view.imageDataCacheSkipped = true;
-          }
-
-          for (let change of data.changeList) {
-            view.drawchange(ctx, change);
-          }
-        }
-      }
+      this.views[k].reveal.add(data.changeList);
     }
+  }
+
+  // Draw some of the pixels that are known. more tells whether others wait to be drawn.
+  drawRevealed(view, changeList, more) {
+    const canvas = this.canvas(this.views.indexOf(view));
+    if (!canvas) return;  // The view was closed
+    const ctx = canvas.getContext('2d');
+    view.drawchanges(ctx, changeList);
+    if (more) return;
+    // When nearly all is known, let the parent show through only in the gaps
+    if (view.parentView && !view.parentFadeComplete && view.un <= 0.05 * view.config.dimsArea) {
+      view.parentFadeComplete = true;
+      view.draw(ctx);
+    }
+    if (view.boardEndTime) view.forgetNewPixels();
+  }
+
+  // Show again how all views filled in
+  replay() {
+    this.views.forEach((view, k) => {
+      if (!view || this.hiddencanvas(k)) return;
+      this.canvas(k).getContext('2d').clearRect(0, 0, view.config.dimsWidth, view.config.dimsHeight);
+      view.forgetNewPixels();
+      view.parentFadeComplete = false;  // Show the parent in the gaps again at the end
+      view.reveal.restart();
+    });
   }
 
   // Draw inherited pixels in pink/magenta for debugging (when debug=inherit)
@@ -3449,6 +3530,10 @@ class URLHandler {
         }
       },
       {
+        name: 'reveal',
+        parse: (val, configUpdates) => { configUpdates.revealMs = Math.max(0, parseInt(val) || 0); }
+      },
+      {
         name: 'smooth',
         parse: (val, configUpdates) => { configUpdates.smooth = val !== '0'; }
       },
@@ -3624,6 +3709,7 @@ class URLHandler {
         (this.config.theme !== 'warm'
             ? `&theme=${this.config.theme}` : '') +
         (this.config.smooth ? '&smooth=1' : '') +
+        (this.config.revealMs !== Config.REVEAL_MS ? `&reveal=${this.config.revealMs}` : '') +
         (this.config.unknowncolor !== '#000'
             ? `&unk=${encodeURIComponent(
               /^#[0-9a-fA-F]{3}$|^#[0-9a-fA-F]{6}$/.test(this.config.unknowncolor)
@@ -3830,46 +3916,10 @@ class EventHandler {
                 new ClipboardItem({ 'image/png': blob })
               ]);
               // Show toast notification
-              const toast = document.createElement('div');
-              toast.textContent = 'Image copied';
-              toast.style.cssText = `
-                position: fixed;
-                top: 20px;
-                left: 50%;
-                transform: translateX(-50%);
-                background: #1a3a5c;
-                color: #fff;
-                padding: 12px 20px;
-                border-radius: 20px;
-                font: 14px -apple-system, BlinkMacSystemFont, sans-serif;
-                z-index: 10001;
-                opacity: 1;
-                transition: opacity 0.3s ease;
-              `;
-              document.body.appendChild(toast);
-              setTimeout(() => { toast.style.opacity = '0'; }, 1500);
-              setTimeout(() => toast.remove(), 1800);
+              showToast('Image copied');
             } catch (err) {
               // Show error toast (Safari doesn't allow clipboard write)
-              const toast = document.createElement('div');
-              toast.textContent = 'Copy not available';
-              toast.style.cssText = `
-                position: fixed;
-                top: 20px;
-                left: 50%;
-                transform: translateX(-50%);
-                background: #5c3a3a;
-                color: #fff;
-                padding: 12px 20px;
-                border-radius: 20px;
-                font: 14px -apple-system, BlinkMacSystemFont, sans-serif;
-                z-index: 10001;
-                opacity: 1;
-                transition: opacity 0.3s ease;
-              `;
-              document.body.appendChild(toast);
-              setTimeout(() => { toast.style.opacity = '0'; }, 1500);
-              setTimeout(() => toast.remove(), 1800);
+              showToast('Copy not available', '#5c3a3a');
             }
           });
           menu.appendChild(copyItem);
@@ -4024,6 +4074,18 @@ class EventHandler {
           config.store.dispatch(config.store.actions.updateConfig({ smooth: !config.smooth }));
           grid.updateLayout();
         }
+      }],
+      ['p', { // Replay how the views filled in
+        condition: () => !grid.currentUpdateProcess,
+        action: () => grid.replay()
+      }],
+      ['[', { // Fill in slower, and show it
+        condition: () => !grid.currentUpdateProcess,
+        action: () => this.explorer.changeRevealTime(1)
+      }],
+      [']', { // Fill in faster, and show it
+        condition: () => !grid.currentUpdateProcess,
+        action: () => this.explorer.changeRevealTime(-1)
       }],
       ['u', { // Cycle unknown pixel color (Shift for reverse)
         action: (e) => this.explorer.cycleUnknownColor(e.shiftKey)
@@ -5746,6 +5808,18 @@ function centersWereLost(oldCenters, newCenters) {
   }
 
   return false;
+}
+
+// Show a short message at the top of the screen
+function showToast(text, background = '#1a3a5c') {
+  document.querySelector('.toast')?.remove();
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.textContent = text;
+  toast.style.background = background;
+  document.body.appendChild(toast);
+  setTimeout(() => { toast.style.opacity = '0'; }, 1500);
+  setTimeout(() => toast.remove(), 1800);
 }
 
 // Format zoom level for URL (z parameter) - compact scientific notation
@@ -17857,6 +17931,7 @@ aumentarse para crear visualizaciones más precisas</span>.
 <b>C</b> recentra todas;
 <b>T</b> cambia el tema de color;
 <b>S</b> suaviza las bandas de color;
+<b>P</b> repite cómo se llenó la imagen, <b>[</b> más lento o <b>]</b> más rápido;
 <b>U</b> resalta píxeles sin terminar;
 <b mac="&#x23CE;">Enter</b> alterna pantalla completa;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">arrastra y amplía una sola vista a pantalla completa</a>;
@@ -17936,6 +18011,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">轨道</a></b>。
 <b>C</b> 重新居中所有窗口；
 <b>T</b> 更改颜色主题；
 <b>S</b> 平滑颜色条带；
+<b>P</b> 重放图像的填充过程，<b>[</b> 更慢，<b>]</b> 更快；
 <b>U</b> 突出显示未完成的像素；
 <b mac="&#x23CE;">Enter</b> 切换全屏；
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">以全屏单一视图拖动和缩放</a>；
@@ -18015,6 +18091,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">軌道</a></b>。
 <b>C</b> 重新置中所有視窗；
 <b>T</b> 更改顏色主題；
 <b>S</b> 平滑色帶；
+<b>P</b> 重播圖像的填充過程，<b>[</b> 較慢，<b>]</b> 較快；
 <b>U</b> 突出顯示未完成的像素；
 <b mac="&#x23CE;">Enter</b> 切換全螢幕；
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">以全螢幕單一檢視拖曳和縮放</a>；
@@ -18105,6 +18182,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">المدارات<
 <b>C</b> يُعيد توسيط الكل؛
 <b>T</b> يُغيّر موضوع الألوان؛
 <b>S</b> يُنعّم تدرّج الألوان؛
+<b>P</b> يعيد عرض امتلاء الصورة، <b>[</b> أبطأ أو <b>]</b> أسرع؛
 <b>U</b> يُبرز البكسلات غير المكتملة؛
 <b mac="&#x23CE;">Enter</b> يُبدّل وضع ملء الشاشة؛
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">يسحب ويكبّر عرضًا واحدًا بملء الشاشة</a>؛
@@ -18187,6 +18265,7 @@ ditingkatkan untuk membuat tampilan yang lebih presisi</span>.
 <b>C</b> memusatkan kembali semua;
 <b>T</b> mengubah tema warna;
 <b>S</b> menghaluskan pita warna;
+<b>P</b> memutar ulang pengisian gambar, <b>[</b> lebih lambat atau <b>]</b> lebih cepat;
 <b>U</b> menyorot piksel yang belum selesai;
 <b mac="&#x23CE;">Enter</b> mengalihkan layar penuh;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">menggeser dan memperbesar satu tampilan layar penuh</a>;
@@ -18269,6 +18348,7 @@ ser aumentado para criar exibições mais precisas</span>.
 <b>C</b> recentraliza todas;
 <b>T</b> muda o tema de cores;
 <b>S</b> suaviza as faixas de cor;
+<b>P</b> repete como a imagem foi preenchida, <b>[</b> mais devagar ou <b>]</b> mais rápido;
 <b>U</b> destaca pixels inacabados;
 <b mac="&#x23CE;">Enter</b> alterna tela cheia;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">arrasta e amplia uma única vista em tela cheia</a>;
@@ -18352,6 +18432,7 @@ cela peut être augmenté pour créer des affichages plus précis</span>.
 <b>C</b> recentre toutes ;
 <b>T</b> change le thème de couleur ;
 <b>S</b> adoucit les bandes de couleur ;
+<b>P</b> rejoue le remplissage de l’image, <b>[</b> plus lentement ou <b>]</b> plus vite ;
 <b>U</b> met en évidence les pixels inachevés ;
 <b mac="&#x23CE;">Entrée</b> bascule en plein écran ;
 <b mac="&#8997;&#x23CE;">Alt-Entrée</b> <a class="exploremode">déplace et agrandit une seule vue en plein écran</a> ;
@@ -18437,6 +18518,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">軌道</a>を示�
 <b>C</b> すべてを再センタリング；
 <b>T</b> カラーテーマを変更；
 <b>S</b> 色の縞を滑らかに；
+<b>P</b> 画像が埋まる様子を再生、<b>[</b> 遅く、<b>]</b> 速く；
 <b>U</b> 未完了のピクセルをハイライト；
 <b mac="&#x23CE;">Enter</b> フルスクリーンを切り替え；
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">全画面の一つのビューをドラッグとピンチで操作</a>；
@@ -18537,6 +18619,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">орбиты</a><
 <b>C</b> перецентрирует все;
 <b>T</b> меняет цветовую тему;
 <b>S</b> сглаживает цветные полосы;
+<b>P</b> повторяет заполнение картинки, <b>[</b> медленнее или <b>]</b> быстрее;
 <b>U</b> выделяет незавершенные пиксели;
 <b mac="&#x23CE;">Enter</b> переключает полноэкранный режим;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">открывает один полноэкранный вид для перетаскивания и масштабирования</a>;
@@ -18622,6 +18705,7 @@ und dies kann erhöht werden, um präzisere Anzeigen zu erstellen</span>.
 <b>C</b> zentriert alle neu;
 <b>T</b> ändert das Farbschema;
 <b>S</b> glättet die Farbstufen;
+<b>P</b> zeigt erneut, wie sich das Bild füllt, <b>[</b> langsamer oder <b>]</b> schneller;
 <b>U</b> hebt unfertige Pixel hervor;
 <b mac="&#x23CE;">Enter</b> schaltet Vollbild um;
 <b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">öffnet eine Vollbildansicht zum Ziehen und Zoomen</a>;

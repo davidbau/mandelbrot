@@ -4,7 +4,7 @@
  */
 
 const path = require('path');
-const { TEST_TIMEOUT, setupBrowser, setupPage, navigateToApp, waitForViewReady, closeBrowser } = require('./test-utils');
+const { TEST_TIMEOUT, setupBrowser, setupPage, navigateToApp, waitForViewReady, closeBrowser, waitForDrawing } = require('./test-utils');
 
 describe('Keyboard Navigation Tests', () => {
   let browser;
@@ -76,6 +76,7 @@ describe('Keyboard Navigation Tests', () => {
       // Sample DIVERGED pixels (nn > 0) - these are colored by theme
       // Converged pixels (nn < 0) are always black regardless of theme
       const sampleDivergedPixels = async () => {
+        await waitForDrawing(page);
         return await page.evaluate(() => {
           const view = window.explorer.grid.views[0];
           const config = window.explorer.config;
@@ -121,6 +122,7 @@ describe('Keyboard Navigation Tests', () => {
 
       // Force a redraw - the theme change already calls redrawProcess.start() but we want to ensure
       // the redraw is complete before sampling pixels
+      await waitForDrawing(page);
       await page.evaluate(() => {
         window.explorer.redrawProcess.start();
       });
@@ -132,6 +134,7 @@ describe('Keyboard Navigation Tests', () => {
       }, [beforePixels[0][3], ...beforePixels[0].slice(0, 3)], { timeout: 5000 }).catch(() => {});
 
       // Sample the same pixel positions after theme change
+      await waitForDrawing(page);
       const afterPixels = await page.evaluate((positions) => {
         const canvas = window.explorer.grid.canvas(0);
         const ctx = canvas.getContext('2d');
@@ -170,6 +173,7 @@ describe('Keyboard Navigation Tests', () => {
 
     test('T key colors should survive updates from a view that is still computing', async () => {
       await waitForViewReady(page);
+      await waitForDrawing(page);
       const { before, redrawn, updated } = await page.evaluate(() => {
         const { grid, config } = window.explorer;
         const view = grid.views[0];
@@ -177,7 +181,7 @@ describe('Keyboard Navigation Tests', () => {
         const index = view.nn.findIndex(n => n > 0);
         const pixel = () => Array.from(ctx.getImageData(
           index % config.dimsWidth, Math.floor(index / config.dimsWidth), 1, 1).data).join();
-        view.drawchangesFast(ctx, []);  // An update makes a cached copy of the canvas
+        view.drawchanges(ctx, []);  // An update keeps a copy of the colors
         const before = pixel();
         // Any theme that gives this pixel another color
         for (const theme of config.colorThemes.all) {
@@ -186,7 +190,7 @@ describe('Keyboard Navigation Tests', () => {
           if (pixel() !== before) break;
         }
         const redrawn = pixel();
-        view.drawchangesFast(ctx, []);
+        view.drawchanges(ctx, []);
         return { before, redrawn, updated: pixel() };
       });
       expect(redrawn).not.toBe(before);
@@ -420,7 +424,8 @@ describe('Keyboard Navigation Tests', () => {
   test('S makes colors smooth, and pressing it again restores the bands', async () => {
     const colors = () => page.evaluate(async () => {
       const { grid } = explorer;
-      while (grid.currentUpdateProcess || !(grid.views[0]?.un === 0)) {
+      while (grid.currentUpdateProcess || !(grid.views[0]?.un === 0) ||
+             grid.views[0].reveal.frame !== null) {
         await new Promise(resolve => setTimeout(resolve, 20));
       }
       const { dimsWidth, dimsHeight } = explorer.config;
@@ -435,5 +440,41 @@ describe('Keyboard Navigation Tests', () => {
     await page.keyboard.press('s');
     expect(await colors()).toBeLessThan(1.5 * banded);
     expect(page.url()).not.toMatch(/smooth/);
+  }, TEST_TIMEOUT);
+
+  test('[ slows down the filling, and P replays it from the first iterations', async () => {
+    await page.waitForFunction(() => explorer.grid.views[0]?.un === 0 &&
+      !explorer.grid.currentUpdateProcess && explorer.grid.views[0].reveal.frame === null);
+    await waitForDrawing(page);
+    await page.evaluate(() => {
+      const { grid } = explorer, { dimsWidth, dimsHeight } = explorer.config;
+      const pixels = () => new Uint32Array(grid.canvas(0).getContext('2d')
+        .getImageData(0, 0, dimsWidth, dimsHeight).data.buffer);
+      const before = pixels();
+      const order = window.revealed = [];
+      order.unchanged = () => pixels().every((c, i) => c === before[i]);
+      const draw = grid.drawRevealed;
+      grid.drawRevealed = (view, changes, more) => {
+        draw.call(grid, view, changes, more);
+        order.push(...changes.map(change => change.iter));
+        if (order.partial === undefined) order.partial = pixels().filter(c => c === 0).length;
+      };
+    });
+    await page.keyboard.press('p');
+    await page.waitForFunction(() =>
+      window.revealed.length && explorer.grid.views[0].reveal.frame === null);
+    const result = await page.evaluate(() => {
+      const order = window.revealed;
+      return { missingAtFirst: order.partial, groups: order.length, same: order.unchanged(),
+        sorted: order.every((n, i) => !i || order[i - 1] <= n) };
+    });
+    expect(result.groups).toBeGreaterThan(1);
+    expect(result.missingAtFirst).toBeGreaterThan(0);
+    expect(result.sorted).toBe(true);
+    expect(result.same).toBe(true);
+    await page.keyboard.press('[');
+    expect(page.url()).toMatch(/reveal=500/);
+    await page.keyboard.press(']');
+    expect(page.url()).not.toMatch(/reveal/);
   }, TEST_TIMEOUT);
 }, TEST_TIMEOUT);
