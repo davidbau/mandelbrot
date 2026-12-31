@@ -5711,6 +5711,10 @@ class Board {
 
     // Initialize precomputed points from parent view (if provided)
     this.precomputed = inheritedData ? new PrecomputedPoints(inheritedData) : null;
+
+    this.flood = null;        // Created when the first pixel is found to be inside
+    this.lastQueuedIter = 1;  // Latest iteration that was reported
+    this.stillRunning = 0;    // Finished pixels that the GPU computes anyway
   }
 
   // Getter properties that derive from sizesQD (the authoritative source)
@@ -5743,20 +5747,50 @@ class Board {
   compact() {
   }
 
+  // Finish unfinished pixels that must be inside, given the ones found so far.
+  floodInterior(timeLimit) {
+    if (!this.flood || this.un <= 0) return;
+    const finished = this.flood.spread(timeLimit);
+    if (finished.length === 0) return;
+    // Report at the latest iteration, because the histogram needs them in order
+    const iter = this.lastQueuedIter;
+    for (const { index, p } of finished) {
+      this.nn[index] = -iter;
+      this.pp[index] = p;
+    }
+    this.dropPixels(finished.map(f => f.index));
+    this.addChanges({ iter, nn: [], vv: finished });
+  }
+
+  // Stop computing pixels that are finished. Boards that keep other lists extend this.
+  dropPixels(indices) {
+    this.un -= indices.length;
+    this.compact();
+  }
+
   queueChanges(changes) {
     if (changes !== null) {
-      if (!this.changeMap) this.changeMap = new Map();
-      const existing = this.changeMap.get(changes.iter);
-      if (existing) {
-        // Use loop instead of spread to avoid stack overflow with large arrays
-        for (const item of changes.nn) existing.nn.push(item);
-        for (const item of changes.vv) existing.vv.push(item);
-      } else {
-        this.changeList.push(changes);
-        this.changeMap.set(changes.iter, changes);
+      this.lastQueuedIter = Math.max(this.lastQueuedIter, changes.iter);
+      if (changes.vv.length) {
+        if (!this.flood) this.flood = new InteriorFlood(this);
+        for (const pixel of changes.vv) this.flood.addSeed(pixel);
       }
-      this.updateSize += changes.nn.length + changes.vv.length;
+      this.addChanges(changes);
     }
+  }
+
+  addChanges(changes) {
+    if (!this.changeMap) this.changeMap = new Map();
+    const existing = this.changeMap.get(changes.iter);
+    if (existing) {
+      // Use loop instead of spread to avoid stack overflow with large arrays
+      for (const item of changes.nn) existing.nn.push(item);
+      for (const item of changes.vv) existing.vv.push(item);
+    } else {
+      this.changeList.push(changes);
+      this.changeMap.set(changes.iter, changes);
+    }
+    this.updateSize += changes.nn.length + changes.vv.length;
   }
 
   static fromSerialized(serialized) {
@@ -5855,6 +5889,131 @@ class Board {
 
 // What to do when an orbit comes back near its checkpoint.
 const KEEP_CHECKPOINT = 0, MOVE_CHECKPOINT = 1, CERTIFIED = 2;
+
+// Spreads black from pixels that are proven to be inside to their neighbors.
+//
+// Within a component of the set, the attracting cycle moves continuously with c. So
+// from the cycle of one pixel, a few steps of Newton's method find the cycle of its
+// neighbor, and if that attracts then the neighbor is inside too. This is a proof like
+// any other, but takes a few trips around the cycle instead of the thousands of
+// iterations that slow pixels near the edge need to settle down.
+//
+// A cycle is stored once, for one pixel, as float64 points z_k. The cycles of the others
+// are found as differences d_k from it: d_k+1 = (z_k + d_k)^n - z_k^n + dc. As in
+// perturbation, differences keep their precision at any depth.
+class InteriorFlood {
+  static MAX_ATTEMPTS = 4;        // Per pixel, from different neighbors
+  static DOUBLE_PIXEL = 1e-13;    // Smaller pixels need a quad-double cycle...
+  static MAX_QD_PERIOD = 1000;    // ...which takes several ms for this period
+
+  constructor(board) {
+    this.board = board;
+    this.queue = [];  // Pixels known to be inside whose neighbors have not been tried
+    this.attempts = new Uint8Array(board.config.dimsArea);
+    // Pixels on the spike and inherited pixels are finished in other ways
+    const width = board.config.dimsWidth;
+    board.forEachSpikePixel((x, y) => {
+      this.attempts[y * width + x] = InteriorFlood.MAX_ATTEMPTS;
+    });
+    if (board.precomputed) {
+      for (let i = 0; i < this.attempts.length; i++) {
+        if (board.precomputed.isPrecomputed(i)) this.attempts[i] = InteriorFlood.MAX_ATTEMPTS;
+      }
+    }
+  }
+
+  // Start from a pixel that is proven to have a cycle of period p near z.
+  addSeed({ index, z, p }) {
+    this.queue.push({ index, z, p, cycle: null, dr: 0, di: 0 });
+  }
+
+  // Spread for up to timeLimit ms. Returns the newly finished pixels as { index, z, p }.
+  spread(timeLimit) {
+    const deadline = performance.now() + timeLimit;
+    const { dimsWidth, dimsHeight } = this.board.config;
+    const { nn } = this.board;
+    const finished = [];
+    let next = 0;
+    while (next < this.queue.length && performance.now() < deadline) {
+      const from = this.queue[next++];
+      const x = from.index % dimsWidth, y = Math.floor(from.index / dimsWidth);
+      for (const [nx, ny] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
+        if (nx < 0 || nx >= dimsWidth || ny < 0 || ny >= dimsHeight) continue;
+        const index = ny * dimsWidth + nx;
+        if (nn[index] !== 0 || this.attempts[index] >= InteriorFlood.MAX_ATTEMPTS) continue;
+        if (!from.cycle) from.cycle = this.findCycle(from);
+        if (!from.cycle) break;
+        this.attempts[index]++;
+        const d = this.followCycle(from.cycle, nx, ny, from.dr, from.di);
+        if (!d) continue;
+        nn[index] = -1;  // The caller sets the iteration
+        this.queue.push({ index, cycle: from.cycle, dr: d[0], di: d[1] });
+        finished.push({
+          index, z: complexAdd(from.cycle.z, d[0], d[1]), p: from.cycle.period
+        });
+      }
+    }
+    this.queue.splice(0, next);
+    return finished;
+  }
+
+  findCycle({ index, z, p }) {
+    const { board } = this;
+    const { dimsWidth, dimsHeight, exponent } = board.config;
+    const deep = board.pix < InteriorFlood.DOUBLE_PIXEL;
+    if (deep && p > InteriorFlood.MAX_QD_PERIOD) return null;
+    const convert = deep ? toQDc : (v => complexToDoubles(toQDc(v)));
+    const x = index % dimsWidth, y = Math.floor(index / dimsWidth);
+    const c = complexAdd(convert([...board.re, ...board.im]),
+      (x - dimsWidth / 2) * board.pix, (dimsHeight / 2 - y) * board.pix);
+    const found = shortestCycle(convert(z), c, p, exponent);
+    if (!found) return null;
+    const { period } = found;
+    const points = new Float64Array(period * 2);
+    for (let k = 0, w = found.z; k < period; k++) {
+      points.set(complexToDoubles(w), k * 2);
+      w = mandelbrotStep(w, c, exponent);
+    }
+    return { x, y, z: found.z, period, points };
+  }
+
+  // Newton's method for the cycle of pixel (x, y), starting at difference (dr, di) from
+  // the stored cycle. Returns the difference, or null if this finds no attracting cycle.
+  followCycle({ x: x0, y: y0, period, points }, x, y, dr, di) {
+    const { exponent } = this.board.config;
+    const cr = (x - x0) * this.board.pix, ci = (y0 - y) * this.board.pix;
+    let lastR = Infinity, lastI = Infinity;
+    for (let step = 0; step < 12; step++) {
+      let r = dr, i = di, derR = 1, derI = 0;
+      for (let k = 0; k < period * 2; k += 2) {
+        const zr = points[k], zi = points[k + 1];
+        const wr = zr + r, wi = zi + i;
+        // sum = (w^n - z^n) / (w - z), power = w^(n-1), zPower = z^j
+        let sumR = 1, sumI = 0, powerR = 1, powerI = 0, zPowerR = 1, zPowerI = 0, t;
+        for (let j = 1; j < exponent; j++) {
+          t = zPowerR * zr - zPowerI * zi; zPowerI = zPowerR * zi + zPowerI * zr; zPowerR = t;
+          t = sumR * wr - sumI * wi + zPowerR; sumI = sumR * wi + sumI * wr + zPowerI; sumR = t;
+          t = powerR * wr - powerI * wi; powerI = powerR * wi + powerI * wr; powerR = t;
+        }
+        t = exponent * (derR * powerR - derI * powerI);
+        derI = exponent * (derR * powerI + derI * powerR);
+        derR = t;
+        t = r * sumR - i * sumI + cr; i = r * sumI + i * sumR + ci; r = t;
+      }
+      // The multiplier has settled, so this is the cycle
+      if (Math.abs(derR - lastR) + Math.abs(derI - lastI) < 1e-6) {
+        return Math.hypot(derR, derI) < 1 - 1e-6 ? [dr, di] : null;
+      }
+      lastR = derR; lastI = derI;
+      const gr = 1 - derR, gi = -derI, size = gr * gr + gi * gi;
+      const er = r - dr, ei = i - di;
+      dr += (er * gr + ei * gi) / size;
+      di += (ei * gr - er * gi) / size;
+      if (!(Math.abs(dr) + Math.abs(di) < 4)) return null;
+    }
+    return null;
+  }
+}
 
 // How closely an orbit is being followed. Every real c in the spike is inside the
 // set, though most orbits there are chaotic: these need no proof, only a return.
@@ -8120,6 +8279,67 @@ class GpuBaseBoard extends Board {
     ];
   }
 
+  // Tell the GPU to stop computing these pixels.
+  dropPixels(indices) {
+    super.dropPixels(indices);
+    this.deadSinceCompaction += indices.length;
+    if (!this.stopMask) {
+      this.stopMask = new Uint32Array(Math.ceil(this.config.dimsArea / 32));
+    }
+    for (const index of indices) this.stopMask[index >> 5] |= 1 << (index & 31);
+    this.stopMaskChanged = true;
+  }
+
+  // If any pixels were dropped, mark them as finished in the pixel buffer.
+  queueStopPass(commandEncoder) {
+    if (!this.stopMaskChanged) return;
+    this.stopMaskChanged = false;
+    if (!this.stopPipeline) this.createStopPipeline();
+    this.device.queue.writeBuffer(this.buffers.stopMask, 0, this.stopMask);
+    const bindGroup = this.device.createBindGroup({
+      layout: this.stopPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.buffers.pixels } },
+        { binding: 1, resource: { buffer: this.buffers.stopMask } }
+      ]
+    });
+    const pass = commandEncoder.beginComputePass({ label: 'Stop pass' });
+    pass.setPipeline(this.stopPipeline);
+    pass.setBindGroup(0, bindGroup);
+    const side = Math.ceil(Math.sqrt(this.activeCount / 64));
+    pass.dispatchWorkgroups(side, side);
+    pass.end();
+  }
+
+  createStopPipeline() {
+    const module = this.device.createShaderModule({
+      label: 'Stop shader',
+      code: `
+        @group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+        @group(0) @binding(1) var<storage, read> stop_mask: array<u32>;
+        const STRIDE = ${this.constructor.STRIDE}u;
+
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>,
+                @builtin(num_workgroups) groups: vec3<u32>) {
+          let record = (id.y * groups.x * 64u + id.x) * STRIDE;
+          if (record >= arrayLength(&pixels)) { return; }
+          let index = pixels[record];  // orig_index
+          if ((stop_mask[index / 32u] & (1u << (index % 32u))) != 0u) {
+            pixels[record + 2u] = 2u;  // status
+          }
+        }`
+    });
+    this.stopPipeline = this.device.createComputePipeline({
+      layout: 'auto', compute: { module, entryPoint: 'main' }, label: 'Stop pipeline'
+    });
+    this.buffers.stopMask = this.device.createBuffer({
+      size: this.stopMask.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      label: 'Stop mask'
+    });
+  }
+
   queueGuardPass(commandEncoder, bufferIndex) {
     // Guard pass: try to acquire batch lock (see docs/gpu-batch-locking.md)
     // Must run before compute pass to set batch_active[bufferIndex] flag
@@ -8271,12 +8491,11 @@ class GpuBaseBoard extends Board {
         const status = pixelU32[record + 2];
         const baseIter = pixelU32[record + 3];
 
-        // Skip already processed pixels (can happen with staging overlap race)
+        // Skip pixels that are finished. The interior flood can finish a pixel while the
+        // GPU is finishing it too.
         if (this.nn[origIndex] !== 0) {
-          if (debugReadback) {
-            const same = this.nn[origIndex] === iters ? ' (SAME VALUE)' : ' (DIFFERENT VALUE)';
-            console.error(`Duplicate result for pixel ${origIndex}, existing nn=${this.nn[origIndex]}, new iters=${iters}${same}`);
-          }
+          batch.remainingPixelCount--;
+          batch.originalPixelCount--;
           dataIndex++;
           continue;
         }
@@ -8973,6 +9192,8 @@ class GpuBoard extends GpuBaseBoard {
       this.device.queue.writeBuffer(this.buffers.params, 0, paramsBuffer);
 
       const commandEncoder = this.device.createCommandEncoder({ label: 'GpuBoard compute' });
+
+      this.queueStopPass(commandEncoder);
 
       // Guard pass: try to acquire batch lock (see docs/gpu-batch-locking.md)
       this.queueGuardPass(commandEncoder, bufferIndex);
@@ -9912,6 +10133,13 @@ class GlBoard extends Board {
   }
 
   // Main entry point for scheduler - matches GpuBoard interface
+  // The shader cannot be told to stop these, so remember how many still run.
+  dropPixels(indices) {
+    super.dropPixels(indices);
+    this.stillRunning += indices.length;
+    for (const index of indices) this.reported[index] = 1;
+  }
+
   async iterate(targetIters = null) {
     // Wait for WebGL initialization
     await this.glInitPromise;
@@ -10968,6 +11196,13 @@ class GlPerturbationBaseBoard extends Board {
     const re = qdToNumber(this.re);
     const im = qdToNumber(this.im);
     console.log(`[GL] Board ${this.config.index}: ${this.constructor.name} @ c=(${re.toFixed(4)}, ${im.toFixed(4)}), dims=${this.texWidth}x${this.texHeight}, pixel=${this.pix.toExponential(3)}`);
+  }
+
+  // The shader cannot be told to stop these, so remember how many still run.
+  dropPixels(indices) {
+    super.dropPixels(indices);
+    this.stillRunning += indices.length;
+    for (const index of indices) this.reported[index] = 1;
   }
 
   async iterate(targetIters = null) {
@@ -13140,6 +13375,8 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
     const commandEncoder = this.device.createCommandEncoder({ label: 'Perturbation compute' });
 
+    this.queueStopPass(commandEncoder);
+
     // Guard pass: try to acquire batch lock (see docs/gpu-batch-locking.md)
     this.queueGuardPass(commandEncoder, bufferIndex);
 
@@ -14154,6 +14391,8 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       const commandEncoder = this.device.createCommandEncoder(
         { label: 'Adaptive perturbation compute' });
 
+      this.queueStopPass(commandEncoder);
+
       // Guard pass: try to acquire batch lock (see docs/gpu-batch-locking.md)
       this.queueGuardPass(commandEncoder, bufferIndex);
 
@@ -14440,6 +14679,9 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
 }
 
 
+// Time in ms for spreading black to neighbors after each batch (see InteriorFlood)
+const FLOOD_TIME_LIMIT = 8;
+
 // FractalWorker manages board computation on both main thread and in workers
 // Always defined on the main thread (for MockWorker to extend)
 // and instantiated in real workers via workerStart
@@ -14724,7 +14966,7 @@ class FractalWorker {
         );
       } else {
         // Calculate iterations to fill time budget, respecting board limits
-        const pixels = Math.max(board.un, 1);
+        const pixels = Math.max(board.un + board.stillRunning, 1);
         const effort = Math.max(board.effort, 1);
         const minIters = board.minBatchIters || 1;
         const maxIters = board.maxBatchIters || Infinity;
@@ -14740,6 +14982,7 @@ class FractalWorker {
         const startIter = board.it;
         const startPixels = board.un;
         await board.iterate(targetIters);
+        board.floodInterior(FLOOD_TIME_LIMIT);
         if (shouldTime) {
           const elapsedMs = performance.now() - startTime;
           const actualIters = board.it - startIter;
@@ -14767,11 +15010,12 @@ class FractalWorker {
       const timeSinceUpdate = now - board.lastTime;
       const isFocused = this.focusedBoardK == board.k;
       const hasChanges = board.updateSize > 0 || !board.unfinished();
-      // Send updates at least every 100ms, or earlier if enough pixels changed
+      // Send updates at least every 100ms, or earlier if enough pixels changed or the
+      // board is finished
       const enoughPixels = isFocused ?
         (board.updateSize >= 1429) : (board.updateSize >= 4673);
 
-      if (timeSinceUpdate >= 100 || (hasChanges && enoughPixels)) {
+      if (timeSinceUpdate >= 100 || (hasChanges && enoughPixels) || !board.unfinished()) {
         const boardEffort = board.un * board.effort;
         const remainingWork = pri.map(b => b.un * b.effort).reduce((a, b) => a + b, 0);
         const workerInfo = `${this.name}: ` + (board.unfinished() ?
@@ -15555,16 +15799,9 @@ function refineCycle(z, c, period, exponent) {
   return null;
 }
 
-// Given z near an attracting cycle of c, find how far c is from the boundary of the
-// set: every point within the returned distance of c is also inside. Returns
-// { distance, z, period } with the exact cycle, or null if there is none near z.
-//
-// The multiplier of the cycle, dz, maps the component of the set around c onto the
-// unit disk, wrapping around it exponent-1 times. So w = dz^(1/(exponent-1)) maps it
-// one-to-one, (1 - |w|^2) / |dw/dc| is the component's conformal radius seen from c,
-// and by the Koebe 1/4 theorem the boundary is at least a quarter of that away.
-// This needs the shortest period: a multiple would give too much.
-function interiorDistance(z, c, period, exponent) {
+// The attracting cycle of c near z, with its shortest period, given any multiple of
+// the period. Returns the result of goAroundCycle with the period added, or null.
+function shortestCycle(z, c, period, exponent) {
   let cycle = refineCycle(z, c, period, exponent);
   if (!cycle) return null;
   for (let factor = 2, rest = period; rest > 1; factor++) {
@@ -15579,6 +15816,21 @@ function interiorDistance(z, c, period, exponent) {
       }
     }
   }
+  return { ...cycle, period };
+}
+
+// Given z near an attracting cycle of c, find how far c is from the boundary of the
+// set: every point within the returned distance of c is also inside. Returns
+// { distance, z, period } with the exact cycle, or null if there is none near z.
+//
+// The multiplier of the cycle, dz, maps the component of the set around c onto the
+// unit disk, wrapping around it exponent-1 times. So w = dz^(1/(exponent-1)) maps it
+// one-to-one, (1 - |w|^2) / |dw/dc| is the component's conformal radius seen from c,
+// and by the Koebe 1/4 theorem the boundary is at least a quarter of that away.
+// This needs the shortest period: a multiple would give too much.
+function interiorDistance(z, c, period, exponent) {
+  const cycle = shortestCycle(z, c, period, exponent);
+  if (!cycle) return null;
   const [a, b] = cycle.dz;
   // d(dz)/dc along the cycle, which itself moves by dc / (1 - dz)
   const gap = (1 - a) * (1 - a) + b * b;
@@ -15590,7 +15842,7 @@ function interiorDistance(z, c, period, exponent) {
   const wraps = exponent - 1;
   const w = Math.pow(Math.hypot(a, b), 1 / wraps);
   const wSlope = slope * Math.pow(w, 1 - wraps) / wraps;
-  return { distance: (1 - w * w) / wSlope / 4, z: cycle.z, period };
+  return { distance: (1 - w * w) / wSlope / 4, z: cycle.z, period: cycle.period };
 }
 
 // Additional shared utility function for tracking cycles.

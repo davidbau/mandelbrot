@@ -36,20 +36,16 @@ Why bother detecting convergence? Without it, points inside the set would iterat
 
 ### The Checkpoint Method
 
-We detect cycles using checkpoints at Fibonacci iteration numbers. The idea is simple: periodically save the current `z` value, then check if later `z` values return to that checkpoint. If `z` comes back to where it was, we have found a cycle.
+We look for cycles using checkpoints at Fibonacci iteration numbers. The idea is simple: periodically save the current `z` value, then check if later `z` values return to that checkpoint. A return within ten pixels (`epsilon2`) is a candidate for a cycle.
 
 ```javascript
 // At iterations 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, ...
 if (isFibonacci(iteration)) {
   checkpoint[pixel] = z[pixel];  // Save current z
 }
-
-// Check if current z matches any recent checkpoint
-const delta = |z - checkpoint|;
-if (delta < epsilon) {
-  // Converged! Record the absolute iteration when convergence is detected.
-  // The UI later derives a displayable period via fibonacciPeriod(iteration).
-  markConverged(pixel, iteration);
+// Otherwise, see if z has come back
+if (|z - checkpoint| < epsilon2) {
+  // Perhaps a cycle. See the attraction certificate below.
 }
 ```
 
@@ -57,27 +53,23 @@ if (delta < epsilon) {
 
 Originally, powers of 2 were used for checkpoint intervals. The problem was that orbits could go undetected for too long between checkpoints, and more frequent checkpoints slowed down the GPU. Fibonacci numbers solve both problems. The intervals grow slowly enough to catch cycles quickly, yet the pattern is GPU-friendly. As a bonus, consecutive Fibonacci numbers are coprime, which avoids periodic coincidences that might otherwise prevent cycle detection.
 
-### Epsilon Thresholds
+### The Attraction Certificate
 
-Two epsilon values control detection sensitivity, and they scale with `pixelSize` to remain meaningful at any zoom level. In the current implementation, they are set per board and are not clamped:
+Coming back close to a checkpoint is not proof. Just outside the set, an orbit can linger near a cycle for thousands of iterations and then escape. If such a pixel is painted black, it is wrong, and finer views that inherit it are wrong too. So black needs a proof.
 
-```javascript
-// Base Board (CPU, GPU perturbation)
-this.epsilon  = pixelSize / 10; // Strict: confirmed convergence
-this.epsilon2 = pixelSize * 10; // Loose: probable convergence
+After the first close return, the orbit is tracked: along with `z`, we compute the first and second derivatives of the map `F` that takes the checkpoint once around the cycle. By the Newton-Kantorovich theorem, an attracting cycle exists when
 
-// QDCpuBoard (direct QD iteration needs much tighter thresholds)
-this.epsilon  = pixelSize * 1e-20;
-this.epsilon2 = pixelSize * 1e-15;
-```
+`|F'| + 4 · |F(z) - z| · |F''| / |1 - F'| < 1`
 
-The strict `epsilon` is a fraction of the pixel size to confirm the orbit has settled well within a pixel's area. The looser `epsilon2` is larger than a pixel to generously detect orbits that are merely approaching a cycle. Tighter thresholds are used for direct QD iteration to avoid false convergence at extreme zooms.
+and an attracting cycle exists only if `c` is inside the set. An orbit must pass this test twice, from two checkpoints. The test does not depend on the pixel size, so a pixel need not wait until its orbit has settled to a fraction of a pixel. `isAttracting()` in the code explains the details, including the few points exactly on the boundary that have no attracting cycle to find.
 
-When `|z - checkpoint| < epsilon2`, we note the iteration as a candidate period. When it drops below `epsilon`, we confirm convergence. This two-stage approach catches gradual, spiraling convergence earlier while avoiding false positives.
+After thousands of steps, a float32 orbit can be caught in a cycle that the true orbit never reaches. Slow black pixels from the float32 boards are therefore checked again in float64.
 
-Why two thresholds? Convergence to a cycle is gradual—the orbit spirals inward, getting closer each time. A single tight threshold would miss early detection opportunities. The loose threshold (`epsilon2`) lets us notice "this point is probably converging" and record the likely period. The strict threshold (`epsilon`) confirms it.
+The stored `pp` value is the number of iterations between the checkpoint and the return, which is the cycle length or a multiple of it.
 
-In the current implementation, the stored `pp` value is the **absolute iteration** when convergence is first detected (the `epsilon2` threshold), not the minimum cycle length. The display period is derived from that iteration using `fibonacciPeriod(pp)`, which encodes both "how many iterations it took to converge" and the checkpoint schedule.
+### Spreading Black to Neighbors
+
+Near the edge of the set, orbits settle very slowly, and those pixels used to take most of the time. But within a component of the set, the cycle moves continuously with `c`. So once one pixel is proven, a few steps of Newton's method find the cycle of the pixel next to it. If that cycle attracts, the neighbor is proven to be inside too, without iterating its orbit. `InteriorFlood` spreads black this way from every proven pixel. It works with differences from one stored cycle, as in perturbation, so it keeps its precision at any depth.
 
 ## Perturbation Theory: Breaking the Precision Barrier
 
@@ -253,7 +245,7 @@ Points can have periods of millions of iterations. With Fibonacci checkpoints, d
 
 ### Period Harmonics
 
- This is not a visual bug, as the point is still correctly identified as being inside the set and colored black. The only consequence is that the 'period' number shown in the hover details may be a multiple of the true minimum period.
+The period shown in the hover details may be a multiple of the true minimum period. The pixel is still correctly black.
 
 ### Precision Limits
 

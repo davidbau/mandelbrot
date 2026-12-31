@@ -25,8 +25,9 @@ A pixel should be black only when it is proven to be inside the set.
 
 ## Phase 2: Fast
 
-7. **Finish the interior early.** The step 2 certificate does not depend on pixel
-   size, so slow interior pixels can stop much sooner.
+7. **Finish the interior early.** From the cycle of a pixel proven to be inside,
+   Newton's method finds the cycles of its neighbors, so slow pixels near the edge
+   do not need to iterate until they settle.
 8. **Bilinear approximation.** Skip many perturbation iterations at once in the
    GPU perturbation boards.
 9. **Typed arrays.** Use typed arrays for per-pixel data and worker messages.
