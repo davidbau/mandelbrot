@@ -30,7 +30,9 @@ A pixel should be black only when it is proven to be inside the set.
    do not need to iterate until they settle.
 8. **Bilinear approximation.** Skip many perturbation iterations at once in the
    GPU perturbation boards.
-9. **Typed arrays.** Use typed arrays for per-pixel data and worker messages.
+9. **Typed arrays.** Send results from worker to page in typed arrays that move without
+   being copied. Measurement showed that nearly all of the cost was in black pixels,
+   each sent as an object, so other per-pixel arrays stay as they are.
 
 ## Phase 3: Pleasant
 

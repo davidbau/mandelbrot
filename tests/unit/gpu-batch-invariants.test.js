@@ -55,11 +55,11 @@ describe('GPU Batch Processing Invariants', () => {
             }
             window._receivedIndices.add(idx);
           }
-          for (const entry of vv) {
-            if (window._receivedIndices.has(entry.index)) {
-              window._duplicates.push({ index: entry.index, type: 'converged' });
+          for (const index of vv) {
+            if (window._receivedIndices.has(index)) {
+              window._duplicates.push({ index, type: 'converged' });
             }
-            window._receivedIndices.add(entry.index);
+            window._receivedIndices.add(index);
           }
         }
         return originalUpdate(data);

@@ -31,7 +31,7 @@ describe('Precomputed inheritance regressions', () => {
       const grid = window.explorer.grid;
       const parent = grid.views[0];
       parent.nn = new Array(grid.config.dimsArea).fill(-10);
-      parent.convergedData = new Map(parent.nn.map((_, i) => [i, { z: [0, 0], p: 2 }]));
+      parent.cycles = new Map(parent.nn.map((_, i) => [i, { z: [0, 0], p: 2 }]));
       const child = { size: parent.size, re: parent.re, im: parent.im };
       const { cIndices } = grid.computeInheritance(parent, child);
 

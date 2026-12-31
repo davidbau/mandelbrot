@@ -47,11 +47,9 @@ describe('Convergence Threading Tests', () => {
       const view = window.explorer.grid.views[0];
       const nn = Array.from(view.nn);
 
-      // Extract period data from convergedData Map
+      // Extract the periods
       const pp = new Array(nn.length).fill(0);
-      for (const [index, data] of view.convergedData) {
-        pp[index] = data.p || 0;
-      }
+      nn.forEach((n, index) => { pp[index] = view.cycles.get(index)?.p || 0; });
 
       let diverged = 0, converged = 0;
       for (const v of nn) {
