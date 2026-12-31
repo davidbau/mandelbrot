@@ -56,6 +56,7 @@ The application is composed of several collaborating classes, coordinated by the
 | `EventHandler` | Handles all user input, such as mouse clicks, drags, and keyboard shortcuts. |
 | `ZoomManager` | Manages the UI for the zoom selection box. |
 | `MovieMode` | Handles the rendering and encoding of smooth zoom animations. |
+| `ExploreMode` | One full-screen view to drag and pinch. It has its own worker and renderer, see [Explore Mode](EXPLORE-MODE.md). |
 | `Board` (in worker) | The computational engine that performs the fractal calculations for a `View`. |
 
 ### MandelbrotExplorer

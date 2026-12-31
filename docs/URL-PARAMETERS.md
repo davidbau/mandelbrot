@@ -58,6 +58,14 @@ Hides specific views by their 0-based index, separated by commas.
 ?h=1,2      # Hide views 1 and 2
 ```
 
+### `explore` - Explore Mode
+
+`explore=1` fills the window with one view that you can drag and zoom freely, at the last center in `c`. Browsers allow real full screen only after a click or a key press, so press Alt-Enter for that. See [Explore Mode](EXPLORE-MODE.md).
+
+```
+?explore=1&c=-0.7463+0.1102i&z=100
+```
+
 ## Appearance Parameters
 
 ### `a` - Aspect Ratio

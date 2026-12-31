@@ -1,0 +1,115 @@
+/**
+ * Unit tests for the camera and the colors of explore mode. They run the code from
+ * index.html in Node.
+ */
+const fs = require('fs');
+const path = require('path');
+
+const source = fs.readFileSync(path.join(__dirname, '../../index.html'), 'utf8');
+const part = pattern => source.match(pattern)[0];
+const math = source.match(/^<script id="mathCode">([\s\S]*?)<\/script>/m)[1];
+const { ExploreCamera, ExploreColors, toQDSub, qdToNumber } = new Function(`
+  ${math}
+  ${part(/^class ExploreCamera[\s\S]*?^\}/m)}
+  ${part(/^class ExploreColors[\s\S]*?^\}/m)}
+  return { ExploreCamera, ExploreColors, toQDSub, qdToNumber };`)();
+
+const difference = (a, b) => qdToNumber(toQDSub(a, b));
+
+describe('ExploreCamera', () => {
+  // Where a point of the screen is, relative to a fixed point, in quad-double
+  const place = (camera, right, origin) =>
+    difference(camera.re, origin) + right * camera.pixel;
+
+  test('zooming keeps the point under the pointer in place', () => {
+    const camera = new ExploreCamera(-0.75, 0.1, 1e-20, 1);
+    const origin = camera.re;
+    const before = place(camera, 300, origin);
+    camera.zoom(7, 300, -200);
+    expect(camera.pixel).toBeCloseTo(1e-20 / 7, 30);
+    expect(place(camera, 300, origin) / before).toBeCloseTo(1, 10);
+  });
+
+  test('panning there and back is exact far below double precision', () => {
+    const camera = new ExploreCamera(-0.75, 0.1, 1e-28, 1);
+    const { re, im } = camera;
+    for (let i = 0; i < 100; i++) camera.pan(3, -5);
+    expect(difference(camera.re, re) / 3e-26).toBeCloseTo(1, 10);
+    for (let i = 0; i < 100; i++) camera.pan(-3, 5);
+    expect(Math.abs(difference(camera.re, re))).toBeLessThan(1e-38);
+    expect(Math.abs(difference(camera.im, im))).toBeLessThan(1e-38);
+  });
+
+  test('a smooth zoom ends at the full factor, for any frame rate', () => {
+    for (const ms of [4, 16, 100]) {
+      const camera = new ExploreCamera(0, 0, 1e-3, 1);
+      camera.zoomSmoothly(8, 100, 0);
+      let frames = 0;
+      while (camera.advance(ms)) frames++;
+      expect(frames).toBeGreaterThan(1);
+      expect(camera.pixel * 8 / 1e-3).toBeCloseTo(1, 10);
+    }
+  });
+
+  test('zoom stops at both limits', () => {
+    const camera = new ExploreCamera(0, 0, 1e-29, 0.01);
+    camera.zoom(1e6, 100, 100);
+    expect(camera.pixel).toBe(ExploreCamera.MIN_PIXEL);
+    const { re } = camera;
+    camera.zoom(2, 100, 100);
+    expect(camera.re).toEqual(re);  // It does not drift at the limit
+    camera.zoom(1e-40, 0, 0);
+    expect(camera.pixel).toBe(0.01);
+  });
+
+  test('a glide slows down and stops', () => {
+    const camera = new ExploreCamera(0, 0, 1, 1);
+    camera.glide(2, 0);
+    let frames = 0;
+    while (camera.advance(16) && frames < 1000) frames++;
+    expect(frames).toBeLessThan(200);
+    expect(qdToNumber(camera.re)).toBeGreaterThan(300);
+    expect(qdToNumber(camera.im)).toBe(0);
+  });
+});
+
+describe('ExploreColors', () => {
+  const theme = (i, fraction) => [Math.round(255 * fraction), 0, 0, 255];
+  const histogram = entries => {
+    const counts = new Uint32Array(ExploreColors.COUNT);
+    for (const [i, count] of entries) counts[i] = count;
+    return counts;
+  };
+  const red = (colors, i) => colors[i * 4];
+
+  test('the first histogram applies at once', () => {
+    const colors = new ExploreColors();
+    expect(colors.advance(16, theme, 1)).toBeNull();
+    colors.setHistogram(histogram([[100, 1], [200, 3]]));
+    const table = colors.advance(16, theme, 1);
+    expect([99, 100, 199, 200].map(i => red(table, i))).toEqual([0, 64, 64, 255]);
+  });
+
+  test('later histograms change the colors gradually, and then it is quiet', () => {
+    const colors = new ExploreColors();
+    colors.setHistogram(histogram([[100, 1]]));
+    colors.advance(16, theme, 1);
+    colors.setHistogram(histogram([[300, 1]]));
+    const steps = [];
+    for (let table; (table = colors.advance(16, theme, 1)); ) steps.push(red(table, 200));
+    expect(steps.length).toBeGreaterThan(20);
+    expect(steps.every((x, i) => i === 0 || x <= steps[i - 1])).toBe(true);
+    expect(steps[0]).toBeGreaterThan(200);
+    expect(steps[steps.length - 1]).toBe(0);
+    expect(colors.advance(16, theme, 1)).toBeNull();
+  });
+
+  test('a new theme applies at once, and an all black view keeps the colors', () => {
+    const colors = new ExploreColors();
+    colors.setHistogram(histogram([[100, 1]]));
+    while (colors.advance(100, theme, 1));
+    colors.setHistogram(histogram([]));
+    expect(colors.advance(16, theme, 1)).toBeNull();
+    expect(red(colors.advance(16, () => [7, 7, 7, 255], 1), 0)).toBe(7);
+  });
+});

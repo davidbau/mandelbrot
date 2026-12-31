@@ -1,0 +1,124 @@
+/**
+ * Integration tests for explore mode: entering and leaving it, and whether its pixels
+ * are right.
+ */
+const { TEST_TIMEOUT, setupBrowser, setupPage, closeBrowser } = require('./test-utils');
+
+describe('Explore mode', () => {
+  let browser, page;
+
+  beforeAll(async () => { browser = await setupBrowser(); }, TEST_TIMEOUT);
+  afterAll(async () => { await closeBrowser(browser); }, TEST_TIMEOUT);
+  beforeEach(async () => {
+    page = await setupPage(browser, {}, TEST_TIMEOUT);
+    await page.setViewportSize({ width: 160, height: 120 });
+  }, TEST_TIMEOUT);
+  afterEach(async () => { await page.close(); }, TEST_TIMEOUT);
+
+  async function open(query) {
+    await page.goto(`file://${process.cwd()}/index.html?pixelratio=1&${query}`);
+    await page.waitForFunction(() => window.explorer?.grid?.views?.[0]);
+  }
+  const active = () => page.evaluate(() => explorer.exploreMode.active);
+  const finished = () => page.waitForFunction(() => {
+    const { progress, moving } = explorer.exploreMode;
+    return moving === false && progress?.done && progress.full;
+  }, null, { timeout: 30000 });
+  const hasWebGPU = () => page.evaluate(async () => !!(await navigator.gpu?.requestAdapter()));
+
+  test('Alt-Enter, the help link and the URL argument start it, and Escape ends it', async () => {
+    await open('c=-0.5+0i');
+    expect(await active()).toBe(false);
+    await page.keyboard.press('Alt+Enter');
+    expect(await active()).toBe(true);
+    await page.keyboard.press('Escape');
+    expect(await active()).toBe(false);
+    expect(await page.$('#explore')).toBeNull();
+
+    await page.evaluate(() => document.querySelector('.exploremode').click());
+    expect(await active()).toBe(true);
+    await page.click('#explore .closebox');
+    expect(await active()).toBe(false);
+
+    await open('explore=1&c=-0.5+0i');
+    expect(await active()).toBe(true);
+  }, TEST_TIMEOUT);
+
+  test('it says so when WebGPU is not available', async () => {
+    await page.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined });
+    });
+    await open('explore=1&lang=en');
+    expect(await page.textContent('.explore-hint')).toMatch(/needs WebGPU/);
+    await page.keyboard.press('Escape');
+    expect(await active()).toBe(false);
+  }, TEST_TIMEOUT);
+
+  // Iterates the points of the layer in the simplest way: in doubles, without a reference
+  const compareWithSimpleIteration = () => page.evaluate(() => new Promise(resolve => {
+    const mode = explorer.exploreMode;
+    mode.onlayer = ({ width, height, pixel, re, im, values }) => {
+      const result = { falseBlack: 0, unknown: 0, inside: 0, short: 0, close: 0 };
+      values.forEach((value, i) => {
+        const cr = re[0] + (i % width + 0.5 - width / 2) * pixel;
+        const ci = im[0] + (height / 2 - Math.floor(i / width) - 0.5) * pixel;
+        let r = cr, j = ci, iterations = 1;
+        while (iterations < 20000 && r * r + j * j <= 1024) {
+          [r, j] = [r * r - j * j + cr, 2 * r * j + ci];
+          iterations++;
+        }
+        const escaped = r * r + j * j > 1024;
+        if (value === 0) result.unknown++;
+        if (value < 0) result.inside++;
+        if (escaped && value < 0) result.falseBlack++;
+        // Long orbits near the boundary depend on the last bits of a float32
+        if (value > 0 && iterations < 50) {
+          const exact = iterations - Math.log2(Math.log2(Math.hypot(r, j)));
+          result.short++;
+          if (Math.abs(Math.max(exact, 0.01) - value) < 0.05) result.close++;
+        }
+      });
+      resolve(result);
+    };
+    mode.worker.postMessage({ type: 'readLayer' });
+  }));
+
+  test('pixels match simple iteration, also after dragging', async () => {
+    await open('explore=1&c=-0.7463+0.1102i&z=20');
+    if (!await hasWebGPU()) return;
+    await finished();
+    for (const drag of [null, [37, 21], [-90, 5]]) {
+      if (drag) {
+        await page.mouse.move(80, 60);
+        await page.mouse.down();
+        await page.mouse.move(80 + drag[0] / 2, 60 + drag[1] / 2);
+        await page.mouse.move(80 + drag[0], 60 + drag[1]);
+        await page.waitForTimeout(100);  // Hold still, so that it does not glide
+        await page.mouse.up();
+        await page.waitForFunction(() => explorer.exploreMode.moving);
+        await finished();
+      }
+      const result = await compareWithSimpleIteration();
+      expect(result.falseBlack).toBe(0);
+      expect(result.unknown).toBe(0);
+      expect(result.inside).toBeGreaterThan(100);
+      expect(result.short).toBeGreaterThan(1000);
+      expect(result.close / result.short).toBeGreaterThan(0.99);
+    }
+  }, TEST_TIMEOUT);
+
+  test('the wheel zooms, the URL follows, and leaving continues in the grid', async () => {
+    await open('explore=1&c=-0.7463+0.1102i&z=100');
+    if (!await hasWebGPU()) return;
+    await finished();
+    await page.mouse.move(80, 60);
+    for (let i = 0; i < 5; i++) await page.mouse.wheel(0, -200);
+    await page.waitForFunction(() => /z=7[.0-9]*e2/.test(location.search));  // 100 * e^2
+    expect(page.url()).toMatch(/explore=1/);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !explorer.grid.currentUpdateProcess &&
+      explorer.grid.views.length === 1 && explorer.grid.views[0].zoomFactor > 700);
+    await page.waitForFunction(() => explorer.grid.views[0].un === 0);
+    expect(page.url()).not.toMatch(/explore/);
+  }, TEST_TIMEOUT);
+});

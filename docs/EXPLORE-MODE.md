@@ -1,0 +1,59 @@
+# Explore Mode
+
+Explore mode fills the screen with one view that you drag and zoom freely. It is an alternative to click-to-zoom, which keeps a path of views that you can revisit, bookmark and turn into a movie.
+
+## Using It
+
+| To | Do |
+|----|----|
+| Enter | **Alt-Enter**, the link in the help text, or `?explore=1` |
+| Move | Drag, or the arrow keys |
+| Zoom | Scroll, pinch, double-click, or **I** / **O** or **+** / **-** |
+| Change colors | **T** (Shift-**T** for reverse) |
+| Leave | **Esc**, **Enter** or the × |
+
+It starts at the last visible view, and when you leave, the grid continues where you ended. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
+
+It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have them. It stops zooming in when a pixel is 1e-30 wide, because differences between pixels are kept as float32. The regular views go much deeper.
+
+## Structure
+
+- **`ExploreMode`** (page): elements, input, the URL, and messages to the worker.
+- **`ExploreCamera`** (page): the visible region. The center is in quad-double precision.
+- **`ExploreColors`** (page): turns a histogram into a table of colors.
+- **`ExploreRenderer`** (worker): computes layers with WebGPU and draws them on the canvas.
+
+The renderer has a worker of its own, so a deep reference orbit never delays the mouse. The page tells it where the camera is, once per frame.
+
+## Layers
+
+A *layer* is one computed picture: a smooth iteration count for each pixel, and where it is in the complex plane. There are four, and each frame draws the three that suit the camera best, moved and scaled to where the camera is now.
+
+- **While the camera moves**, the renderer computes coarse layers, one after the other, for where the camera will be in 100 ms. They get finer while the GPU keeps up.
+- **When it rests**, it computes a layer with every pixel. The camera moves by less than a pixel so that this layer lines up with the previous full one. After a drag, the pixels that both have are copied, and only the new edges are computed.
+
+Copying happens only between pixels at the *same point c*. Nothing is guessed from neighbors or from other zoom levels.
+
+Pixels that no layer knows yet are drawn black, with one exception. A coarse layer is given up when a few pixels are left, which would look like black specks in bright regions. They get the color of the number of iterations they did, until a full layer has followed them further.
+
+## Computing a Pixel
+
+The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a quad-double reference orbit, rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points, so inside tiny deep copies of the set, black pixels may never be proven. Those are followed for a million iterations. And short cycles are found by not skipping for 64 iterations after each checkpoint.
+
+The GPU gets one batch at a time. `BatchSizer` aims for 8 ms while the camera moves and 30 ms at rest.
+
+## Colors Without Bands
+
+A pixel is followed until |z| > 32, and then gets the fractional iteration at which |z| passed 2:
+
+```
+count = iterations - log(log2 |z|) / log(exponent)
+```
+
+The themes are the same as elsewhere, and accept fractional counts. They also need the fraction of pixels that escaped earlier, which depends on what is visible:
+
+1. The GPU counts the visible pixels per color, for a table of 4096 colors on a logarithmic scale of iterations.
+2. The page turns the counts into fractions, and moves the current fractions toward them over about a quarter of a second.
+3. It evaluates the theme for each color, and sends the table to the GPU.
+
+So the colors flow as the visible region changes. This costs about 2.5 ms per frame on the page while colors change, and nothing after that.

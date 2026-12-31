@@ -46,6 +46,7 @@ infinite number of iterations to render crisp fractals over time.
 - [Computation](docs/COMPUTATION.md) - Workers, GPU acceleration, scheduling
 - [GPU Shaders](docs/GPU-SHADERS.md) - In-depth explanation of the WebGPU shader implementation
 - [Colors](docs/COLORS.md) - Histogram-based coloring, HCL color space
+- [Explore Mode](docs/EXPLORE-MODE.md) - Full-screen drag and pinch, smooth colors
 - [Movies](docs/MOVIES.md) - Smooth zoom animations, video encoding
 - [URL Parameters](docs/URL-PARAMETERS.md) - Full list of URL options
 - [Development](docs/DEVELOPMENT.md) - Build setup, testing, contributing

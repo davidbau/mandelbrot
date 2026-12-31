@@ -33,7 +33,8 @@ URL options: ?grid=3           to select 3-column view,
             &board=gpuz        force algorithm (cpu/gpu/gpuz/ddz/qdz/
                                adaptive/qdcpu),
            &inherit=0          disable parent-to-child inheritance,
-             &debug=w,s        debug flags (w,s,n,t,b,r,inherit,nogpu,nogl).
+             &debug=w,s        debug flags (w,s,n,t,b,r,inherit,nogpu,nogl),
+          &explore=1           fill the window with one view to drag and pinch.
 
 Implementation notes.  To minimize computation, the code identifies both
 points that diverge and points that converge.  It uses a method that can
@@ -117,6 +118,23 @@ body.starting div#b_0:after { display: flex; position: absolute;
 :fullscreen .zoomnum { bottom: 0; }
 :fullscreen #moviestatus { bottom: 0; }
 :fullscreen div a div.status { top: auto; bottom: 100%; }
+/* Explore mode */
+#explore { position: fixed; inset: 0; z-index: 1000; background: black; overflow: hidden; }
+#explore canvas { width: 100%; height: 100%; display: block; cursor: grab;
+  touch-action: none; }
+#explore canvas:active { cursor: grabbing; }
+#explore .explore-hint { position: absolute; left: 50%; bottom: 30px; max-width: 90%;
+  transform: translateX(-50%); padding: 8px 16px; border-radius: 18px;
+  background: rgba(0, 0, 0, 0.6); color: white; pointer-events: none;
+  transition: opacity 0.5s; animation: explore-hint 1s 6s forwards; }
+#explore .explore-hint.explore-hidden { opacity: 0; }
+#explore .explore-hint.explore-failed { animation: none; opacity: 1; bottom: 50%; }
+@keyframes explore-hint { to { opacity: 0; } }
+#explore .explore-zoom { position: absolute; right: 12px; bottom: 8px; color: yellow;
+  text-shadow: 0 0 3px black; pointer-events: none; }
+#explore .closebox { right: 10px; top: 4px; color: white; text-shadow: 0 0 3px black;
+  opacity: 0.6; }
+#explore .closebox:hover { opacity: 1; }
 </style>
 </head>
 <body class="starting">
@@ -201,6 +219,7 @@ increased to create more precise displays</span>.
 <b>T</b> changes color theme;
 <b>U</b> highlights unfinished pixels;
 <b mac="Return">Enter</b> toggles full-screen;
+<b mac="&#8997;Return">Alt-Enter</b> <a class="exploremode">drags and zooms one full-screen view</a>;
 <b>X</b> increases and <b>Z</b> decreases the <em>z</em> exponent;
 <b>F</b> increases and <b>D</b> decreases the pixel ratio;
 <b>A</b> toggles aspect ratio;
@@ -286,6 +305,7 @@ href="#github-icon"/></svg></a></p>
 // - URLHandler: Browser URL synchronization for bookmarking/sharing
 // - Scheduler: Worker thread pool management and load balancing
 // - MovieMode: Smooth zoom video recording and MP4 generation
+// - ExploreMode: One full-screen view to drag and pinch, drawn by ExploreRenderer
 // - OrbitComputer: Hover-to-show orbit visualization
 // - RedrawProcess: Progressive rendering coordination
 // - ReferenceOrbitThreading: Deep zoom perturbation helper
@@ -305,6 +325,7 @@ class MandelbrotExplorer {
     this.urlHandler = new URLHandler(this.config, this.grid, this.store);
     this.eventHandler = new EventHandler(this);
     this.movieMode = new MovieMode(this);
+    this.exploreMode = new ExploreMode(this);
     this.orbitComputer = new OrbitComputer(this);
     this.redrawProcess = new RedrawProcess(this);
     this.movieContainer = document.getElementById('movie');
@@ -390,6 +411,7 @@ class MandelbrotExplorer {
     this.grid.setupFullscreenButtonHover();
     this.eventHandler.setup();
     this.grid.updateHiddenViews(); // Initial update of hidden boards
+    if (this.config.startExploring) this.exploreMode.start();
   }
 
   checkAllViewsComplete() {
@@ -448,6 +470,12 @@ class MandelbrotExplorer {
   }
 
   onFullscreenChange() {
+    if (this.exploreMode.active) {
+      this.exploreMode.onfullscreenchange();
+      // Continue only if this also ended fullscreen for the grid
+      if (document.fullscreenElement || this.preFullscreenGridcols === undefined) return;
+    }
+
     // Update state
     if (this.store) {
       this.store.dispatch(
@@ -534,6 +562,7 @@ class MandelbrotExplorer {
         // Skip initSizes in updateLayout since we already called it
         this.grid.updateLayout(state, true);
         this.urlHandler.updateurl();
+        this.preFullscreenGridcols = undefined;
       }
     }
   }
@@ -557,6 +586,13 @@ class MandelbrotExplorer {
         }
         return true;
       });
+    }
+    for (let el of document.querySelectorAll('.exploremode')) {
+      el.href = '#explore';
+      el.onclick = () => {
+        this.exploreMode.start();
+        return false;
+      };
     }
     // Set up fullscreen button
     const fullscreenButton = document.getElementById('fullscreen-button');
@@ -3259,6 +3295,10 @@ class URLHandler {
 
   updateurl() {
     if (!history.replaceState) return;
+    if (explorer.exploreMode.active) {
+      explorer.exploreMode.updateUrl();
+      return;
+    }
 
     // NEVER push history during popstate processing - this would destroy forward history
     if (this.processingPopState) {
@@ -3382,6 +3422,10 @@ class URLHandler {
         parse: (val, configUpdates) => {
           configUpdates.pixelRatio = Math.max(1, parseInt(val));
         }
+      },
+      {
+        name: 'explore',
+        parse: (val) => { this.config.startExploring = val !== '0'; }
       },
       {
         name: 'theme',
@@ -4007,10 +4051,14 @@ class EventHandler {
         condition: () => grid.views.length > 1,
         action: () => movieMode.toggle()
       }],
-      ['enter', { // Toggle fullscreen
+      ['enter', { // Toggle fullscreen (Alt for explore mode)
         action: (e) => {
           e.preventDefault();
-          this.explorer.toggleFullscreen();
+          if (e.altKey) {
+            this.explorer.exploreMode.start();
+          } else {
+            this.explorer.toggleFullscreen();
+          }
         }
       }],
       ['escape', { // Exit fullscreen
@@ -4021,6 +4069,10 @@ class EventHandler {
   }
 
   onkeydown(e) {
+    if (this.explorer.exploreMode.active) {
+      this.explorer.exploreMode.onkeydown(e);
+      return;
+    }
     const key = e.key.toLowerCase();
 
     // Movie mode intercepts most keys
@@ -4639,6 +4691,437 @@ class MovieMode {
   }
 }
 
+// =============================================================================
+// EXPLORE MODE: THE PAGE
+// =============================================================================
+//
+// An alternative to click-to-zoom: one view fills the screen, to drag and to zoom with the
+// wheel or by pinching. Enter it with Alt-Enter, the link in the help text, or ?explore=1.
+//
+// ExploreMode handles input and shows the result. ExploreCamera is where we look, and
+// ExploreColors adapts the colors to what is visible. The computation and the drawing
+// happen in a separate worker (see ExploreRenderer).
+
+// The visible region: its center in quad-double, and the size of a pixel. Points on the
+// screen are given as pixels to the right of the center, and above it.
+class ExploreCamera {
+  static MIN_PIXEL = 1e-30;   // Smaller differences between pixels do not fit in a float32
+  static ZOOM_MS = 70;        // Time in which most of a zoom step happens
+  static GLIDE_MS = 250;      // Time in which most of the glide after a drag happens
+
+  constructor(re, im, pixel, maxPixel) {
+    this.re = toQD(re);
+    this.im = toQD(im);
+    this.pixel = Math.max(ExploreCamera.MIN_PIXEL, pixel);
+    this.maxPixel = maxPixel;
+    this.stop();
+  }
+
+  stop() {
+    this.zoomLeft = 0;        // Logarithm of the zoom factor still to do
+    this.zoomPoint = [0, 0];
+    this.velocity = [0, 0];   // Of the glide, in pixels per ms
+  }
+
+  pan(right, up) {
+    this.re = toQDAdd(this.re, right * this.pixel);
+    this.im = toQDAdd(this.im, up * this.pixel);
+  }
+
+  // Zoom in by a factor, while the given point stays where it is on the screen.
+  zoom(factor, right, up) {
+    const pixel = Math.min(this.maxPixel, Math.max(ExploreCamera.MIN_PIXEL, this.pixel / factor));
+    const change = this.pixel - pixel;
+    this.re = toQDAdd(this.re, right * change);
+    this.im = toQDAdd(this.im, up * change);
+    this.pixel = pixel;
+  }
+
+  zoomSmoothly(factor, right, up) {
+    this.zoomLeft += Math.log(factor);
+    this.zoomPoint = [right, up];
+  }
+
+  glide(right, up) { this.velocity = [right, up]; }
+
+  // Where the camera will be soon, for a layer that should still fit when it is ready.
+  // When zooming in, what is visible now is needed longest. velocity is in pixels per ms.
+  ahead(ms, [right, up]) {
+    const camera = new ExploreCamera(this.re, this.im, this.pixel, this.maxPixel);
+    if (this.zoomLeft < 0) camera.zoom(Math.exp(this.zoomLeft), ...this.zoomPoint);
+    camera.pan(right * ms * this.pixel / camera.pixel, up * ms * this.pixel / camera.pixel);
+    return camera.position();
+  }
+
+  position() { return { re: this.re, im: this.im, pixel: this.pixel }; }
+
+  // Continue zooming and gliding. Returns whether the camera moved.
+  advance(ms) {
+    const [right, up] = this.velocity;
+    if (!this.zoomLeft && !right && !up) return false;
+    if (this.zoomLeft) {
+      const last = Math.abs(this.zoomLeft) < 0.001;
+      const part = last ? this.zoomLeft :
+        this.zoomLeft * (1 - Math.exp(-ms / ExploreCamera.ZOOM_MS));
+      this.zoom(Math.exp(part), ...this.zoomPoint);
+      this.zoomLeft -= part;
+    }
+    if (right || up) {
+      this.pan(right * ms, up * ms);
+      const slower = Math.exp(-ms / ExploreCamera.GLIDE_MS);
+      this.velocity = Math.hypot(right, up) * slower < 0.02 ?
+        [0, 0] : [right * slower, up * slower];
+    }
+    return true;
+  }
+}
+
+// Turns the smooth iteration counts on the screen into colors of the current theme.
+//
+// Like the other views, a theme gets the iteration count, and the fraction of pixels that
+// escaped before it. That fraction depends on what is visible, so it changes when the
+// camera moves. Here it changes gradually, so that colors flow instead of jumping.
+class ExploreColors {
+  static COUNT = 4096;        // Colors in the table. The renderer blends between them
+  static OCTAVES = 21;        // The table covers log2(1 + iterations) from 0 to this
+  static EASE_MS = 250;
+
+  constructor() {
+    this.fractions = null;    // Per color, the fraction of escaped pixels up to it
+    this.target = null;       // What fractions should become
+    this.theme = null;
+    this.size = null;
+  }
+
+  // counts is the number of visible pixels per color
+  setHistogram(counts) {
+    const total = counts.reduce((a, b) => a + b, 0);
+    if (total === 0) return;  // Only black. Keep the colors for when others appear
+    let sum = 0;
+    this.target = Float64Array.from(counts, count => (sum += count) / total);
+    this.fractions ??= this.target.slice();
+    this.settled = false;
+  }
+
+  // Returns a table of RGBA colors, or null if they did not change.
+  advance(ms, theme, size) {
+    if (!this.target) return null;
+    const sameSize = Math.abs(size / this.size - 1) < 0.02;
+    if (this.settled && theme === this.theme && sameSize) return null;
+    const { fractions, target } = this;
+    const part = 1 - Math.exp(-ms / ExploreColors.EASE_MS);
+    let largest = 0;
+    for (let i = 0; i < fractions.length; i++) {
+      const change = target[i] - fractions[i];
+      fractions[i] += change * part;
+      largest = Math.max(largest, Math.abs(change));
+    }
+    this.settled = largest < 0.002;
+    this.theme = theme;
+    this.size = size;
+
+    const colors = new Uint8Array(ExploreColors.COUNT * 4);
+    for (let i = 0; i < ExploreColors.COUNT; i++) {
+      const iterations = 2 ** (i * ExploreColors.OCTAVES / ExploreColors.COUNT) - 1;
+      colors.set(theme(iterations, fractions[i], fractions[i], 1, size), i * 4);
+    }
+    return colors;
+  }
+}
+
+class ExploreMode {
+  static REST_MS = 120;       // The camera rests when it has not moved for this long
+  static AHEAD_MS = 100;      // Compute for where the camera will be after this time
+  static WHEEL_SPEED = 0.002; // Logarithm of the zoom factor per pixel of wheel movement
+  static PINCH_SPEED = 0.01;  // The same for a pinch on a trackpad
+
+  constructor(explorer) {
+    this.explorer = explorer;
+    this.config = explorer.config;
+    this.active = false;
+  }
+
+  // Start from the region of the last visible view.
+  start() {
+    if (this.active) return;
+    this.active = true;
+    const { grid } = this.explorer;
+    const visible = grid.views.filter((view, k) => view && !grid.hiddencanvas(k));
+    this.region = visible[visible.length - 1].sizesQD;
+    this.moved = false;
+    this.wasFullscreen = !!document.fullscreenElement;
+    this.pointers = new Map();
+    this.colors = new ExploreColors();
+    this.createElements();
+    this.startWorker();
+    grid.scheduler.pauseComputation(true);
+    if (!document.fullscreenElement) {
+      // This needs a click or a key press. After ?explore=1 the view just fills the window.
+      this.element.requestFullscreen?.().catch(() => {});
+    }
+    this.frameTime = performance.now();
+    requestAnimationFrame(() => this.frame());
+  }
+
+  stop() {
+    if (!this.active) return;
+    this.active = false;
+    this.worker.terminate();
+    this.resizeObserver.disconnect();
+    this.element.remove();
+    clearTimeout(this.urlTimer);
+    if (document.fullscreenElement === this.element) document.exitFullscreen();
+    const { grid, urlHandler } = this.explorer;
+    grid.scheduler.pauseComputation(false);
+    urlHandler.updateurl();
+    // Continue at the same place. The back button returns to the previous views.
+    if (this.moved) grid.updateLayout({ hidden: [], sizes: [this.currentRegion()] });
+  }
+
+  createElements() {
+    this.element = document.createElement('div');
+    this.element.id = 'explore';
+    this.element.innerHTML = `<canvas></canvas><div class="explore-hint"></div>
+      <div class="explore-zoom"></div><div class="closebox"></div>`;
+    document.body.append(this.element);
+    this.canvas = this.element.querySelector('canvas');
+    this.hint = this.element.querySelector('.explore-hint');
+    this.zoomLabel = this.element.querySelector('.explore-zoom');
+    this.hint.textContent = MSG.explore_hint;
+    this.element.querySelector('.closebox').onclick = () => this.stop();
+
+    this.canvas.onpointerdown = e => this.onpointerdown(e);
+    this.canvas.onpointermove = e => this.onpointermove(e);
+    this.canvas.onpointerup = this.canvas.onpointercancel = e => this.onpointerup(e);
+    this.canvas.ondblclick = e => this.camera?.zoomSmoothly(4, ...this.point(e));
+    this.canvas.addEventListener('wheel', e => this.onwheel(e), { passive: false });
+    // Safari reports a pinch on a trackpad this way. A pinch on a touch screen also has
+    // pointers, which are handled above.
+    this.canvas.addEventListener('gesturestart', e => {
+      e.preventDefault();
+      this.gestureScale = 1;
+    });
+    this.canvas.addEventListener('gesturechange', e => {
+      e.preventDefault();
+      if (this.pointers.size > 0) return;
+      this.camera?.zoom(e.scale / this.gestureScale, ...this.point(e));
+      this.gestureScale = e.scale;
+      this.moved = this.cameraChanged = true;
+    });
+    this.resizeObserver = new ResizeObserver(() => this.resize());
+  }
+
+  startWorker() {
+    const code = this.explorer.grid.scheduler.assembleWorkerCode('exploreWorkerCode');
+    const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+    this.worker = new Worker(url, { name: 'Explore' });
+    URL.revokeObjectURL(url);
+    this.worker.onmessage = ({ data }) => this.onmessage(data);
+    this.worker.onerror = e => this.fail(e.message);
+    if (!navigator.gpu || !this.canvas.transferControlToOffscreen) {
+      this.fail('WebGPU is not available');
+      return;
+    }
+    const canvas = this.canvas.transferControlToOffscreen();
+    this.worker.postMessage(
+      { type: 'start', canvas, exponent: this.config.exponent }, [canvas]);
+  }
+
+  onmessage(data) {
+    switch (data.type) {
+      case 'ready':
+        this.maxPixels = data.maxPixels;
+        this.resizeObserver.observe(this.element);
+        break;
+      case 'histogram': this.colors.setHistogram(data.counts); break;
+      case 'progress': this.progress = data; break;
+      case 'layer': this.onlayer?.(data.layer); break;
+      case 'failed': this.fail(data.message); break;
+    }
+  }
+
+  fail(message) {
+    console.warn(`Explore mode: ${message}`);
+    this.hint.textContent = MSG.explore_failed;
+    this.hint.className = 'explore-hint explore-failed';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Size and position
+
+  resize() {
+    const { clientWidth, clientHeight } = this.element;
+    if (!clientWidth || !clientHeight) return;
+    if (this.camera) this.region = this.currentRegion();
+    // More pixels than the screen has make smoother edges, if there is room for them
+    this.ratio = Math.min(Math.max(devicePixelRatio, this.config.pixelRatio),
+      Math.sqrt(this.maxPixels / (clientWidth * clientHeight)));
+    this.width = Math.floor(clientWidth * this.ratio);
+    this.height = Math.floor(clientHeight * this.ratio);
+    this.worker.postMessage({ type: 'resize', width: this.width, height: this.height });
+    const [size, re, im] = this.region;
+    this.camera = new ExploreCamera(
+      re, im, this.pixelFor(size), 4 * this.pixelFor(this.config.firstsize));
+    this.cameraChanged = true;
+  }
+
+  // A view of the grid fits inside the screen. Its size is its width.
+  pixelFor(size) {
+    return Math.max(size / this.width, size / this.config.aspectRatio / this.height);
+  }
+
+  // The largest view of the grid that fits inside the screen, as [size, re, im]
+  currentRegion() {
+    if (!this.moved) return this.region;
+    const { re, im, pixel } = this.camera;
+    return [Math.min(this.width, this.height * this.config.aspectRatio) * pixel, re, im];
+  }
+
+  frame() {
+    if (!this.active) return;
+    requestAnimationFrame(() => this.frame());
+    const now = performance.now();
+    const ms = Math.min(100, now - this.frameTime);
+    this.frameTime = now;
+    const { camera } = this;
+    if (!camera) return;
+
+    const animated = camera.advance(ms);
+    if (animated) this.moved = true;
+    if (animated || this.cameraChanged) {
+      this.cameraChanged = false;
+      this.moveTime = now;
+      this.sendCamera(true);
+    } else if (this.moving && now - this.moveTime > ExploreMode.REST_MS) {
+      this.sendCamera(false);
+      this.updateUrl();
+    }
+    const theme = this.config.colorThemesRGBA[this.config.theme];
+    const colors = this.colors.advance(ms, theme, this.currentRegion()[0]);
+    if (colors) this.worker.postMessage({ type: 'colors', colors }, [colors.buffer]);
+  }
+
+  sendCamera(moving) {
+    const velocity = this.pointers.size > 0 ? this.drag.velocity : this.camera.velocity;
+    const ahead = moving ? this.camera.ahead(ExploreMode.AHEAD_MS, velocity) : null;
+    this.moving = moving;
+    this.worker.postMessage({ type: 'camera', camera: this.camera.position(), ahead });
+    this.zoomLabel.textContent = formatScale(this.config.firstsize / this.currentRegion()[0]);
+  }
+
+  // Browsers limit how often the URL may change
+  updateUrl() {
+    clearTimeout(this.urlTimer);
+    this.urlTimer = setTimeout(() => {
+      if (this.moved) history.replaceState(null, '', this.url());
+    }, 500);
+  }
+
+  url() {
+    const [size, re, im] = this.currentRegion();
+    const digits = Math.max(0, 3 - Math.floor(Math.log10(size)));
+    const [r, i] = [re, im].map(x => qdToDecimalString(toQD(x), digits));
+    const url = new URL(window.location);
+    url.searchParams.delete('h');
+    url.searchParams.delete('s');
+    url.searchParams.set('explore', '1');
+    url.searchParams.set('theme', this.config.theme);
+    url.searchParams.set('z', formatZoom(this.config.firstsize / size));
+    url.searchParams.set('c', `${r}${i.startsWith('-') ? '' : '+'}${i}i`);
+    return url;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Input
+
+  // Position of an event, in pixels to the right of the center, and above it
+  point({ clientX, clientY }) {
+    const box = this.element.getBoundingClientRect();
+    return [
+      (clientX - box.left - box.width / 2) * this.ratio,
+      (box.top + box.height / 2 - clientY) * this.ratio
+    ];
+  }
+
+  onpointerdown(e) {
+    if (e.button !== 0 || !this.camera) return;
+    this.canvas.setPointerCapture(e.pointerId);
+    this.camera.stop();
+    this.pointers.set(e.pointerId, this.point(e));
+    this.drag = { time: e.timeStamp, velocity: [0, 0] };
+    this.hint.classList.add('explore-hidden');
+  }
+
+  // One pointer drags. With two, their middle drags, and the distance between them zooms.
+  onpointermove(e) {
+    if (!this.pointers.has(e.pointerId)) return;
+    const before = this.middleAndSpread();
+    this.pointers.set(e.pointerId, this.point(e));
+    const after = this.middleAndSpread();
+    const right = before.middle[0] - after.middle[0], up = before.middle[1] - after.middle[1];
+    this.camera.pan(right, up);
+    if (this.pointers.size > 1) {
+      this.camera.zoom(after.spread / before.spread, ...after.middle);
+    }
+    const ms = Math.max(1, e.timeStamp - this.drag.time);
+    const recent = Math.exp(-ms / 40);  // Average the speed over about 40 ms
+    this.drag = { time: e.timeStamp, velocity: [right, up].map((distance, axis) =>
+      this.drag.velocity[axis] * recent + distance / ms * (1 - recent)) };
+    this.moved = this.cameraChanged = true;
+  }
+
+  onpointerup(e) {
+    if (!this.pointers.delete(e.pointerId) || this.pointers.size > 0) return;
+    const still = e.timeStamp - this.drag.time > 60 ||
+      matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!still) this.camera.glide(...this.drag.velocity);
+  }
+
+  middleAndSpread() {
+    const [a, b = a] = this.pointers.values();
+    return {
+      middle: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2],
+      spread: Math.max(1, Math.hypot(a[0] - b[0], a[1] - b[1]))
+    };
+  }
+
+  onwheel(e) {
+    e.preventDefault();
+    if (!this.camera) return;
+    this.hint.classList.add('explore-hidden');
+    const distance = e.deltaY * [1, 16, 400][e.deltaMode];  // In pixels, lines or pages
+    // Browsers report a pinch on a trackpad as a wheel with the control key
+    const speed = e.ctrlKey ? ExploreMode.PINCH_SPEED : ExploreMode.WHEEL_SPEED;
+    const zoom = Math.min(1, Math.max(-1, -distance * speed));
+    this.camera.zoomSmoothly(Math.exp(zoom), ...this.point(e));
+  }
+
+  onkeydown(e) {
+    const key = e.key.toLowerCase();
+    if (key === 'escape' || key === 'enter') {
+      e.preventDefault();
+      this.stop();
+    } else if (key === 't') {
+      this.explorer.cycleColorTheme(e.shiftKey);
+    } else if (this.camera && !e.metaKey && !e.ctrlKey) {
+      const zoom = { '+': 2, '=': 2, 'i': 2, '-': 0.5, 'o': 0.5 }[key];
+      const direction = { arrowleft: [-1, 0], arrowright: [1, 0],
+        arrowup: [0, 1], arrowdown: [0, -1] }[key];
+      if (!zoom && !direction) return;
+      e.preventDefault();
+      if (zoom) this.camera.zoomSmoothly(zoom, 0, 0);
+      const speed = 0.2 * this.height / ExploreCamera.GLIDE_MS;  // Go a fifth of the screen
+      if (direction) this.camera.glide(...direction.map(x => x * speed));
+    }
+  }
+
+  // The browser leaves fullscreen by itself when the user presses Escape.
+  onfullscreenchange() {
+    if (this.wasFullscreen && !document.fullscreenElement) this.stop();
+    this.wasFullscreen = !!document.fullscreenElement;
+  }
+}
+
 // Distributes computation work across web workers and balances load.
 class Scheduler {
   constructor(grid) {
@@ -4696,10 +5179,11 @@ class Scheduler {
     }
   }
 
-  assembleWorkerCode() {
+  // startId is the script that starts the worker
+  assembleWorkerCode(startId = 'workerStart') {
     const workerCode = document.getElementById('workerCode');
     const mathCode = document.getElementById('mathCode');
-    const workerStart = document.getElementById('workerStart');
+    const workerStart = document.getElementById(startId);
     return '// Linefeeds to align line numbers with HTML.\n' +
            ''.padStart(lastScriptLineNumber, '\n') +
            '// <script id="workerCode">' +
@@ -4708,7 +5192,7 @@ class Scheduler {
            '// <script id="mathCode">' +
            mathCode.textContent +
            '// <\/script>\n' +
-           '// <script id="workerStart">' +
+           `// <script id="${startId}">` +
            workerStart.textContent +
            '// <\/script>\n';
   }
@@ -14830,16 +15314,17 @@ class BatchSizer {
   static FIRST = 2000;  // At most this many iterations in the first batch
   static FEWEST = 17;
 
-  constructor() {
+  constructor(targetMs = BatchSizer.TARGET_MS) {
+    this.targetMs = targetMs;
     this.iterations = null;  // For the next batch, or null before the first is timed
   }
 
   record(iterations, ms) {
-    const { TARGET_MS, FEWEST } = BatchSizer;
-    if (ms > TARGET_MS) {
-      this.iterations = Math.max(FEWEST, Math.floor(iterations * TARGET_MS / ms));
+    const { targetMs } = this;
+    if (ms > targetMs) {
+      this.iterations = Math.max(BatchSizer.FEWEST, Math.floor(iterations * targetMs / ms));
     } else {
-      this.iterations = iterations * (ms < TARGET_MS / 5 ? 4 : ms < TARGET_MS / 2 ? 2 : 1);
+      this.iterations = iterations * (ms < targetMs / 5 ? 4 : ms < targetMs / 2 ? 2 : 1);
     }
   }
 
@@ -15290,6 +15775,801 @@ class FractalWorker {
   }
 }
 
+</script>
+<script id="exploreWorkerCode" type="text/webworker">
+// =============================================================================
+// EXPLORE MODE: THE RENDERER
+// =============================================================================
+//
+// Explore mode fills the screen with one view that can be dragged and zoomed freely. The
+// page (see ExploreMode) handles input and colors. This worker computes and draws, so that
+// the page never waits for a deep reference orbit.
+//
+// ExploreRenderer computes pictures as layers. While the camera moves it computes coarse
+// layers quickly, one after the other. When the camera rests it computes a layer with every
+// pixel. Each frame draws the best layers, moved and scaled to where the camera is now.
+//
+// Every pixel of a layer is iterated from the start. The one exception is a pixel at
+// exactly the same point c as in an earlier layer, after a drag. Nothing is guessed from
+// nearby pixels or from other zoom levels.
+
+// The reference orbit, in quad-double precision. All pixels are computed as small
+// differences from it. It does not need the links between nearby points that boards use.
+class ExploreOrbit extends QDReferenceOrbitMixin(Object) {
+  constructor(exponent, re, im) {
+    super();
+    this.config = { exponent };
+    this.re = re;
+    this.im = im;
+    this.initQDReferenceOrbit([...re, ...im]);
+  }
+
+  rebuildQDThreading() {}
+  addThreadingPoint() {}
+
+  extend(iterations, deadline) {
+    while (!this.refOrbitEscaped && this.refIterations < iterations) {
+      this.extendReferenceOrbit();
+      if (this.refIterations % 64 === 0 && performance.now() > deadline) break;
+    }
+  }
+}
+
+// One computed picture: a smooth iteration count per pixel. 0 means not known yet, and
+// INSIDE that the pixel is proven to be in the set.
+class ExploreLayer {
+  constructor(buffer) {
+    this.buffer = buffer;
+    this.order = 0;                    // 0 while nothing was computed for it
+    this.done = false;
+  }
+
+  start(order, stride, camera, width, height) {
+    this.order = order;                // Later layers have higher numbers
+    this.stride = stride;              // Width of a pixel of this layer, in screen pixels
+    this.width = Math.ceil(width / stride);
+    this.height = Math.ceil(height / stride);
+    this.pixel = camera.pixel * stride;
+    this.re = camera.re;
+    this.im = camera.im;
+    this.iterations = 1;               // Every unfinished pixel got this far, or further
+    this.unfinished = this.width * this.height;
+    this.done = false;
+    this.startTime = performance.now();
+  }
+
+  // How far the camera is to the right and above the center of this layer, in its pixels.
+  offsetTo(camera) {
+    return [
+      qdToNumber(toQDSub(camera.re, this.re)) / this.pixel,
+      qdToNumber(toQDSub(camera.im, this.im)) / this.pixel
+    ];
+  }
+
+  shows(camera) {
+    const [right, up] = this.offsetTo(camera);
+    return this.pixel === camera.pixel * this.stride && Math.hypot(right, up) < 1e-3;
+  }
+
+  // How badly this layer suits the camera: 1 if its pixels are the size of screen pixels.
+  mismatch(camera) {
+    const ratio = this.pixel / camera.pixel;
+    return Math.max(ratio, 1 / ratio);
+  }
+}
+
+const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
+  const INSIDE = -1.0;
+  const BAILOUT = 1024.0;     // |z|^2. Larger than 4, so that smooth counts are accurate
+  const EXACT_STEPS = 64u;    // After a new checkpoint, look for short cycles without skipping
+
+  struct Params {
+    offset: vec2<f32>,        // From the reference point to the center of the layer
+    pixel: f32,
+    near_checkpoint: f32,     // Distance that suggests a cycle
+    width: u32,
+    height: u32,
+    iterations: u32,          // To do now, for each pixel
+    exponent: u32,
+    orbit_end: u32,           // Index of the last reference point
+    orbit_escaped: u32,
+  }
+  struct Pixel {
+    dz: vec2<f32>,
+    checkpoint: vec2<f32>,
+    der: vec2<f32>,
+    curv: vec2<f32>,
+    iter: u32,                // 0 before the first step
+    ref_iter: u32,
+    base_iter: u32,
+    tracking: u32,
+  }
+
+  @group(0) @binding(0) var<uniform> params: Params;
+  @group(0) @binding(1) var<storage, read_write> pixels: array<Pixel>;
+  @group(0) @binding(2) var<storage, read_write> values: array<f32>;
+  @group(0) @binding(3) var<storage, read_write> unfinished: atomic<u32>;
+  @group(0) @binding(4) var<storage, read> orbit: array<vec2<f32>>;
+  // Binding 5 is skip_blocks
+
+  var<workgroup> unfinished_here: atomic<u32>;
+
+  // (Z + dz)^n - Z^n = dz * (sum of z^j Z^(n-1-j)), where z = Z + dz
+  fn step_difference(dz: vec2<f32>, z: vec2<f32>, z_ref: vec2<f32>) -> vec2<f32> {
+    var sum = vec2<f32>(1.0, 0.0);
+    var power = vec2<f32>(1.0, 0.0);
+    for (var j = 1u; j < params.exponent; j++) {
+      power = cmul(power, z_ref);
+      sum = cmul(sum, z) + power;
+    }
+    return cmul(dz, sum);
+  }
+
+  // The iteration where |z| passes 2, as a continuous number
+  fn smooth_count(iter: u32, size2: f32) -> f32 {
+    let count = f32(iter) - log2(0.5 * log2(min(size2, 1e38))) / log2(f32(params.exponent));
+    return max(count, 0.01);
+  }
+
+  fn iterate(index: u32, dc: vec2<f32>) -> f32 {
+    var p = pixels[index];
+    if (p.iter == 0u) {
+      p = Pixel(dc, vec2<f32>(), vec2<f32>(), vec2<f32>(), 1u, 1u, 0u, NOT_TRACKING);
+    }
+    var attraction = Attraction(p.der, p.curv);
+    var fib = fibonacci_checkpoints(p.iter);
+    var value = 0.0;
+
+    for (var done = 0u; done < params.iterations;) {
+      let z_ref = orbit[p.ref_iter];
+      let z = z_ref + p.dz;
+      let size2 = dot(z, z);
+      if (!(size2 <= BAILOUT)) {
+        value = smooth_count(p.iter, size2);
+        break;
+      }
+
+      // Same decisions as in the boards, see WGSL_ATTRACTION
+      var action = KEEP_CHECKPOINT;
+      let distance = norm1(z - p.checkpoint);
+      if (p.iter == fib.y) {
+        action = MOVE_CHECKPOINT;
+        fib = vec2<u32>(fib.y, fib.x + fib.y);
+        if (p.tracking == CONFIRMING) { p.tracking = TRACKING; }
+      } else if (distance <= params.near_checkpoint) {
+        let verdict = judge_return(
+          attraction, p.tracking, distance, FLOAT_ERROR, p.iter, p.base_iter);
+        action = verdict.x;
+        p.tracking = verdict.y;
+      }
+      if (action == CERTIFIED) {
+        value = INSIDE;
+        break;
+      }
+      if (action == MOVE_CHECKPOINT) {
+        p.checkpoint = z;
+        p.base_iter = p.iter;
+        attraction = attraction_at_checkpoint();
+      }
+
+      // Rebase: measure from the start of the reference orbit when z is nearer to that
+      let at_end = p.ref_iter == params.orbit_end;
+      if (at_end && params.orbit_escaped == 0u) { break; }  // Wait for more reference points
+      var from_ref = z_ref;
+      if (at_end || size2 < dot(p.dz, p.dz)) {
+        p.dz = z;
+        p.ref_iter = 0u;
+        from_ref = vec2<f32>();
+      }
+
+      var skip = Skip(0u, 0u);
+      if (p.tracking != NOT_TRACKING) {
+        attraction = advance_attraction(attraction, z, params.exponent, 1.0);
+      } else if (p.iter - p.base_iter >= EXACT_STEPS) {
+        let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-38)) + 0.5;
+        skip = find_skip(
+          p.ref_iter, min(params.iterations - done, fib.y - p.iter), log2_dz, params.orbit_end);
+      }
+      if (skip.length > 0u) {
+        let block = skip_blocks[skip.block];
+        p.dz = ldexp(complex_multiply(block.a, p.dz), vec2<i32>(i32(block.a_exponent))) +
+          ldexp(complex_multiply(block.b, dc), vec2<i32>(i32(block.b_exponent)));
+      } else {
+        p.dz = step_difference(p.dz, z, from_ref) + dc;
+      }
+      let steps = max(skip.length, 1u);
+      p.iter += steps;
+      p.ref_iter += steps;
+      done += steps;
+    }
+
+    p.der = attraction.der;
+    p.curv = attraction.curv;
+    pixels[index] = p;
+    return value;
+  }
+
+  @compute @workgroup_size(8, 8)
+  fn main(@builtin(global_invocation_id) id: vec3<u32>,
+      @builtin(local_invocation_index) local: u32) {
+    if (id.x < params.width && id.y < params.height) {
+      let index = id.y * params.width + id.x;
+      if (values[index] == 0.0) {
+        let right = f32(id.x) + 0.5 - 0.5 * f32(params.width);
+        let up = 0.5 * f32(params.height) - f32(id.y) - 0.5;
+        values[index] = iterate(index, params.offset + params.pixel * vec2<f32>(right, up));
+        if (values[index] == 0.0) { atomicAdd(&unfinished_here, 1u); }
+      }
+    }
+    workgroupBarrier();
+    if (local == 0u) { atomicAdd(&unfinished, atomicLoad(&unfinished_here)); }
+  }
+`;
+
+// Clears the pixels of a new layer. Values at the same points of an earlier layer are kept.
+const EXPLORE_START_SHADER = `
+  struct Params {
+    shift: vec2<i32>,         // From a pixel of the new layer to the same point in the old
+    size: vec2<i32>,
+    reuse: u32,
+  }
+  @group(0) @binding(0) var<uniform> params: Params;
+  @group(0) @binding(1) var<storage, read> earlier: array<f32>;
+  @group(0) @binding(2) var<storage, read_write> values: array<f32>;
+  @group(0) @binding(3) var<storage, read_write> pixels: array<array<u32, 12>>;
+
+  @compute @workgroup_size(8, 8)
+  fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = vec2<i32>(id.xy);
+    if (any(at >= params.size)) { return; }
+    let index = at.y * params.size.x + at.x;
+    let from_at = at + params.shift;
+    pixels[index][8] = 0u;    // Pixel.iter
+    values[index] = 0.0;
+    if (params.reuse != 0u && all(from_at >= vec2<i32>()) && all(from_at < params.size)) {
+      values[index] = earlier[from_at.y * params.size.x + from_at.x];
+    }
+  }
+`;
+
+// Finds the value to show at a point of the screen. Shared by drawing and by the histogram.
+const WGSL_EXPLORE_LAYERS = `
+  struct Layer {
+    offset: vec2<f32>,        // Position of the top left of the screen, in layer pixels
+    scale: f32,               // Layer pixels per screen pixel
+    state: u32,               // LAYER_NONE, LAYER_PARTIAL or LAYER_DONE
+    size: vec2<i32>,
+    reached: f32,             // Iterations that every unknown pixel did, or 0 to ignore them
+    unused: u32,
+  }
+  struct Scene {
+    layers: array<Layer, 3>,
+    screen: vec2<u32>,
+  }
+  const LAYER_NONE = 0u;
+  const LAYER_PARTIAL = 1u;
+  const LAYER_DONE = 2u;      // Pixels that are still not known count as inside
+  const COLOR_COUNT = 4096.0;
+  const COLOR_OCTAVES = 21.0;
+
+  @group(0) @binding(0) var<uniform> scene: Scene;
+  @group(0) @binding(1) var<storage, read> values0: array<f32>;
+  @group(0) @binding(2) var<storage, read> values1: array<f32>;
+  @group(0) @binding(3) var<storage, read> values2: array<f32>;
+
+  fn layer_value(which: u32, at: vec2<i32>) -> f32 {
+    let layer = scene.layers[which];
+    if (layer.state == LAYER_NONE || any(at < vec2<i32>()) || any(at >= layer.size)) {
+      return 0.0;
+    }
+    let index = at.y * layer.size.x + at.x;
+    var value = 0.0;
+    switch (which) {
+      case 0u: { value = values0[index]; }
+      case 1u: { value = values1[index]; }
+      default: { value = values2[index]; }
+    }
+    return select(value, -1.0, value == 0.0 && layer.state == LAYER_DONE);
+  }
+
+  fn layer_position(which: u32, screen: vec2<f32>) -> vec2<f32> {
+    return screen * scene.layers[which].scale + scene.layers[which].offset;
+  }
+
+  // Position of a smooth iteration count in the table of colors
+  fn color_position(value: f32) -> f32 {
+    return clamp(log2(value + 1.0) * COLOR_COUNT / COLOR_OCTAVES, 0.0, COLOR_COUNT - 1.001);
+  }
+`;
+
+const EXPLORE_DRAW_SHADER = WGSL_EXPLORE_LAYERS + `
+  @group(0) @binding(4) var<storage, read> colors: array<u32>;
+
+  @vertex
+  fn cover_screen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+  }
+
+  fn color(value: f32) -> vec4<f32> {
+    if (value < 0.0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    let position = color_position(value);
+    let i = u32(position);
+    return mix(unpack4x8unorm(colors[i]), unpack4x8unorm(colors[i + 1u]), fract(position));
+  }
+
+  @fragment
+  fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    for (var which = 0u; which < 3u; which++) {
+      let at = layer_position(which, position.xy);
+      if (layer_value(which, vec2<i32>(floor(at))) == 0.0) { continue; }
+      // Blend the four nearest pixels, leaving out the ones that are not known
+      let corner = floor(at - 0.5);
+      let part = at - 0.5 - corner;
+      var sum = vec4<f32>();
+      for (var i = 0; i < 4; i++) {
+        let step = vec2<i32>(i & 1, i >> 1);
+        let value = layer_value(which, vec2<i32>(corner) + step);
+        if (value == 0.0) { continue; }
+        let weight = mix(1.0 - part, part, vec2<f32>(step));
+        sum += weight.x * weight.y * color(value);
+      }
+      return vec4<f32>(sum.rgb / sum.a, 1.0);
+    }
+    // No layer knows this pixel. It probably escapes a little later than it was followed.
+    for (var which = 0u; which < 3u; which++) {
+      let layer = scene.layers[which];
+      let at = vec2<i32>(floor(layer_position(which, position.xy)));
+      if (layer.reached > 0.0 && all(at >= vec2<i32>()) && all(at < layer.size)) {
+        return color(layer.reached);
+      }
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  }
+`;
+
+// Counts how often each color is on the screen, looking at one of every 4 x 4 pixels.
+const EXPLORE_HISTOGRAM_SHADER = WGSL_EXPLORE_LAYERS + `
+  @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
+
+  @compute @workgroup_size(8, 8)
+  fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let screen = id.xy * 4u + 2u;
+    if (any(screen >= scene.screen)) { return; }
+    for (var which = 0u; which < 3u; which++) {
+      let at = layer_position(which, vec2<f32>(screen) + 0.5);
+      let value = layer_value(which, vec2<i32>(floor(at)));
+      if (value == 0.0) { continue; }
+      if (value > 0.0) { atomicAdd(&counts[u32(color_position(value))], 1u); }
+      return;
+    }
+  }
+`;
+
+class ExploreRenderer {
+  static MAX_ITERATIONS = (1 << 20) - 1;
+  static PIXEL_BYTES = 48;
+  static COLOR_COUNT = 4096;
+  static LAYERS = 4;          // Three to draw, and one to compute
+  static MOVING_MS = 8;       // Length of a GPU batch while the camera moves...
+  static RESTING_MS = 30;     // ...and while it rests
+  static COARSE_MS = 150;     // Show at least this many ms of work on a coarse layer
+  static HISTOGRAM_MS = 50;   // Time between histograms
+
+  static async create(canvas, exponent, send) {
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('WebGPU is not available');
+    const wanted = 6e6 * ExploreRenderer.PIXEL_BYTES;
+    const limit = name => Math.min(adapter.limits[name], Math.max(wanted, 128 << 20));
+    const device = await adapter.requestDevice({ requiredLimits: {
+      maxStorageBufferBindingSize: limit('maxStorageBufferBindingSize'),
+      maxBufferSize: limit('maxBufferSize')
+    }});
+    return new ExploreRenderer(canvas, exponent, send, device);
+  }
+
+  constructor(canvas, exponent, send, device) {
+    this.canvas = canvas;
+    this.exponent = exponent;
+    this.send = send;
+    this.device = device;
+    this.maxPixels = Math.floor(Math.min(
+      device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize) /
+      ExploreRenderer.PIXEL_BYTES);
+    this.camera = null;
+    this.ahead = null;
+    this.moving = false;
+    this.layers = [];
+    this.layersStarted = 0;
+    this.work = null;           // The layer being computed
+    this.coarseStride = 6;
+    this.orbit = null;
+    this.batchSizer = new BatchSizer();
+    this.batchRunning = false;
+    this.histogramTime = 0;
+    this.histogramStale = false;
+    this.histogramRunning = false;
+    this.changed = false;       // Something that is drawn has changed
+
+    this.context = canvas.getContext('webgpu');
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    this.context.configure({ device, format: this.format, alphaMode: 'opaque' });
+    this.createPipelines();
+    this.createBuffers();
+    device.lost.then(({ message }) => send({ type: 'failed', message }));
+    device.addEventListener('uncapturederror', ({ error }) =>
+      send({ type: 'failed', message: error.message }));
+  }
+
+  createPipelines() {
+    const { device } = this;
+    const compute = code => device.createComputePipeline({
+      layout: 'auto',
+      compute: { module: device.createShaderModule({ code }), entryPoint: 'main' }
+    });
+    this.computePipeline = compute(EXPLORE_COMPUTE_SHADER);
+    this.startPipeline = compute(EXPLORE_START_SHADER);
+    this.histogramPipeline = compute(EXPLORE_HISTOGRAM_SHADER);
+    const module = device.createShaderModule({ code: EXPLORE_DRAW_SHADER });
+    this.drawPipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'cover_screen' },
+      fragment: { module, entryPoint: 'main', targets: [{ format: this.format }] }
+    });
+  }
+
+  createBuffers() {
+    const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
+    const create = (size, usage) => this.device.createBuffer({ size, usage });
+    const points = ExploreRenderer.MAX_ITERATIONS + 1;
+    this.buffers = {
+      params: create(48, UNIFORM | COPY_DST),
+      start: create(32, UNIFORM | COPY_DST),
+      scene: create(112, UNIFORM | COPY_DST),
+      orbit: create(points * 8, STORAGE | COPY_DST),
+      skipBlocks: create(points / 4 * SkipTable.FIELDS * 4, STORAGE | COPY_DST),
+      unfinished: create(4, STORAGE | COPY_DST | COPY_SRC),
+      unfinishedRead: create(4, MAP_READ | COPY_DST),
+      counts: create(ExploreRenderer.COLOR_COUNT * 4, STORAGE | COPY_DST | COPY_SRC),
+      countsRead: create(ExploreRenderer.COLOR_COUNT * 4, MAP_READ | COPY_DST),
+      colors: create(ExploreRenderer.COLOR_COUNT * 4, STORAGE | COPY_DST)
+    };
+  }
+
+  // The page sends the size of the screen in pixels. It never exceeds maxPixels.
+  resize(width, height) {
+    const { STORAGE, COPY_SRC } = GPUBufferUsage;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.work = null;
+    this.buffers.pixels?.destroy();
+    this.buffers.pixels = this.device.createBuffer({
+      size: width * height * ExploreRenderer.PIXEL_BYTES, usage: STORAGE });
+    for (const layer of this.layers) layer.buffer.destroy();
+    this.layers = Array.from({ length: ExploreRenderer.LAYERS }, () => new ExploreLayer(
+      this.device.createBuffer({ size: width * height * 4, usage: STORAGE | COPY_SRC })));
+  }
+
+  // camera is { re, im, pixel }: the center in quad-double, and the size of a screen pixel.
+  // While it moves, ahead is where it will be soon. At rest, ahead is null.
+  setCamera(camera, ahead) {
+    this.camera = camera;
+    this.ahead = ahead;
+    this.moving = ahead !== null;
+    this.changed = true;
+  }
+
+  setColors(colors) {
+    this.device.queue.writeBuffer(this.buffers.colors, 0, colors);
+    this.changed = true;
+  }
+
+  // Called once per frame
+  update() {
+    if (!this.camera || !this.layers.length) return;
+    if (!this.batchRunning) {
+      this.chooseWork();
+      if (this.work) this.runBatch();
+    }
+    if (this.changed || (this.histogramStale && !this.histogramRunning)) this.draw();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Computing layers
+
+  chooseWork() {
+    const { work, moving } = this;
+    const camera = this.ahead ?? this.layerCamera(this.camera);
+    if (work && !work.done) {
+      const coarse = work.stride > 1;
+      if (coarse === moving && work.shows(camera)) return;
+      if (coarse && moving && !this.finishCoarse(work)) return;
+    }
+    const stride = moving ? this.coarseStride : 1;
+    const shown = this.layers.some(layer => layer.done && layer.stride <= stride &&
+      layer.shows(camera));
+    if (shown) this.work = null; else this.startLayer(stride, camera);
+  }
+
+  // While the camera moves, a coarse layer is given up when nearly all of it is known, or
+  // when it takes long. The next one gets as fine as the GPU can compute quickly.
+  finishCoarse(layer) {
+    const { COARSE_MS } = ExploreRenderer;
+    const elapsed = performance.now() - layer.startTime;
+    if (layer.unfinished > 0.03 * layer.width * layer.height && elapsed < COARSE_MS) return false;
+    if (elapsed < COARSE_MS / 4) this.coarseStride = Math.max(2, this.coarseStride - 1);
+    if (elapsed >= COARSE_MS) this.coarseStride = Math.min(12, this.coarseStride + 1);
+    return true;
+  }
+
+  latestFullLayer() {
+    return this.layers.filter(layer => layer.order > 0 && layer.stride === 1)
+      .sort((a, b) => b.order - a.order)[0];
+  }
+
+  // At rest, move the camera by less than a pixel so that points c coincide with those of
+  // the latest full layer.
+  layerCamera(camera) {
+    const earlier = this.latestFullLayer();
+    if (this.moving || earlier?.pixel !== camera.pixel) return camera;
+    const [right, up] = earlier.offsetTo(camera).map(Math.round);
+    return {
+      re: toQDAdd(earlier.re, right * camera.pixel),
+      im: toQDAdd(earlier.im, up * camera.pixel),
+      pixel: camera.pixel
+    };
+  }
+
+  startLayer(stride, camera) {
+    const { device, canvas } = this;
+    const latestFull = this.latestFullLayer();
+    const earlier = stride === 1 && latestFull?.pixel === camera.pixel ? latestFull : null;
+    const layer = this.layers.filter(layer => layer !== latestFull)
+      .reduce((a, b) => a.order < b.order ? a : b);  // The oldest
+    layer.start(++this.layersStarted, stride, camera, canvas.width, canvas.height);
+    this.work = layer;
+    this.batchSizer = new BatchSizer(this.batchTime());
+    this.prepareReference(layer);
+
+    const [right, up] = earlier ? earlier.offsetTo(layer).map(Math.round) : [0, 0];
+    device.queue.writeBuffer(this.buffers.start, 0, new Int32Array(
+      [right, -up, layer.width, layer.height, earlier ? 1 : 0]));
+    const encoder = device.createCommandEncoder();
+    this.dispatch(encoder, this.startPipeline, [this.buffers.start,
+      (earlier ?? this.layers.find(other => other !== layer)).buffer,
+      layer.buffer, this.buffers.pixels], layer.width, layer.height);
+    device.queue.submit([encoder.finish()]);
+    this.changed = true;
+  }
+
+  dispatch(encoder, pipeline, buffers, width, height) {
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.bindGroup(pipeline, buffers));
+    pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+    pass.end();
+  }
+
+  bindGroup(pipeline, buffers) {
+    return this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } }))
+    });
+  }
+
+  // Keep the reference orbit while it is near enough, because a deep one is slow to compute.
+  prepareReference(layer) {
+    const radius = Math.hypot(layer.width, layer.height) / 2 * layer.pixel;
+    const distance = this.orbit ? Math.hypot(
+      qdToNumber(toQDSub(layer.re, this.orbit.re)),
+      qdToNumber(toQDSub(layer.im, this.orbit.im))) : Infinity;
+    if (distance > 3 * radius) {
+      this.orbit = new ExploreOrbit(this.exponent, layer.re, layer.im);
+      this.uploadedPoints = 0;
+      this.skipTable = null;
+    }
+    // The table holds for every |dc| up to a limit. A much larger limit than needed is
+    // correct, but skips less.
+    const needed = radius + Math.min(distance, 3 * radius);
+    if (!this.skipTable || needed > this.skipTable.dcMax || needed < this.skipTable.dcMax / 16) {
+      this.skipTable = new SkipTable(this.exponent, 2 * needed);
+      this.uploadedBlocks = 0;
+    }
+  }
+
+  extendReference(iterations) {
+    const { orbit, skipTable, device } = this;
+    orbit.extend(Math.min(iterations, ExploreRenderer.MAX_ITERATIONS),
+      performance.now() + this.batchTime());
+    const end = orbit.refIterations;
+    while (skipTable.points < end) {
+      const z = orbit.getRefOrbit(skipTable.points + 1);
+      skipTable.addPoint(orbit.getRefReal(z), orbit.getRefImag(z));
+    }
+    if (this.uploadedPoints <= end) {
+      const points = new Float32Array((end + 1 - this.uploadedPoints) * 2);
+      for (let i = this.uploadedPoints, at = 0; i <= end; i++) {
+        const z = orbit.getRefOrbit(i);
+        points[at++] = orbit.getRefReal(z);
+        points[at++] = orbit.getRefImag(z);
+      }
+      device.queue.writeBuffer(this.buffers.orbit, this.uploadedPoints * 8, points);
+      this.uploadedPoints = end + 1;
+    }
+    if (this.uploadedBlocks < skipTable.blocks) {
+      const start = this.uploadedBlocks * SkipTable.FIELDS;
+      const length = skipTable.blocks * SkipTable.FIELDS - start;
+      device.queue.writeBuffer(this.buffers.skipBlocks, start * 4, skipTable.data, start, length);
+      this.uploadedBlocks = skipTable.blocks;
+    }
+  }
+
+  batchTime() {
+    return this.moving ? ExploreRenderer.MOVING_MS : ExploreRenderer.RESTING_MS;
+  }
+
+  // Compute some iterations of the layer in work. The GPU never has more than one batch
+  // waiting.
+  async runBatch() {
+    const { device, buffers, work, orbit } = this;
+    const wanted = this.batchSizer.next(200 * work.stride ** 2);
+    this.extendReference(work.iterations + wanted);
+    const end = orbit.refOrbitEscaped ? ExploreRenderer.MAX_ITERATIONS : orbit.refIterations;
+    const iterations = Math.min(wanted, end - work.iterations);
+    if (iterations <= 0) return;  // The reference orbit is still too short
+
+    this.batchRunning = true;
+    const params = new ArrayBuffer(48);
+    new Float32Array(params).set([
+      qdToNumber(toQDSub(work.re, orbit.re)), qdToNumber(toQDSub(work.im, orbit.im)),
+      work.pixel, Math.max(10 * work.pixel, 1e-6)]);
+    new Uint32Array(params).set([work.width, work.height, iterations, this.exponent,
+      orbit.refIterations, orbit.refOrbitEscaped ? 1 : 0], 4);
+    device.queue.writeBuffer(buffers.params, 0, params);
+    const encoder = device.createCommandEncoder();
+    encoder.clearBuffer(buffers.unfinished);
+    this.dispatch(encoder, this.computePipeline, [buffers.params, buffers.pixels, work.buffer,
+      buffers.unfinished, buffers.orbit, buffers.skipBlocks], work.width, work.height);
+    encoder.copyBufferToBuffer(buffers.unfinished, 0, buffers.unfinishedRead, 0, 4);
+    const startTime = performance.now();
+    device.queue.submit([encoder.finish()]);
+
+    await buffers.unfinishedRead.mapAsync(GPUMapMode.READ);
+    const [unfinished] = new Uint32Array(buffers.unfinishedRead.getMappedRange());
+    buffers.unfinishedRead.unmap();
+    this.batchSizer.record(iterations, performance.now() - startTime);
+    this.batchRunning = false;
+    if (work !== this.work) return;  // Resized in the meantime
+
+    work.iterations += iterations;
+    if (unfinished < work.unfinished) this.changed = true;
+    work.unfinished = unfinished;
+    if (unfinished === 0 || work.iterations >= ExploreRenderer.MAX_ITERATIONS) {
+      work.done = true;
+      this.changed = true;
+    }
+    this.send({ type: 'progress', unfinished, iterations: work.iterations,
+      done: work.done, full: work.stride === 1 });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drawing
+
+  // The three layers that suit the camera best
+  layersToDraw(camera) {
+    return this.layers.filter(layer => layer.order > 0 && layer.mismatch(camera) < 1e4)
+      .sort((a, b) => a.mismatch(camera) - b.mismatch(camera) || b.order - a.order)
+      .slice(0, 3);
+  }
+
+  // A coarse layer is given up when few pixels are left. Those would look like black specks,
+  // so they get the color of the iterations they did. That ends when a full layer has
+  // followed them much further, because then they may well be inside.
+  reached(layer) {
+    const few = layer.stride > 1 && layer.unfinished < 0.1 * layer.width * layer.height;
+    const followed = this.work?.stride === 1 && this.work.iterations > 2 * layer.iterations;
+    return few && !followed ? layer.iterations : 0;
+  }
+
+  writeScene(layers, camera) {
+    const { width, height } = this.canvas;
+    const scene = new ArrayBuffer(112);
+    const floats = new Float32Array(scene), ints = new Int32Array(scene);
+    layers.forEach((layer, i) => {
+      const scale = camera.pixel / layer.pixel;
+      const [right, up] = layer.offsetTo(camera);
+      floats.set([layer.width / 2 + right - width / 2 * scale,
+        layer.height / 2 - up - height / 2 * scale, scale], i * 8);
+      ints.set([layer.done && layer.stride === 1 ? 2 : 1, layer.width, layer.height], i * 8 + 3);
+      floats[i * 8 + 6] = this.reached(layer);
+    });
+    ints.set([width, height], 24);
+    this.device.queue.writeBuffer(this.buffers.scene, 0, scene);
+  }
+
+  draw() {
+    const { device, buffers } = this;
+    if (this.changed) this.histogramStale = true;
+    this.changed = false;
+    const camera = this.layerCamera(this.camera);
+    const layers = this.layersToDraw(camera);
+    this.writeScene(layers, camera);
+    const shown = [0, 1, 2].map(i => (layers[i] ?? this.layers[i]).buffer);
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({ colorAttachments: [{
+      view: this.context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
+    pass.setPipeline(this.drawPipeline);
+    pass.setBindGroup(0, this.bindGroup(
+      this.drawPipeline, [buffers.scene, ...shown, buffers.colors]));
+    pass.draw(3);
+    pass.end();
+
+    const countNow = this.histogramStale && !this.histogramRunning &&
+      performance.now() - this.histogramTime >= ExploreRenderer.HISTOGRAM_MS;
+    if (countNow) {
+      encoder.clearBuffer(buffers.counts);
+      this.dispatch(encoder, this.histogramPipeline, [buffers.scene, ...shown, buffers.counts],
+        this.canvas.width / 4, this.canvas.height / 4);
+      encoder.copyBufferToBuffer(buffers.counts, 0, buffers.countsRead, 0, buffers.counts.size);
+    }
+    device.queue.submit([encoder.finish()]);
+    if (countNow) this.sendHistogram();
+  }
+
+  async sendHistogram() {
+    const { countsRead } = this.buffers;
+    this.histogramRunning = true;
+    this.histogramStale = false;
+    this.histogramTime = performance.now();
+    await countsRead.mapAsync(GPUMapMode.READ);
+    const counts = new Uint32Array(countsRead.getMappedRange().slice(0));
+    countsRead.unmap();
+    this.histogramRunning = false;
+    this.send({ type: 'histogram', counts });
+  }
+
+  // For tests: the values of the latest full layer, and where it is
+  async readLayer() {
+    const layer = this.latestFullLayer();
+    const size = layer.width * layer.height * 4;
+    const copy = this.device.createBuffer({
+      size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const encoder = this.device.createCommandEncoder();
+    encoder.copyBufferToBuffer(layer.buffer, 0, copy, 0, size);
+    this.device.queue.submit([encoder.finish()]);
+    await copy.mapAsync(GPUMapMode.READ);
+    const values = new Float32Array(copy.getMappedRange().slice(0));
+    copy.destroy();
+    const { width, height, pixel, re, im, done } = layer;
+    return { width, height, pixel, re, im, done, values };
+  }
+}
+
+// Messages from the page
+let exploreRenderer = null;
+self.onmessage = async ({ data }) => {
+  const send = message => self.postMessage(message);
+  try {
+    switch (data.type) {
+      case 'start': {
+        exploreRenderer = await ExploreRenderer.create(data.canvas, data.exponent, send);
+        send({ type: 'ready', maxPixels: exploreRenderer.maxPixels });
+        const frame = () => {
+          exploreRenderer.update();
+          requestAnimationFrame(frame);
+        };
+        frame();
+        break;
+      }
+      case 'resize': exploreRenderer.resize(data.width, data.height); break;
+      case 'camera': exploreRenderer.setCamera(data.camera, data.ahead); break;
+      case 'colors': exploreRenderer.setColors(data.colors); break;
+      case 'readLayer': send({ type: 'layer', layer: await exploreRenderer.readLayer() }); break;
+    }
+  } catch (error) {
+    send({ type: 'failed', message: error.message });
+  }
+};
 </script>
 <script id="workerStart" type="text/webworker">
 // This code runs only in real workers (not on main thread)
@@ -16484,6 +17764,7 @@ aumentarse para crear visualizaciones más precisas</span>.
 <b>T</b> cambia el tema de color;
 <b>U</b> resalta píxeles sin terminar;
 <b mac="&#x23CE;">Enter</b> alterna pantalla completa;
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">arrastra y amplía una sola vista a pantalla completa</a>;
 <b>X</b> aumenta y <b>Z</b> disminuye el exponente de <em>z</em>;
 <b>F</b> aumenta y <b>D</b> disminuye la proporción de píxeles;
 <b>A</b> alterna relación de aspecto;
@@ -16561,6 +17842,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">轨道</a></b>。
 <b>T</b> 更改颜色主题；
 <b>U</b> 突出显示未完成的像素；
 <b mac="&#x23CE;">Enter</b> 切换全屏；
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">以全屏单一视图拖动和缩放</a>；
 <b>X</b> 增加，<b>Z</b> 减少 <em>z</em> 指数；
 <b>F</b> 增加，<b>D</b> 减少像素比率；
 <b>A</b> 切换纵横比；
@@ -16638,6 +17920,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">軌道</a></b>。
 <b>T</b> 更改顏色主題；
 <b>U</b> 突出顯示未完成的像素；
 <b mac="&#x23CE;">Enter</b> 切換全螢幕；
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">以全螢幕單一檢視拖曳和縮放</a>；
 <b>X</b> 增加，<b>Z</b> 減少 <em>z</em> 指數；
 <b>F</b> 增加，<b>D</b> 減少像素比率；
 <b>A</b> 切換縱橫比；
@@ -16726,6 +18009,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">المدارات<
 <b>T</b> يُغيّر موضوع الألوان؛
 <b>U</b> يُبرز البكسلات غير المكتملة؛
 <b mac="&#x23CE;">Enter</b> يُبدّل وضع ملء الشاشة؛
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">يسحب ويكبّر عرضًا واحدًا بملء الشاشة</a>؛
 <b>X</b> يزيد و<b>Z</b> ينقص أس <em>z</em>؛
 <b>F</b> يزيد و<b>D</b> ينقص نسبة البكسل؛
 <b>A</b> يبدّل نسبة العرض إلى الارتفاع؛
@@ -16806,6 +18090,7 @@ ditingkatkan untuk membuat tampilan yang lebih presisi</span>.
 <b>T</b> mengubah tema warna;
 <b>U</b> menyorot piksel yang belum selesai;
 <b mac="&#x23CE;">Enter</b> mengalihkan layar penuh;
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">menggeser dan memperbesar satu tampilan layar penuh</a>;
 <b>X</b> meningkatkan dan <b>Z</b> menurunkan eksponen <em>z</em>;
 <b>F</b> meningkatkan dan <b>D</b> menurunkan rasio piksel;
 <b>A</b> mengalihkan rasio aspek;
@@ -16886,6 +18171,7 @@ ser aumentado para criar exibições mais precisas</span>.
 <b>T</b> muda o tema de cores;
 <b>U</b> destaca pixels inacabados;
 <b mac="&#x23CE;">Enter</b> alterna tela cheia;
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">arrasta e amplia uma única vista em tela cheia</a>;
 <b>X</b> aumenta e <b>Z</b> diminui o expoente de <em>z</em>;
 <b>F</b> aumenta e <b>D</b> diminui a proporção de pixels;
 <b>A</b> alterna proporção de tela;
@@ -16967,6 +18253,7 @@ cela peut être augmenté pour créer des affichages plus précis</span>.
 <b>T</b> change le thème de couleur ;
 <b>U</b> met en évidence les pixels inachevés ;
 <b mac="&#x23CE;">Entrée</b> bascule en plein écran ;
+<b mac="&#8997;&#x23CE;">Alt-Entrée</b> <a class="exploremode">déplace et agrandit une seule vue en plein écran</a> ;
 <b>X</b> augmente et <b>Z</b> diminue l'exposant de <em>z</em> ;
 <b>F</b> augmente et <b>D</b> diminue le rapport de pixels ;
 <b>A</b> bascule le rapport d'aspect ;
@@ -17050,6 +18337,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">軌道</a>を示�
 <b>T</b> カラーテーマを変更；
 <b>U</b> 未完了のピクセルをハイライト；
 <b mac="&#x23CE;">Enter</b> フルスクリーンを切り替え；
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">全画面の一つのビューをドラッグとピンチで操作</a>；
 <b>X</b> で増加、<b>Z</b> で <em>z</em> 指数を減少；
 <b>F</b> で増加、<b>D</b> でピクセル比率を減少；
 <b>A</b> アスペクト比を切り替え；
@@ -17148,6 +18436,7 @@ href="https://plus.maths.org/content/unveiling-mandelbrot-set">орбиты</a><
 <b>T</b> меняет цветовую тему;
 <b>U</b> выделяет незавершенные пиксели;
 <b mac="&#x23CE;">Enter</b> переключает полноэкранный режим;
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">открывает один полноэкранный вид для перетаскивания и масштабирования</a>;
 <b>X</b> увеличивает, а <b>Z</b> уменьшает показатель
 степени <em>z</em>;
 <b>F</b> увеличивает, а <b>D</b> уменьшает соотношение
@@ -17231,6 +18520,7 @@ und dies kann erhöht werden, um präzisere Anzeigen zu erstellen</span>.
 <b>T</b> ändert das Farbschema;
 <b>U</b> hebt unfertige Pixel hervor;
 <b mac="&#x23CE;">Enter</b> schaltet Vollbild um;
+<b mac="&#8997;&#x23CE;">Alt-Enter</b> <a class="exploremode">öffnet eine Vollbildansicht zum Ziehen und Zoomen</a>;
 <b>X</b> erhöht und <b>Z</b> verringert den <em>z</em>-Exponenten;
 <b>F</b> erhöht und <b>D</b> verringert das Pixelverhältnis;
 <b>A</b> schaltet Seitenverhältnis um;
@@ -17251,6 +18541,8 @@ href="#github-icon"/></svg></a></p>
 // Internationalization Messages
 const Messages = {
   en: {
+    explore_hint: 'Drag to move. Scroll or pinch to zoom. Esc to leave.',
+    explore_failed: 'Explore mode needs WebGPU, which is not available here. Press Esc to leave.',
     center_at_: 'center at ',
     percent_done_after_: '% done after ',
     iters: ' iters',
@@ -17262,6 +18554,8 @@ const Messages = {
     period_: ', period '
   },
   es: {
+    explore_hint: 'Arrastra para mover. Rueda o pellizco para ampliar. Esc para salir.',
+    explore_failed: 'El modo de exploración necesita WebGPU, que no está disponible aquí. Pulsa Esc para salir.',
     center_at_: 'centro en ',
     percent_done_after_: '% completado después de ',
     iters: ' iteraciones',
@@ -17273,6 +18567,8 @@ const Messages = {
     period_: ', período '
   },
   zh: {
+    explore_hint: '拖动以移动，滚动或双指缩放，按 Esc 退出。',
+    explore_failed: '探索模式需要 WebGPU，此处不可用。按 Esc 退出。',
     center_at_: '中心位于 ',
     percent_done_after_: '% 完成，已迭代 ',
     iters: ' 次',
@@ -17284,6 +18580,8 @@ const Messages = {
     period_: ' 后发散，周期 '
   },
   'zh-TW': {
+    explore_hint: '拖曳以移動，捲動或雙指縮放，按 Esc 離開。',
+    explore_failed: '探索模式需要 WebGPU，此處無法使用。按 Esc 離開。',
     center_at_: '中心位於 ',
     percent_done_after_: '% 完成，已迭代 ',
     iters: ' 次',
@@ -17295,6 +18593,8 @@ const Messages = {
     period_: ' 後發散，週期 '
   },
   ar: {
+    explore_hint: 'اسحب للتحريك. مرّر أو اقرص للتكبير. Esc للخروج.',
+    explore_failed: 'يحتاج وضع الاستكشاف إلى WebGPU وهو غير متاح هنا. اضغط Esc للخروج.',
     center_at_: 'المركز في ',
     percent_done_after_: '% مكتمل بعد ',
     iters: ' تكرار',
@@ -17306,6 +18606,8 @@ const Messages = {
     period_: '، الفترة '
   },
   id: {
+    explore_hint: 'Seret untuk menggeser. Gulir atau cubit untuk zoom. Esc untuk keluar.',
+    explore_failed: 'Mode jelajah memerlukan WebGPU, yang tidak tersedia di sini. Tekan Esc untuk keluar.',
     center_at_: 'pusat di ',
     percent_done_after_: '% selesai setelah ',
     iters: ' iterasi',
@@ -17317,6 +18619,8 @@ const Messages = {
     period_: ', periode '
   },
   pt: {
+    explore_hint: 'Arraste para mover. Role ou pince para ampliar. Esc para sair.',
+    explore_failed: 'O modo de exploração precisa de WebGPU, que não está disponível aqui. Pressione Esc para sair.',
     center_at_: 'centro em ',
     percent_done_after_: '% concluído após ',
     iters: ' iterações',
@@ -17328,6 +18632,8 @@ const Messages = {
     period_: ', período '
   },
   fr: {
+    explore_hint: 'Glissez pour déplacer. Molette ou pincement pour zoomer. Échap pour quitter.',
+    explore_failed: 'Le mode exploration nécessite WebGPU, indisponible ici. Appuyez sur Échap pour quitter.',
     center_at_: 'centre à ',
     percent_done_after_: '% terminé après ',
     iters: ' itérations',
@@ -17339,6 +18645,8 @@ const Messages = {
     period_: ', période '
   },
   ja: {
+    explore_hint: 'ドラッグで移動、スクロールかピンチでズーム、Esc で終了。',
+    explore_failed: '探索モードには WebGPU が必要ですが、ここでは利用できません。Esc で終了します。',
     center_at_: '中心: ',
     percent_done_after_: '% 完了、',
     iters: ' 回反復',
@@ -17350,6 +18658,8 @@ const Messages = {
     period_: ' 回反復後に発散、周期 '
   },
   ru: {
+    explore_hint: 'Перетаскивайте для перемещения. Колесо или щипок для масштаба. Esc для выхода.',
+    explore_failed: 'Режиму исследования нужен WebGPU, который здесь недоступен. Нажмите Esc для выхода.',
     center_at_: 'центр в ',
     percent_done_after_: '% завершено после ',
     iters: ' итераций',
@@ -17361,6 +18671,8 @@ const Messages = {
     period_: ', период '
   },
   de: {
+    explore_hint: 'Ziehen zum Bewegen. Scrollen oder Aufziehen zum Zoomen. Esc zum Beenden.',
+    explore_failed: 'Der Erkundungsmodus braucht WebGPU, das hier nicht verfügbar ist. Esc zum Beenden.',
     center_at_: 'Zentrum bei ',
     percent_done_after_: '% abgeschlossen nach ',
     iters: ' Iterationen',
