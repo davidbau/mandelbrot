@@ -20,48 +20,57 @@ describe('Precomputed inheritance regressions', () => {
     if (browser) await browser.close();
   }, TEST_TIMEOUT);
 
-  test('computeInheritance rejects converged regions with mismatched derived periods', async () => {
+  test('computeInheritance passes on black only where it is proven', async () => {
     const page = await setupPage(browser);
-
-    await page.goto(`file://${indexPath}?debug=dims:5x5&pixelratio=1&grid=1`, {
+    await page.goto(`file://${indexPath}?debug=dims:40x40&pixelratio=1&grid=1&c=-0.75&z=1`, {
       waitUntil: 'domcontentloaded'
     });
 
     const result = await page.evaluate(() => {
+      // Pretend that every pixel of the parent is black, even outside the set
       const grid = window.explorer.grid;
       const parent = grid.views[0];
-      const width = grid.config.dimsWidth;
-      const centerX = 2;
-      const centerY = 2;
-      const centerIdx = centerY * width + centerX;
+      parent.nn = new Array(grid.config.dimsArea).fill(-10);
+      parent.convergedData = new Map(parent.nn.map((_, i) => [i, { z: [0, 0], p: 2 }]));
+      const child = { size: parent.size, re: parent.re, im: parent.im };
+      const { cIndices } = grid.computeInheritance(parent, child);
 
-      parent.nn = new Array(width * width).fill(0);
-      parent.convergedData = new Map();
-
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const idx = (centerY + dy) * width + (centerX + dx);
-          parent.nn[idx] = -10;
-          parent.convergedData.set(idx, { z: [0, 0], p: 2 });
+      let outside = 0;
+      for (const index of cIndices) {
+        const c = parent.currentc(index);
+        let zr = 0, zi = 0;
+        for (let i = 0; i < 10000; i++) {
+          [zr, zi] = [zr * zr - zi * zi + c[0], 2 * zr * zi + c[4]];
+          if (zr * zr + zi * zi > 4) { outside++; break; }
         }
       }
-
-      const mismatchIdx = (centerY - 1) * width + centerX;
-      parent.convergedData.set(mismatchIdx, { z: [0, 0], p: 4 });
-
-      const child = { size: parent.size, re: parent.re, im: parent.im };
-      const inherited = grid.computeInheritance(parent, child);
-      const inheritedIndices = inherited.packed ?
-        Array.from(inherited.cIndices) :
-        inherited.converged.map(item => item.index);
-      return {
-        centerIdx,
-        inherited: inheritedIndices
-      };
+      return { inherited: cIndices.length, outside };
     });
 
-    expect(result.inherited).not.toContain(result.centerIdx);
+    expect(result.inherited).toBeGreaterThan(50);
+    expect(result.outside).toBe(0);
+    await page.close();
+  }, TEST_TIMEOUT);
 
+  test('computeInheritance lines up views that are closer than double precision', async () => {
+    const page = await setupPage(browser);
+    await page.goto(`file://${indexPath}?debug=dims:40x40&pixelratio=1&grid=1`, {
+      waitUntil: 'domcontentloaded'
+    });
+
+    const iters = await page.evaluate(() => {
+      // Parent colored 5 on the left half and 9 on the right half, at 1e-20 size.
+      // The child is centered a quarter of the way in from the left.
+      const { config } = window.explorer;
+      const w = config.dimsWidth;
+      const parent = { k: 0, size: 1e-20, re: toQD(-0.75), im: toQD(0.1) };
+      parent.nn = Array.from({ length: config.dimsArea }, (_, i) => i % w < w / 2 ? 5 : 9);
+      const child = { k: 1, size: 2e-21, re: toQDAdd(parent.re, toQD(-2.5e-21)), im: parent.im };
+      const { dIndices, ranges } = window.explorer.grid.computeInheritance(parent, child);
+      return { count: dIndices.length, area: config.dimsArea, first: ranges[0], n: ranges.length };
+    });
+
+    expect(iters).toEqual({ count: iters.area, area: iters.area, first: 5, n: 5 });
     await page.close();
   }, TEST_TIMEOUT);
 

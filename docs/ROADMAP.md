@@ -14,8 +14,10 @@ A pixel should be black only when it is proven to be inside the set.
    paint black only after showing that an attracting cycle exists.
 3. **Interior distance.** Inherit black from a coarser view only within a proven
    distance from the boundary, instead of trusting a 3x3 neighborhood.
-4. **Safer color inheritance.** Require a wider uniform neighborhood, and map
-   each child pixel to the nearest parent pixel rather than rounding down.
+4. **Safer color inheritance.** Line up deep views with quad-double subtraction,
+   and map each child pixel to the nearest parent pixel. The first plan also asked
+   for a 5x5 uniform neighborhood, but measurement showed that 3x3 is enough: no
+   errors in tens of millions of samples at 300 random places near the boundary.
 5. **Earlier precision handoff.** Switch from float32 iteration to perturbation
    before float32 rounding shows, at a measured threshold.
 6. **Skipped batches.** A GPU batch that is skipped must not advance the

@@ -1789,20 +1789,172 @@ class View {
   }
 }
 
-// Map a pixel index to complex coordinates using the same convention as GPU/CPU compute.
-function pixelToComplexCoords(centerRe, centerIm, size, dimsWidth, dimsHeight, x, y) {
-  const pixelSize = size / dimsWidth;
-  const xOffset = (x - dimsWidth / 2) * pixelSize;
-  const yOffset = (dimsHeight / 2 - y) * pixelSize;
-  return { re: centerRe + xOffset, im: centerIm + yOffset };
-}
+// Finds pixels of a new view that can be known from the view it zooms into.
+//
+// Colors: a parent pixel whose 8 neighbors all escaped at the same iteration gives
+// that iteration to the child pixels nearest to it.
+//
+// Black: a black neighborhood proves nothing about the gaps between its pixels.
+// So this computes a disk around some of the black pixels in which every point is
+// inside the set (see interiorDistance), and fills the disks.
+class Inheritance {
+  static MAX_ZOOM = 8;          // Beyond this a parent pixel is too coarse for colors
+  static TIME_LIMIT_MS = 40;    // For finding disks, since this runs on the main thread
+  static DOUBLE_PIXEL = 1e-13;  // Smaller pixels need quad-double coordinates
 
-// Map complex coordinates to pixel-space coordinates for a view.
-function complexToPixelCoords(centerRe, centerIm, size, dimsWidth, dimsHeight, re, im) {
-  const pixelSize = size / dimsWidth;
-  const px = (re - centerRe) / pixelSize + dimsWidth / 2;
-  const py = dimsHeight / 2 - (im - centerIm) / pixelSize;
-  return { px, py };
+  constructor(parent, child, config) {
+    this.parent = parent;
+    this.child = child;
+    this.width = config.dimsWidth;
+    this.height = config.dimsHeight;
+    this.exponent = config.exponent;
+    this.pixelSize = child.size / this.width;
+
+    // Position of the child's pixels, in parent pixels. Quad-double subtraction,
+    // because the centers of deep views are equal in double precision.
+    const parentPixel = parent.size / this.width;
+    this.scale = child.size / parent.size;
+    this.left = this.width / 2 * (1 - this.scale) +
+      qdToNumber(toQDSub(child.re, parent.re)) / parentPixel;
+    this.top = this.height / 2 * (1 - this.scale) -
+      qdToNumber(toQDSub(child.im, parent.im)) / parentPixel;
+
+    // Results: 0 = unknown, positive = escaped, negative = inside
+    this.iters = new Int32Array(this.width * this.height);
+    this.cycleOf = new Int32Array(this.width * this.height);  // Index into cycles
+    this.cycles = [];
+  }
+
+  // Index of the parent pixel nearest to child pixel (x, y), or -1 if it is less
+  // than `margin` pixels from the edge.
+  nearestParent(x, y, margin = 0) {
+    const px = Math.round(this.left + x * this.scale);
+    const py = Math.round(this.top + y * this.scale);
+    if (px < margin || px >= this.width - margin ||
+        py < margin || py >= this.height - margin) {
+      return -1;
+    }
+    return py * this.width + px;
+  }
+
+  findColors() {
+    if (this.scale * Inheritance.MAX_ZOOM < 1) return;
+    const nn = this.parent.nn;
+    const checked = new Int8Array(nn.length);  // 1 = uniform, -1 = not
+    for (let y = 0, i = 0; y < this.height; y++) {
+      for (let x = 0; x < this.width; x++, i++) {
+        const p = this.nearestParent(x, y, 1);
+        if (p < 0 || nn[p] <= 0) continue;
+        if (checked[p] === 0) checked[p] = this.isUniform(p) ? 1 : -1;
+        if (checked[p] === 1) this.iters[i] = nn[p];
+      }
+    }
+  }
+
+  isUniform(p) {
+    const nn = this.parent.nn;
+    for (let row = p - this.width; row <= p + this.width; row += this.width) {
+      if (nn[row - 1] !== nn[p] || nn[row] !== nn[p] || nn[row + 1] !== nn[p]) return false;
+    }
+    return true;
+  }
+
+  // Try a grid of points, then finer and finer grids between the disks found so far.
+  findInterior() {
+    const deadline = performance.now() + Inheritance.TIME_LIMIT_MS;
+    for (let step = 64; step >= 4; step /= 2) {
+      for (let y = step / 2; y < this.height; y += step) {
+        for (let x = step / 2; x < this.width; x += step) {
+          if (this.iters[y * this.width + x] !== 0) continue;
+          const p = this.nearestParent(x, y);
+          if (p < 0 || !(this.parent.nn[p] < 0)) continue;
+          if (performance.now() > deadline) return;
+          this.fillDiskAround(x, y, p);
+        }
+      }
+    }
+  }
+
+  fillDiskAround(x, y, p) {
+    const { z, p: period } = this.parent.convergedData.get(p);
+    const right = (x - this.width / 2) * this.pixelSize;
+    const up = (this.height / 2 - y) * this.pixelSize;
+    const center = [...toQD(this.child.re), ...toQD(this.child.im)];
+    const shallow = this.pixelSize > Inheritance.DOUBLE_PIXEL;
+    const convert = shallow ? complexToDoubles : (v => v);
+    const found = interiorDistance(
+      convert(toQDc(z)), complexAdd(convert(center), right, up), period, this.exponent);
+    if (!found) return;
+
+    const cycle = this.cycles.push(found) - 1;
+    const radius = found.distance / this.pixelSize;
+    const y1 = Math.min(this.height - 1, Math.floor(y + radius));
+    for (let cy = Math.max(0, Math.ceil(y - radius)); cy <= y1; cy++) {
+      const half = Math.sqrt(radius * radius - (cy - y) * (cy - y));
+      const x1 = Math.min(this.width - 1, Math.floor(x + half));
+      for (let cx = Math.max(0, Math.ceil(x - half)); cx <= x1; cx++) {
+        const i = cy * this.width + cx;
+        if (this.iters[i] !== 0) continue;
+        const near = this.nearestParent(cx, cy);
+        this.iters[i] = near >= 0 && this.parent.nn[near] < 0 ?
+          this.parent.nn[near] : this.parent.nn[p];
+        this.cycleOf[i] = cycle;
+      }
+    }
+  }
+
+  // Pack the results for PrecomputedPoints: pixel indices sorted by iteration, with
+  // the range [iter, dStart, dCount, cStart, cCount] of each iteration.
+  pack() {
+    const counts = new Map();
+    let dTotal = 0, cTotal = 0;
+    for (const iter of this.iters) {
+      if (iter === 0) continue;
+      const key = Math.abs(iter);
+      if (!counts.has(key)) counts.set(key, { d: 0, c: 0 });
+      if (iter > 0) { counts.get(key).d++; dTotal++; }
+      else { counts.get(key).c++; cTotal++; }
+    }
+
+    const zStride = this.cycles.length ? this.cycles[0].z.length : 2;
+    const packed = {
+      packed: true,
+      dIndices: new Uint32Array(dTotal),
+      cIndices: new Uint32Array(cTotal),
+      cP: new Uint32Array(cTotal),
+      cZ: new Float64Array(cTotal * zStride),
+      zStride,
+      ranges: new Uint32Array(counts.size * 5),
+      knownMask: new Uint8Array(this.iters.length)
+    };
+
+    const next = new Map();  // Where to write the next pixel of each iteration
+    let d = 0, c = 0, r = 0;
+    for (const iter of [...counts.keys()].sort((a, b) => a - b)) {
+      const count = counts.get(iter);
+      packed.ranges.set([iter, d, count.d, c, count.c], r);
+      next.set(iter, { d, c });
+      d += count.d;
+      c += count.c;
+      r += 5;
+    }
+    for (let i = 0; i < this.iters.length; i++) {
+      const iter = this.iters[i];
+      if (iter === 0) continue;
+      packed.knownMask[i] = 1;
+      const write = next.get(Math.abs(iter));
+      if (iter > 0) {
+        packed.dIndices[write.d++] = i;
+      } else {
+        const cycle = this.cycles[this.cycleOf[i]];
+        packed.cIndices[write.c] = i;
+        packed.cP[write.c] = cycle.period;
+        packed.cZ.set(cycle.z, write.c * zStride);
+        write.c++;
+      }
+    }
+    return packed;
+  }
 }
 
 // Manages the array of views and their layout in the grid.
@@ -1859,297 +2011,19 @@ class Grid {
       k, view.size, view.re, view.im, this.config, view.id, inheritedData);
   }
 
-  // Compute which pixels can be inherited from parent view.
-  // Uses 3x3 neighbor uniformity check to ensure safe inheritance.
+  // Find the pixels of a child view that are known from its parent view.
   computeInheritance(parentView, childView) {
-    const parentWidth = this.config.dimsWidth;
-    const parentHeight = this.config.dimsHeight;
-    const childWidth = this.config.dimsWidth;
-    const childHeight = this.config.dimsHeight;
-    const emptyPacked = () => ({
-      packed: true,
-      dIndices: new Uint32Array(0),
-      cIndices: new Uint32Array(0),
-      cP: new Uint32Array(0),
-      cZ: new Float64Array(0),
-      zStride: 2,
-      ranges: new Uint32Array(0),
-      knownMask: new Uint8Array(0)
-    });
-
-    // Compute effective zoom factor between parent and child
-    const zoomFactor = parentView.size / childView.size;
-
-    // Disable inheritance if zoom factor is too large for 3x3 window safety
-    // At >8x, a single parent pixel covers >64 child pixels, making the 9-neighbor
-    // check statistically insufficient to guarantee safety.
-    if (zoomFactor > 8) {
-      console.warn(`Inheritance disabled: zoom factor ${zoomFactor.toFixed(1)}x exceeds safety limit of 8x`);
-      return emptyPacked();
+    const inheritance = new Inheritance(parentView, childView, this.config);
+    inheritance.findColors();
+    inheritance.findInterior();
+    const packed = inheritance.pack();
+    if (hasDebugFlag(this.config, 'inherit')) {
+      const count = packed.dIndices.length + packed.cIndices.length;
+      const total = this.config.dimsArea;
+      console.log(`Inheritance: ${count}/${total} pixels (${(100 * count / total).toFixed(1)}%), ` +
+        `${inheritance.cycles.length} disks from view ${parentView.k} to view ${childView.k}`);
     }
-
-    // Get centers and sizes as doubles (first element of QD arrays)
-    const childCenterRe = qdToNumber(childView.re);
-    const childCenterIm = qdToNumber(childView.im);
-    const childPixelSize = childView.size / childWidth;
-
-    const parentCenterRe = qdToNumber(parentView.re);
-    const parentCenterIm = qdToNumber(parentView.im);
-    const parentPixelSize = parentView.size / parentWidth;
-
-    const uniformCache = new Int8Array(parentWidth * parentHeight);
-    const childXStart = new Int32Array(parentWidth).fill(-1);
-    const childXEnd = new Int32Array(parentWidth).fill(-1);
-    const childYStart = new Int32Array(parentHeight).fill(-1);
-    const childYEnd = new Int32Array(parentHeight).fill(-1);
-
-    const scale = childPixelSize / parentPixelSize;
-    const xBase = (childCenterRe - parentCenterRe) / parentPixelSize +
-      parentWidth / 2 - (childWidth / 2) * scale;
-    const yBase = parentHeight / 2 - (childCenterIm - parentCenterIm) / parentPixelSize -
-      (childHeight / 2) * scale;
-    for (let cx = 0; cx < childWidth; cx++) {
-      const px = Math.floor(xBase + cx * scale);
-      if (px >= 0 && px < parentWidth) {
-        if (childXStart[px] === -1) childXStart[px] = cx;
-        childXEnd[px] = cx;
-      }
-    }
-    for (let cy = 0; cy < childHeight; cy++) {
-      const py = Math.floor(yBase + cy * scale);
-      if (py >= 0 && py < parentHeight) {
-        if (childYStart[py] === -1) childYStart[py] = cy;
-        childYEnd[py] = cy;
-      }
-    }
-
-    const corners = [
-      pixelToComplexCoords(childCenterRe, childCenterIm, childView.size, childWidth, childHeight, 0, 0),
-      pixelToComplexCoords(childCenterRe, childCenterIm, childView.size, childWidth, childHeight, childWidth - 1, 0),
-      pixelToComplexCoords(childCenterRe, childCenterIm, childView.size, childWidth, childHeight, 0, childHeight - 1),
-      pixelToComplexCoords(childCenterRe, childCenterIm, childView.size, childWidth, childHeight, childWidth - 1, childHeight - 1)
-    ];
-    let minPxFloat = Infinity;
-    let maxPxFloat = -Infinity;
-    let minPyFloat = Infinity;
-    let maxPyFloat = -Infinity;
-    for (const corner of corners) {
-      const parentCoord = complexToPixelCoords(
-        parentCenterRe, parentCenterIm, parentView.size, parentWidth, parentHeight,
-        corner.re, corner.im);
-      minPxFloat = Math.min(minPxFloat, parentCoord.px);
-      maxPxFloat = Math.max(maxPxFloat, parentCoord.px);
-      minPyFloat = Math.min(minPyFloat, parentCoord.py);
-      maxPyFloat = Math.max(maxPyFloat, parentCoord.py);
-    }
-    const minPx = Math.max(1, Math.floor(minPxFloat));
-    const maxPx = Math.min(parentWidth - 2, Math.floor(maxPxFloat));
-    const minPy = Math.max(1, Math.floor(minPyFloat));
-    const maxPy = Math.min(parentHeight - 2, Math.floor(maxPyFloat));
-
-    const rangeMinPx = Math.max(0, minPx - 1);
-    const rangeMaxPx = Math.min(parentWidth - 1, maxPx + 1);
-    const rangeMinPy = Math.max(0, minPy - 1);
-    const rangeMaxPy = Math.min(parentHeight - 1, maxPy + 1);
-    const keyMap = new Int32Array(parentWidth * parentHeight);
-    const runMap = new Uint8Array(parentWidth * parentHeight);
-
-    for (let py = rangeMinPy; py <= rangeMaxPy; py++) {
-      for (let px = rangeMinPx; px <= rangeMaxPx; px++) {
-        const parentIdx = py * parentWidth + px;
-        const parentIter = parentView.nn[parentIdx];
-        if (parentIter === 0) continue;
-        if (parentIter > 0) {
-          keyMap[parentIdx] = parentIter;
-          continue;
-        }
-        const centerConverged = parentView.convergedData.get(parentIdx);
-        if (!centerConverged) continue;
-        keyMap[parentIdx] = -centerConverged.p;
-      }
-    }
-
-    for (let py = rangeMinPy; py <= rangeMaxPy; py++) {
-      for (let px = rangeMaxPx; px >= rangeMinPx; px--) {
-        const idx = py * parentWidth + px;
-        const key = keyMap[idx];
-        if (key === 0) {
-          runMap[idx] = 0;
-          continue;
-        }
-        if (px === rangeMaxPx) {
-          runMap[idx] = 1;
-          continue;
-        }
-        const rightIdx = idx + 1;
-        if (keyMap[rightIdx] === key) {
-          runMap[idx] = Math.min(3, runMap[rightIdx] + 1);
-        } else {
-          runMap[idx] = 1;
-        }
-      }
-    }
-
-    for (let py = minPy; py <= maxPy; py++) {
-      for (let px = minPx; px <= maxPx; px++) {
-        const parentIdx = py * parentWidth + px;
-        const key = keyMap[parentIdx];
-        if (key === 0) {
-          uniformCache[parentIdx] = -1;
-          continue;
-        }
-        let uniform = true;
-        for (let dy = -1; dy <= 1 && uniform; dy++) {
-          const rowIdx = (py + dy) * parentWidth + (px - 1);
-          if (keyMap[rowIdx] !== key || runMap[rowIdx] < 3) {
-            uniform = false;
-          }
-        }
-        uniformCache[parentIdx] = uniform ? 1 : -1;
-      }
-    }
-
-    const iterCounts = new Map();
-    let totalDiverged = 0;
-    let totalConverged = 0;
-    let zStride = 2;
-    let zStrideSet = false;
-
-    for (let py = minPy; py <= maxPy; py++) {
-      const cyStart = childYStart[py];
-      if (cyStart === -1) continue;
-      const cyEnd = childYEnd[py];
-      const yCount = cyEnd - cyStart + 1;
-      for (let px = minPx; px <= maxPx; px++) {
-        const cxStart = childXStart[px];
-        if (cxStart === -1) continue;
-        if (uniformCache[py * parentWidth + px] !== 1) continue;
-
-        const parentIdx = py * parentWidth + px;
-        const parentIter = parentView.nn[parentIdx];
-        if (parentIter === 0) continue;
-        const cxEnd = childXEnd[px];
-        const count = (cxEnd - cxStart + 1) * yCount;
-        if (parentIter > 0) {
-          const entry = iterCounts.get(parentIter) || { dCount: 0, cCount: 0 };
-          entry.dCount += count;
-          iterCounts.set(parentIter, entry);
-          totalDiverged += count;
-        } else {
-          const centerConverged = parentView.convergedData.get(parentIdx);
-          if (!centerConverged) continue;
-          if (!zStrideSet && centerConverged.z && centerConverged.z.length > 2) {
-            zStride = centerConverged.z.length;
-            zStrideSet = true;
-          }
-          const iterKey = -parentIter;
-          const entry = iterCounts.get(iterKey) || { dCount: 0, cCount: 0 };
-          entry.cCount += count;
-          iterCounts.set(iterKey, entry);
-          totalConverged += count;
-        }
-      }
-    }
-
-    const totalInherited = totalDiverged + totalConverged;
-    if (totalInherited === 0) {
-      return emptyPacked();
-    }
-    const dIndices = new Uint32Array(totalDiverged);
-    const cIndices = new Uint32Array(totalConverged);
-    const cP = new Uint32Array(totalConverged);
-    const cZ = new Float64Array(totalConverged * zStride);
-    const knownMask = new Uint8Array(childWidth * childHeight);
-    const iterEntries = Array.from(iterCounts.entries()).sort((a, b) => a[0] - b[0]);
-    const ranges = new Uint32Array(iterEntries.length * 5);
-    const iterWrite = new Map();
-    let dOffset = 0;
-    let cOffset = 0;
-    for (let i = 0; i < iterEntries.length; i++) {
-      const [iter, counts] = iterEntries[i];
-      const dStart = dOffset;
-      const cStart = cOffset;
-      ranges[i * 5] = iter;
-      ranges[i * 5 + 1] = dStart;
-      ranges[i * 5 + 2] = counts.dCount;
-      ranges[i * 5 + 3] = cStart;
-      ranges[i * 5 + 4] = counts.cCount;
-      iterWrite.set(iter, { dWrite: dStart, cWrite: cStart });
-      dOffset += counts.dCount;
-      cOffset += counts.cCount;
-    }
-
-    for (let py = minPy; py <= maxPy; py++) {
-      const cyStart = childYStart[py];
-      if (cyStart === -1) continue;
-      const cyEnd = childYEnd[py];
-      for (let px = minPx; px <= maxPx; px++) {
-        const cxStart = childXStart[px];
-        if (cxStart === -1) continue;
-        if (uniformCache[py * parentWidth + px] !== 1) continue;
-
-        const parentIdx = py * parentWidth + px;
-        const parentIter = parentView.nn[parentIdx];
-        if (parentIter === 0) continue;
-        const isConverged = parentIter < 0;
-        const centerConverged = isConverged ?
-          parentView.convergedData.get(parentIdx) : null;
-        if (isConverged && !centerConverged) continue;
-        const cxEnd = childXEnd[px];
-
-        if (parentIter > 0) {
-          const writer = iterWrite.get(parentIter);
-          let dWrite = writer.dWrite;
-          for (let cy = cyStart; cy <= cyEnd; cy++) {
-            const rowBase = cy * childWidth;
-            for (let cx = cxStart; cx <= cxEnd; cx++) {
-              const childIdx = rowBase + cx;
-              dIndices[dWrite++] = childIdx;
-              knownMask[childIdx] = 1;
-            }
-          }
-          writer.dWrite = dWrite;
-        } else {
-          const iterKey = -parentIter;
-          const writer = iterWrite.get(iterKey);
-          let cWrite = writer.cWrite;
-          const z = centerConverged.z || [];
-          const zLen = Math.min(zStride, z.length);
-          for (let cy = cyStart; cy <= cyEnd; cy++) {
-            const rowBase = cy * childWidth;
-            for (let cx = cxStart; cx <= cxEnd; cx++) {
-              const childIdx = rowBase + cx;
-              cIndices[cWrite] = childIdx;
-              cP[cWrite] = centerConverged.p;
-              const zOffset = cWrite * zStride;
-              for (let k = 0; k < zLen; k++) {
-                cZ[zOffset + k] = z[k];
-              }
-              knownMask[childIdx] = 1;
-              cWrite++;
-            }
-          }
-          writer.cWrite = cWrite;
-        }
-      }
-    }
-
-    // Log inheritance stats if debug flag set
-    if (this.config.debug && this.config.debug.includes('inherit')) {
-      const total = childWidth * childHeight;
-      console.log(`Inheritance: ${totalInherited}/${total} pixels (${(100 * totalInherited / total).toFixed(1)}%) from parent view ${parentView.k} to child view ${childView.k}`);
-    }
-
-    return {
-      packed: true,
-      dIndices,
-      cIndices,
-      cP,
-      cZ,
-      zStride,
-      ranges,
-      knownMask
-    };
+    return packed;
   }
 
   removeView(k) {
@@ -5508,15 +5382,6 @@ var lastScriptLineNumber = navigator.webdriver ? 0 :
 <script id="workerCode" type="text/webworker">
 // Constants
 const MAX_CHAOTIC_ITERATIONS = 100000;
-
-// Helper function to check debug flags
-function hasDebugFlag(config, flag) {
-  const debug = config?.debug;
-  if (!debug) return false;
-  const parts = debug.split(',').map(f => f.trim());
-  return parts.some(p => p === flag || p.startsWith(flag + '='));
-}
-
 
 // Utility class for managing precomputed pixel data inherited from parent views.
 // Used by all board types to skip computation for pixels known from parent.
@@ -15692,16 +15557,48 @@ function isAttracting(distance, derR, derI, curvR, curvI) {
   return der + 4 * distance * Math.hypot(curvR, curvI) / gap < 1;
 }
 
+// Complex numbers for the cycle functions below are either [re, im] in float64 or
+// quad-double with 8 elements, so that shallow views are fast and deep ones exact.
+function complexAdd(z, re, im) {
+  if (z.length === 2) return [z[0] + re, z[1] + im];
+  return [...toQDAdd(z.slice(0, 4), toQD(re)), ...toQDAdd(z.slice(4, 8), toQD(im))];
+}
+
+function complexToDoubles(z) {
+  if (z.length === 2) return z;
+  return [qdToNumber(z.slice(0, 4)), qdToNumber(z.slice(4, 8))];
+}
+
+// a - b as doubles
+function complexDifference(a, b) {
+  if (a.length === 2) return [a[0] - b[0], a[1] - b[1]];
+  return [qdToNumber(toQDSub(a.slice(0, 4), b.slice(0, 4))),
+          qdToNumber(toQDSub(a.slice(4, 8), b.slice(4, 8)))];
+}
+
+// z^exponent + c
+function mandelbrotStep(z, c, exponent) {
+  if (z.length === 2) {
+    let [r, i] = z;
+    for (let k = 1; k < exponent; k++) [r, i] = [r * z[0] - i * z[1], r * z[1] + i * z[0]];
+    return [r + c[0], i + c[1]];
+  }
+  const zr = z.slice(0, 4), zi = z.slice(4, 8);
+  let r = zr, i = zi;
+  for (let k = 1; k < exponent; k++) {
+    [r, i] = [toQDSub(toQDMul(r, zr), toQDMul(i, zi)),
+              toQDAdd(toQDMul(r, zi), toQDMul(i, zr))];
+  }
+  return [...toQDAdd(r, c.slice(0, 4)), ...toQDAdd(i, c.slice(4, 8))];
+}
+
 // Follow z once around a cycle: F(z) = the result of `period` steps of
-// z -> z^exponent + c. z and c are quad-double complex (8 elements) so this works
-// at any depth. Returns F(z) and its derivatives in z and c as doubles.
+// z -> z^exponent + c. Returns F(z) and its derivatives in z and c as doubles.
 function goAroundCycle(z, c, period, exponent) {
-  const cr = c.slice(0, 4), ci = c.slice(4, 8);
-  let zr = z.slice(0, 4), zi = z.slice(4, 8);
   const mul = (a, b) => [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
   let dz = [1, 0], dc = [0, 0], dzz = [0, 0], dzc = [0, 0];
   for (let i = 0; i < period; i++) {
-    const w = [qdToNumber(zr), qdToNumber(zi)];
+    const w = complexToDoubles(z);
     let pow = [1, 0];  // w^(exponent-2)
     for (let k = 2; k < exponent; k++) pow = mul(pow, w);
     const f2 = [exponent * (exponent - 1) * pow[0], exponent * (exponent - 1) * pow[1]];
@@ -15713,15 +15610,17 @@ function goAroundCycle(z, c, period, exponent) {
     dzc = mul(f1, dzc); dzc[0] += zc[0]; dzc[1] += zc[1];
     dz = mul(f1, dz);
     dc = mul(f1, dc); dc[0] += 1;
-    let pr = zr, pi = zi;
-    for (let k = 1; k < exponent; k++) {
-      [pr, pi] = [toQDSub(toQDMul(pr, zr), toQDMul(pi, zi)),
-                  toQDAdd(toQDMul(pr, zi), toQDMul(pi, zr))];
-    }
-    zr = toQDAdd(pr, cr);
-    zi = toQDAdd(pi, ci);
+    z = mandelbrotStep(z, c, exponent);
   }
-  return { z: [...zr, ...zi], dz, dc, dzz, dzc };
+  return { z, dz, dc, dzz, dzc };
+}
+
+// Helper function to check debug flags
+function hasDebugFlag(config, flag) {
+  const debug = config?.debug;
+  if (!debug) return false;
+  const parts = debug.split(',').map(f => f.trim());
+  return parts.some(p => p === flag || p.startsWith(flag + '='));
 }
 
 // Is there an attracting cycle of this period near z? The same Newton's method in
@@ -15765,18 +15664,55 @@ function refineCycle(z, c, period, exponent) {
     const around = goAroundCycle(z, c, period, exponent);
     const [r, i] = [1 - around.dz[0], -around.dz[1]];
     const size = r * r + i * i;
-    const dr = qdToNumber(toQDSub(around.z.slice(0, 4), z.slice(0, 4)));
-    const di = qdToNumber(toQDSub(around.z.slice(4, 8), z.slice(4, 8)));
+    const [dr, di] = complexDifference(around.z, z);
     const moveR = (dr * r + di * i) / size, moveI = (di * r - dr * i) / size;
     const move = Math.hypot(moveR, moveI);
     if (!(move < 1)) return null;
-    z = [...toQDAdd(z.slice(0, 4), toQD(moveR)), ...toQDAdd(z.slice(4, 8), toQD(moveI))];
+    z = complexAdd(z, moveR, moveI);
     // Newton's method doubles the number of correct digits at each step
     if (move < 1e-9) {
       return Math.hypot(...around.dz) < 1 ? { ...around, z } : null;
     }
   }
   return null;
+}
+
+// Given z near an attracting cycle of c, find how far c is from the boundary of the
+// set: every point within the returned distance of c is also inside. Returns
+// { distance, z, period } with the exact cycle, or null if there is none near z.
+//
+// The multiplier of the cycle, dz, maps the component of the set around c onto the
+// unit disk, wrapping around it exponent-1 times. So w = dz^(1/(exponent-1)) maps it
+// one-to-one, (1 - |w|^2) / |dw/dc| is the component's conformal radius seen from c,
+// and by the Koebe 1/4 theorem the boundary is at least a quarter of that away.
+// This needs the shortest period: a multiple would give too much.
+function interiorDistance(z, c, period, exponent) {
+  let cycle = refineCycle(z, c, period, exponent);
+  if (!cycle) return null;
+  for (let factor = 2, rest = period; rest > 1; factor++) {
+    if (factor * factor > rest) factor = rest;  // What is left is prime
+    while (rest % factor === 0) {
+      rest /= factor;
+      // c has only one attracting cycle, so if this finds one it is the same one
+      const shorter = refineCycle(cycle.z, c, period / factor, exponent);
+      if (shorter) {
+        cycle = shorter;
+        period /= factor;
+      }
+    }
+  }
+  const [a, b] = cycle.dz;
+  // d(dz)/dc along the cycle, which itself moves by dc / (1 - dz)
+  const gap = (1 - a) * (1 - a) + b * b;
+  const moveR = (cycle.dc[0] * (1 - a) - cycle.dc[1] * b) / gap;
+  const moveI = (cycle.dc[1] * (1 - a) + cycle.dc[0] * b) / gap;
+  const slope = Math.hypot(
+    cycle.dzc[0] + cycle.dzz[0] * moveR - cycle.dzz[1] * moveI,
+    cycle.dzc[1] + cycle.dzz[0] * moveI + cycle.dzz[1] * moveR);
+  const wraps = exponent - 1;
+  const w = Math.pow(Math.hypot(a, b), 1 / wraps);
+  const wSlope = slope * Math.pow(w, 1 - wraps) / wraps;
+  return { distance: (1 - w * w) / wSlope / 4, z: cycle.z, period };
 }
 
 // Additional shared utility function for tracking cycles.

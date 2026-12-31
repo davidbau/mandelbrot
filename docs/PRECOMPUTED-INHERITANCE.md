@@ -1,6 +1,6 @@
 # Precomputed Inheritance
 
-One of the most significant optimizations in the explorer is **Precomputed Inheritance**. When zooming in, the new "child" view often overlaps significantly with the "parent" view. Instead of re-calculating every pixel from scratch, we can mathematically prove that certain pixels in the new view *must* have the same value as corresponding pixels in the parent view.
+One of the most significant optimizations in the explorer is **Precomputed Inheritance**. When zooming in, the new "child" view often overlaps significantly with the "parent" view. Instead of re-calculating every pixel from scratch, the explorer reuses what the parent view shows wherever that is safe.
 
 This document explains the logic, safety checks, and data structures involved in this optimization.
 
@@ -8,10 +8,12 @@ This document explains the logic, safety checks, and data structures involved in
 
 When a user zooms in, the new viewport is a subset of the previous viewport (scaled up).
 
-1.  **Mapping**: For every pixel in the new (child) view, we calculate its complex coordinate `c`.
-2.  **Lookup**: We find which pixel in the old (parent) view corresponds to `c`.
-3.  **Safety Check**: If the parent pixel and its neighbors are "stable" (uniform), we inherit the result.
-4.  **Pre-filling**: These inherited results are stored as "Precomputed Points" and injected into the calculation engine, skipping the expensive GPU/CPU work for those specific points.
+1.  **Mapping**: For each child pixel, find the nearest parent pixel.
+2.  **Colors**: Copy the iteration of a parent pixel whose neighborhood is uniform.
+3.  **Black**: Fill disks that are proven to lie inside the set.
+4.  **Pre-filling**: Send these "precomputed points" to the board, which skips them.
+
+The `Inheritance` class in `index.html` does this on the main thread.
 
 ## Board Support
 
@@ -29,50 +31,41 @@ All board types support precomputed inheritance:
 
 ## 1. Coordinate Mapping
 
-Because the explorer uses high-precision coordinates (Double-Double or Quad-Double), we cannot simply scale integer pixel coordinates. We must map through the complex plane:
+A child pixel `(x, y)` lies at `(left + x * scale, top + y * scale)` in units of
+parent pixels, where `scale` is the ratio of the view sizes. `left` and `top` depend on
+the difference between the two centers. That difference is computed in quad-double
+precision and only then rounded, because past a zoom of about 1e13 the centers are
+equal in double precision.
 
-```
-Child Pixel (x, y)
-  -> Complex Coordinate (re, im)
-  -> Parent Pixel (px, py)
-```
+## 2. What Can Be Inherited
 
-We compute `(re, im)` using the child's center and size, then project that back to the parent's grid. If `(px, py)` lands within the bounds of the parent view, it is a candidate for inheritance.
+### Colors: a uniform 3x3 neighborhood
 
-## 2. The Safety Check (3x3 Uniformity)
+A parent pixel passes on its iteration only if its 8 neighbors escaped at exactly
+the same iteration. In principle a thin filament could pass between the pixels, but
+iterations change quickly near a filament. In tens of millions of samples at 300
+random places near the boundary this rule made no errors, and wider neighborhoods only
+inherited less. Colors are not inherited when zooming by more than 8x.
 
-We cannot simply copy the value of the nearest parent pixel. The parent grid is coarser; a single parent pixel might split into 4, 16, or more child pixels. If that parent pixel sat on the boundary of the Mandelbrot set, some of its children might be inside and some outside.
+### Black: disks proven to be inside
 
-To ensure safety, we require **3x3 Uniformity**. We look at the parent pixel `(px, py)` and its 8 immediate neighbors.
+A black neighborhood proves nothing about the gaps between its pixels. Near a pinch
+point of the set, a coarse view can look solid black where a finer view has colored
+channels. So black is not copied from pixels at all.
 
-### Zoom Factor Limit
+Instead, `interiorDistance()` starts from a black pixel's known cycle and computes a
+radius within which every point is inside the set:
 
-At very high zoom factors, a single parent pixel covers many child pixels, making the 3x3 check statistically insufficient:
-- **>5x zoom**: Warning logged (3x3 window may be insufficient)
-- **>8x zoom**: Inheritance disabled entirely for safety
+1.  Newton's method moves `z` exactly onto the attracting cycle of the child's `c`.
+2.  The cycle is reduced to its shortest period.
+3.  The cycle's multiplier maps the component of the set around `c` onto the unit
+    disk. Its derivative with respect to `c` gives the conformal radius of the
+    component, and by the Koebe 1/4 theorem the boundary is at least a quarter of that
+    radius away.
 
-### For Diverged Points (Outside the Set)
-If the central parent pixel escaped at iteration `N`, we inherit this value **only if** all 8 neighbors also escaped at exactly iteration `N`. This implies we are in a solid band of color (a "dwelling"), far from the chaotic boundary.
-
-### For Converged Points (Inside the Set)
-If the central parent pixel converged to a cycle, we inherit **only if**:
-1.  All 8 neighbors also converged.
-2.  All 8 neighbors have the same **derived period**.
-
-**Crucial Detail: Periods vs. Iterations**
-
-In the current architecture, converged points store `p` as the *absolute iteration* where convergence was detected (e.g., 105 or 108), not the period length (e.g., 3).
-*   Pixel A might detect convergence at iteration 105.
-*   Pixel B might detect convergence at iteration 108.
-*   Both are Period 3.
-
-If we strictly compared `p` (105 vs 108), we would fail to inherit valid regions. Instead, we compare their derived periods:
-```javascript
-if (fibonacciPeriod(neighbor.p) === fibonacciPeriod(center.p)) {
-  // Safe to inherit
-}
-```
-This robust check allows us to inherit solid black regions without introducing "cracks" where the specific detection iteration shifted slightly.
+`findInterior()` tries a coarse grid of child pixels, then finer grids between the disks
+found so far, for at most 40 ms. Typically this covers over 90% of the black pixels.
+Black pixels that are not covered are computed as usual.
 
 ## 3. Data Storage: PrecomputedPoints
 
@@ -84,8 +77,8 @@ We do not store a full grid. Instead, we use **TypedArrays** to store only the k
 
 *   `dIndices: Uint32Array` - Pixel indices for diverged points
 *   `cIndices: Uint32Array` - Pixel indices for converged points
-*   `cP: Uint32Array` - Period values (absolute iterations) for converged points
-*   `cZ: Float64Array` - Final `z` coordinates (for resuming perturbation)
+*   `cP: Uint32Array` - Length of the cycle for converged points
+*   `cZ: Float64Array` - A point on the cycle, for drawing orbits
 *   `rangeMap: Map<iter, {dStart, dCount, cStart, cCount}>` - Index ranges by iteration
 
 ### PrecomputedPoints API
@@ -212,18 +205,9 @@ This helps visualize which pixels are being inherited from the parent view.
 
 ## 8. Performance
 
-### Expected Improvement
-
-- **Typical case**: 50-70% of child pixels inherited
-- **Best case** (deep in cardioid): 80-90% inherited
-- **Worst case** (chaotic boundary): <10% inherited
-
-### Inheritance Scan Optimizations
-
-- Precompute parent uniformity in the parent rectangle once, then reuse it for child pixels.
-- Cache child→parent index mapping per row/column to avoid repeated coordinate math.
-- Iterate parent pixels and fill child runs that map to the same parent index.
-- Pack inheritance results into typed arrays on the main thread and transfer buffers to workers.
+How much is inherited depends on the view: from everything inside a large component
+to very little in a chaotic region. Results are packed into typed arrays, whose buffers
+are transferred to the worker without copying.
 
 ### Microbenchmark Helper
 
@@ -241,7 +225,7 @@ The sparse TypedArray format is efficient:
 
 | Step | Action |
 | :--- | :--- |
-| **Grid** | Calculates `diverged` and `converged` arrays using 3x3 safety check |
+| **Grid** | `Inheritance` finds uniform colors and proven black disks |
 | **Worker** | Receives arrays, initializes `PrecomputedPoints` with TypedArrays |
 | **Compute** | Runs normally (GPU/CPU), skipping precomputed pixels |
 | **Flush** | At iteration `N`, `PrecomputedPoints` injects known results |

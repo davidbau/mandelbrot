@@ -53,4 +53,50 @@ describe('Attracting cycles', () => {
     });
     expect(error).toBeLessThan(1e-17);
   }, TIMEOUT);
+
+  test('interior distance is right where the boundary is known', async () => {
+    const measure = (...args) => page.evaluate(args => interiorDistance(...args), args);
+    // The period-2 component is a disk of radius 1/4 around -1
+    const middle = await measure([0.05, 0], [-1, 0], 2, 2);
+    expect(middle.distance).toBeCloseTo(1 / 16, 8);
+    // Four times the shortest period gives the same answer
+    const longer = await measure([0.05, 0], [-1, 0], 8, 2);
+    expect(longer.period).toBe(2);
+    expect(longer.distance).toBeCloseTo(1 / 16, 8);
+    expect(await measure([0.5, 0], [0.26, 0], 1, 2)).toBeNull();
+  }, TIMEOUT);
+
+  test('interior distance never reaches the boundary', async () => {
+    // The main component for each exponent is bounded by z - z^n with |n z^(n-1)| = 1
+    const worst = await page.evaluate(() => {
+      let worst = 0;
+      for (const n of [2, 3, 4, 5]) {
+        const rim = Math.pow(1 / n, 1 / (n - 1));
+        const cOf = (r, t) => [r * Math.cos(t) - r ** n * Math.cos(n * t),
+                               r * Math.sin(t) - r ** n * Math.sin(n * t)];
+        const boundary = [];
+        for (let t = 0; t < 6.2832; t += 0.001) boundary.push(cOf(rim, t));
+        for (let r = 0.05; r < 1; r += 0.09) {
+          for (let t = 0.1; t < 6.2; t += 0.3) {
+            const c = cOf(rim * r, t);
+            const z = [rim * r * Math.cos(t), rim * r * Math.sin(t)];
+            const { distance } = interiorDistance(z, c, 1, n);
+            const actual = Math.min(...boundary.map(b => Math.hypot(b[0] - c[0], b[1] - c[1])));
+            worst = Math.max(worst, distance / actual);
+          }
+        }
+      }
+      return worst;
+    });
+    expect(worst).toBeGreaterThan(0.2);
+    expect(worst).toBeLessThan(1);
+  }, TIMEOUT);
+
+  test('quad-double and float64 give the same interior distance', async () => {
+    const [shallow, deep] = await page.evaluate(() => [
+      interiorDistance([0.05, 0], [-1.05, 0.1], 2, 2),
+      interiorDistance(toQDc([0.05, 0]), toQDc([-1.05, 0.1]), 2, 2)
+    ].map(r => r.distance));
+    expect(deep).toBeCloseTo(shallow, 10);
+  }, TIMEOUT);
 });
