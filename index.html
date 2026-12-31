@@ -7662,7 +7662,7 @@ class GpuBaseBoard extends Board {
     this.effort = 20;  // Default for GPU boards, overridden by subclasses
     this.minBatchIters = 17;  // GPU boards need minimum iterations per batch to amortize overhead
     this.batchSizer = new BatchSizer();
-    this.maxBatchIters = 134567;  // Cap to avoid very long batches with few pixels
+    this.maxBatchIters = 1 << 20;
 
     // Initialize batch tracking state (will be fully setup in initResultsReadback)
     // This ensures batchesToReadback is defined for precomputed points processed before GPU init.
@@ -12530,6 +12530,53 @@ class GpuZhuoranBaseBoard extends GpuBaseBoard {
   // Subclasses must define: static BYTES_PER_PIXEL, static STRIDE
   // PixelState layout: orig_index, iter, status, period, ... (orig_index at offset 0)
 
+  // Extend the reference orbit for the next batch, for a limited time. Returns the number
+  // of iterations that the orbit has room for.
+  prepareReferenceOrbit(iterations) {
+    const deadline = performance.now() + BatchSizer.TARGET_MS;
+    const needed = Math.min(this.it + iterations, REFERENCE_CAPACITY);
+    while (!this.refOrbitEscaped && this.refIterations < needed) {
+      this.extendReferenceOrbit();
+      if (this.refIterations % 256 === 0 && performance.now() > deadline) break;
+    }
+    if (this.refIterations >= REFERENCE_CAPACITY && !this.refOrbitLoop.enabled) {
+      this.refOrbitLoop = findReferenceOrbitLoop(this);
+    }
+    if (this.refOrbitEscaped || this.refIterations >= needed) return iterations;
+    return Math.max(BatchSizer.FEWEST, this.refIterations - this.it);
+  }
+
+  // Bring the table for skipping iterations up to the end of the reference orbit.
+  uploadSkipTable() {
+    if (!this.skipTable) {
+      const halfDiagonal = this.size / 2 * Math.hypot(1, 1 / this.config.aspectRatio);
+      this.skipTable = new SkipTable(this.config.exponent, halfDiagonal);
+      this.uploadedBlocks = 0;
+    }
+    const { skipTable } = this;
+    while (skipTable.points < this.refIterations) {
+      const z = this.getRefOrbit(skipTable.points + 1);
+      skipTable.addPoint(this.getRefReal(z), this.getRefImag(z));
+    }
+    if (!this.buffers.skipBlocks || this.buffers.skipBlocks.size < skipTable.data.byteLength) {
+      this.buffers.skipBlocks?.destroy();
+      this.buffers.skipBlocks = this.device.createBuffer({
+        size: skipTable.data.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        label: 'Skip table'
+      });
+      this.uploadedBlocks = 0;
+      this.createBindGroup();
+    }
+    if (this.uploadedBlocks < skipTable.blocks) {
+      const start = this.uploadedBlocks * SkipTable.FIELDS;
+      const end = skipTable.blocks * SkipTable.FIELDS;
+      this.device.queue.writeBuffer(
+        this.buffers.skipBlocks, start * 4, skipTable.data, start, end - start);
+      this.uploadedBlocks = skipTable.blocks;
+    }
+  }
+
   // Initialize double-buffering and compaction state (call from subclass constructor)
   initDoubleBuffering() {
     this.stagingBufferIndex = 0;
@@ -12847,6 +12894,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   }
 
   createBindGroup() {
+    if (!this.buffers.skipBlocks) return;  // uploadSkipTable() creates it, then calls this
     // Unified 5-binding layout for maximum cache coherency
     this.bindGroup = this.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
@@ -12855,7 +12903,8 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         { binding: 1, resource: { buffer: this.buffers.pixels } },
         { binding: 2, resource: { buffer: this.buffers.iters } },
         { binding: 3, resource: { buffer: this.buffers.results } },
-        { binding: 4, resource: { buffer: this.buffers.lock } }
+        { binding: 4, resource: { buffer: this.buffers.lock } },
+        { binding: 5, resource: { buffer: this.buffers.skipBlocks } }
       ],
       label: 'Perturbation bind group'
     });
@@ -12868,7 +12917,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   }
 
   async createComputePipeline() {
-    const shaderCode = WGSL_ATTRACTION + `
+    const shaderCode = WGSL_ATTRACTION + WGSL_SKIP + `
       struct Params {
         dims_width: u32,
         dims_height: u32,
@@ -13127,47 +13176,77 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
               attraction, vec2<f32>(curr_total_r, curr_total_i), params.exponent, params.sigma);
           }
 
-          // Perturbation iteration using binomial expansion (Horner's method)
-          // (z_ref+dz)^n - z_ref^n = sum(k=1 to n) C(n,k) * z_ref^(n-k) * dz^k
-          // Computed as: dz * (C(n,1)*z_ref^(n-1) + dz * (C(n,2)*z_ref^(n-2) + ...))
-
-          // Build binomial powers: coeff * z_ref^power for each term
-          var z_pow_r = refr;
-          var z_pow_i = refi;
-          var coeff = f32(params.exponent);
-
-          // Start Horner's method with innermost term
-          var result_r = dzr;
-          var result_i = dzi;
-
-          // Horner's method: accumulate terms from highest to lowest power of z_ref
-          for (var k = 1u; k < params.exponent; k++) {
-            // Add coeff * z_ref^power term
-            let term_r = coeff * z_pow_r;
-            let term_i = coeff * z_pow_i;
-            result_r = result_r + term_r;
-            result_i = result_i + term_i;
-
-            // Multiply by dz (complex multiplication)
-            let temp_r = result_r * dzr - result_i * dzi;
-            result_i = result_r * dzi + result_i * dzr;
-            result_r = temp_r;
-
-            // Update z_ref power: z_pow = z_pow * z_ref
-            let new_z_pow_r = z_pow_r * refr - z_pow_i * refi;
-            z_pow_i = z_pow_r * refi + z_pow_i * refr;
-            z_pow_r = new_z_pow_r;
-
-            // Update coefficient: coeff *= (n-k) / (k+1)
-            coeff *= f32(params.exponent - k) / f32(k + 1u);
+          // === SKIP ===
+          // If dz is tiny, do many iterations at once, but none where the pixel could be
+          // compared with its checkpoint, or where the checkpoint moves.
+          var skip = Skip(0u, 0u);
+          if (tracking == NOT_TRACKING) {
+            var room = min(params.iterations_per_batch - batch_iter, fib.y - iter);
+            room = stop_at(room, ref_iter, pending_checkpoint_refidx);
+            if (pending_checkpoint_refidx >= 2584u &&
+                pending_checkpoint_refidx < params.ref_orbit_length) {
+              let next = getThread(pending_checkpoint_refidx).x;
+              if (next >= 0.0) { room = stop_at(room, ref_iter, u32(next)); }
+            }
+            if (params.loop_enabled != 0u) {
+              room = stop_at(room, ref_iter, params.loop_threshold);
+            }
+            // The norm is at most sqrt(2) times the largest part
+            let log2_dz = log2(max(max(abs(dzr), abs(dzi)), 1e-38)) + 0.5;
+            skip = find_skip(ref_iter, room, log2_dz, params.ref_orbit_length - 1u);
           }
+          if (skip.length > 0u) {
+            let block = skip_blocks[skip.block];
+            let a_dz = complex_multiply(block.a, vec2<f32>(dzr, dzi));
+            let b_dc = complex_multiply(block.b, vec2<f32>(dcr, dci));
+            dzr = ldexp(a_dz.x, i32(block.a_exponent)) + ldexp(b_dc.x, i32(block.b_exponent));
+            dzi = ldexp(a_dz.y, i32(block.a_exponent)) + ldexp(b_dc.y, i32(block.b_exponent));
+            iter += skip.length;
+            ref_iter += skip.length;
+            batch_iter += skip.length - 1u;
+          } else {
+            // Perturbation iteration using binomial expansion (Horner's method)
+            // (z_ref+dz)^n - z_ref^n = sum(k=1 to n) C(n,k) * z_ref^(n-k) * dz^k
+            // Computed as: dz * (C(n,1)*z_ref^(n-1) + dz * (C(n,2)*z_ref^(n-2) + ...))
 
-          // Add perturbation in c
-          dzr = result_r + dcr;
-          dzi = result_i + dci;
+            // Build binomial powers: coeff * z_ref^power for each term
+            var z_pow_r = refr;
+            var z_pow_i = refi;
+            var coeff = f32(params.exponent);
 
-          iter++;
-          ref_iter++;
+            // Start Horner's method with innermost term
+            var result_r = dzr;
+            var result_i = dzi;
+
+            // Horner's method: accumulate terms from highest to lowest power of z_ref
+            for (var k = 1u; k < params.exponent; k++) {
+              // Add coeff * z_ref^power term
+              let term_r = coeff * z_pow_r;
+              let term_i = coeff * z_pow_i;
+              result_r = result_r + term_r;
+              result_i = result_i + term_i;
+
+              // Multiply by dz (complex multiplication)
+              let temp_r = result_r * dzr - result_i * dzi;
+              result_i = result_r * dzi + result_i * dzr;
+              result_r = temp_r;
+
+              // Update z_ref power: z_pow = z_pow * z_ref
+              let new_z_pow_r = z_pow_r * refr - z_pow_i * refi;
+              z_pow_i = z_pow_r * refi + z_pow_i * refr;
+              z_pow_r = new_z_pow_r;
+
+              // Update coefficient: coeff *= (n-k) / (k+1)
+              coeff *= f32(params.exponent - k) / f32(k + 1u);
+            }
+
+            // Add perturbation in c
+            dzr = result_r + dcr;
+            dzi = result_i + dci;
+
+            iter++;
+            ref_iter++;
+          }
 
           // Reference orbit loop: when ref_iter hits threshold, apply delta and jump back
           if (params.loop_enabled != 0u && ref_iter >= params.loop_threshold) {
@@ -13280,17 +13359,8 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     } else {
       iterationsPerBatch = Math.max(17, Math.floor(333337 / Math.max(pixelsToIterate, 1)));
     }
-    // Extend reference orbit to exactly what this batch needs
-    const currentNeed = this.it + iterationsPerBatch;
-    const targetRefIterations = Math.min(currentNeed, REFERENCE_CAPACITY);
-    while (!this.refOrbitEscaped && this.refIterations < targetRefIterations) {
-      this.extendReferenceOrbit();
-    }
-
-    // Setup reference orbit loop when we hit the threading capacity
-    if (this.refIterations >= REFERENCE_CAPACITY && !this.refOrbitLoop.enabled) {
-      this.refOrbitLoop = findReferenceOrbitLoop(this);
-    }
+    // Extend the reference orbit, and do no more iterations than it has room for
+    iterationsPerBatch = this.prepareReferenceOrbit(iterationsPerBatch);
 
     // ================================================================
     // STEP 3: Upload iteration state to GPU (INCREMENTAL UPLOADS)
@@ -13342,6 +13412,8 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
       this.lastUploadedIterLength = this.refIterations;
     }
+
+    this.uploadSkipTable();
 
     // ================================================================
     // STEP 4: Set up parameters and dispatch GPU (NON-BLOCKING)
@@ -13801,6 +13873,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   }
 
   createBindGroup() {
+    if (!this.buffers.skipBlocks) return;  // uploadSkipTable() creates it, then calls this
     this.bindGroup = this.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [
@@ -13808,7 +13881,8 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         { binding: 1, resource: { buffer: this.buffers.pixels } },
         { binding: 2, resource: { buffer: this.buffers.iters } },
         { binding: 3, resource: { buffer: this.buffers.results } },
-        { binding: 4, resource: { buffer: this.buffers.lock } }
+        { binding: 4, resource: { buffer: this.buffers.lock } },
+        { binding: 5, resource: { buffer: this.buffers.skipBlocks } }
       ],
       label: 'Adaptive perturbation bind group'
     });
@@ -13827,7 +13901,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     //   dz: per-pixel adaptive scale
     //   bb, checkpoint_bb, dc: global initialScale (Option C)
     // Lazy threading: bb gets modified by thread deltas, checkpoint_bb stores original for reset
-    const shaderCode = WGSL_ATTRACTION + `
+    const shaderCode = WGSL_ATTRACTION + WGSL_SKIP + `
       struct Params {
         dims_width: u32,
         dims_height: u32,
@@ -14093,16 +14167,49 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
               attraction, vec2<f32>(zr, zi), params.exponent, params.sigma);
           }
 
+          // === SKIP ===
+          // If dz is tiny, do many iterations at once, but none where the pixel could be
+          // compared with its checkpoint, or where the checkpoint moves.
+          var skip = Skip(0u, 0u);
+          if (tracking == NOT_TRACKING) {
+            var room = min(params.iterations_per_batch - batch_iter, fib.y - iter);
+            room = stop_at(room, ref_iter, pending_checkpoint_refidx);
+            if (pending_checkpoint_refidx >= 2584u &&
+                pending_checkpoint_refidx < params.ref_orbit_length) {
+              let next = getThread(pending_checkpoint_refidx).x;
+              if (next >= 0.0) { room = stop_at(room, ref_iter, u32(next)); }
+            }
+            if (params.loop_enabled != 0u) {
+              room = stop_at(room, ref_iter, params.loop_threshold);
+            }
+            // The norm is at most sqrt(2) times the largest part
+            let log2_dz = log2(max(max(abs(dzr), abs(dzi)), 1e-38)) + f32(scale) + 0.5;
+            skip = find_skip(ref_iter, room, log2_dz, params.ref_orbit_length - 1u);
+          }
+
           // === PERTURBATION ITERATION ===
           // Binomial expansion: (Z+δz)^n - Z^n = Σ C(n,k)·Z^(n-k)·δz^k
           // All terms computed in scaled coordinates to avoid float32 overflow
           var new_dzr: f32;
           var new_dzi: f32;
+          var new_scale = scale;
           let scale_diff = params.initial_scale - scale;
           let dc_r = ldexp(dcr, scale_diff);
           let dc_i = ldexp(dci, scale_diff);
 
-          if (params.exponent == 2u) {
+          if (skip.length > 0u) {
+            // A * dz + B * dc, in the scale of the larger term
+            let block = skip_blocks[skip.block];
+            let a_dz = complex_multiply(block.a, vec2<f32>(dzr, dzi));
+            let b_dc = complex_multiply(block.b, vec2<f32>(dcr, dci));
+            let a_scale = scale + i32(block.a_exponent);
+            let b_scale = params.initial_scale + i32(block.b_exponent);
+            new_scale = max(a_scale, b_scale);
+            let a_shift = max(a_scale - new_scale, -126);
+            let b_shift = max(b_scale - new_scale, -126);
+            new_dzr = ldexp(a_dz.x, a_shift) + ldexp(b_dc.x, b_shift);
+            new_dzi = ldexp(a_dz.y, a_shift) + ldexp(b_dc.y, b_shift);
+          } else if (params.exponent == 2u) {
             // z² + c: 2·Z·δz + δz²
             let linear_r = 2.0 * (refr * dzr - refi * dzi);
             let linear_i = 2.0 * (refr * dzi + refi * dzr);
@@ -14171,7 +14278,6 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             new_dzr = (zn_r - refn_r) + dc_r;
             new_dzi = (zn_i - refn_i) + dc_i;
           }
-          var new_scale = scale;
 
           // === ADAPTIVE RESCALING ===
           let dz_mag = max(abs(new_dzr), abs(new_dzi));
@@ -14198,8 +14304,10 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
           dzr = new_dzr;
           dzi = new_dzi;
           scale = new_scale;
-          ref_iter = ref_iter + 1u;
-          iter = iter + 1u;
+          let steps_done = max(skip.length, 1u);
+          ref_iter += steps_done;
+          iter += steps_done;
+          batch_iter += steps_done - 1u;
 
           // At the end of the reference orbit, jump back to a nearby point
           if (params.loop_enabled != 0u && ref_iter >= params.loop_threshold) {
@@ -14339,22 +14447,15 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       } else {
         iterationsPerBatch = Math.max(17, Math.floor(333337 / Math.max(pixelsToIterate, 1)));
       }
-      // Extend reference orbit to exactly what this batch needs
-      const currentNeed = this.it + iterationsPerBatch;
-      const targetRefIterations = Math.min(currentNeed, REFERENCE_CAPACITY);
-      while (!this.refOrbitEscaped && this.refIterations < targetRefIterations) {
-        this.extendReferenceOrbit();
-      }
-
-      // Setup reference orbit loop when we hit the threading capacity
-      if (this.refIterations >= REFERENCE_CAPACITY && !this.refOrbitLoop.enabled) {
-        this.refOrbitLoop = findReferenceOrbitLoop(this);
-      }
+      // Extend the reference orbit, and do no more iterations than it has room for
+      iterationsPerBatch = this.prepareReferenceOrbit(iterationsPerBatch);
 
       // ================================================================
       // STEP 3: Upload iteration state to GPU
       // ================================================================
       await this.uploadIters();
+
+      this.uploadSkipTable();
 
       // ================================================================
       // STEP 4: Set up parameters and dispatch GPU (NON-BLOCKING)
