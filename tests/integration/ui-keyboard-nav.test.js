@@ -168,6 +168,31 @@ describe('Keyboard Navigation Tests', () => {
       expect(changedCount).toBeGreaterThan(0);
     }, TEST_TIMEOUT);
 
+    test('T key colors should survive updates from a view that is still computing', async () => {
+      await waitForViewReady(page);
+      const { before, redrawn, updated } = await page.evaluate(() => {
+        const { grid, config } = window.explorer;
+        const view = grid.views[0];
+        const ctx = grid.canvas(0).getContext('2d');
+        const index = view.nn.findIndex(n => n > 0);
+        const pixel = () => Array.from(ctx.getImageData(
+          index % config.dimsWidth, Math.floor(index / config.dimsWidth), 1, 1).data).join();
+        view.drawchangesFast(ctx, []);  // An update makes a cached copy of the canvas
+        const before = pixel();
+        // Any theme that gives this pixel another color
+        for (const theme of config.colorThemes.all) {
+          config.setTheme(theme);
+          view.draw(ctx);
+          if (pixel() !== before) break;
+        }
+        const redrawn = pixel();
+        view.drawchangesFast(ctx, []);
+        return { before, redrawn, updated: pixel() };
+      });
+      expect(redrawn).not.toBe(before);
+      expect(updated).toBe(redrawn);
+    }, TEST_TIMEOUT);
+
     test('U key should cycle unknown color', async () => {
       // Wait for no update in progress before keypress
       await page.waitForFunction(() => !window.explorer.grid.currentUpdateProcess, { timeout: 10000 });

@@ -1383,6 +1383,8 @@ class View {
   }
 
   draw(ctx, colorview = null, unknownColor = 'transparent') {
+    // The cached copy of the canvas has the old colors
+    this.clearImageDataCache();
     if (colorview === null) {
       colorview = this;
     }
