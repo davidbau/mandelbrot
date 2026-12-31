@@ -22,7 +22,7 @@ describe('InteriorFlood', () => {
     const board = new CpuBoard(0, size, toQD(re), toQD(0), config, 1, null);
     board.nn[n * n / 2 + n / 2] = -1;
     const flood = new InteriorFlood(board);
-    flood.addSeed({ index: n * n / 2 + n / 2, z, p });
+    flood.addSeeds([{ index: n * n / 2 + n / 2, z, p }]);
     return flood.spread(5000).map(({ index, p }) => ({
       x: (index % n - n / 2) * size / n, y: (n / 2 - Math.floor(index / n)) * size / n, p
     }));
@@ -80,7 +80,7 @@ describe('InteriorFlood', () => {
         spread += before - flooded.un;
       }
       return { spread, un: flooded.un,
-               plain: plain.nn.map(Math.sign), flooded: flooded.nn.map(Math.sign) };
+               plain: Array.from(plain.nn, Math.sign), flooded: Array.from(flooded.nn, Math.sign) };
     });
     expect(result.un).toBe(0);
     expect(result.spread).toBeGreaterThan(0);

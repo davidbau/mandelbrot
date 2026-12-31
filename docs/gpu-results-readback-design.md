@@ -174,7 +174,7 @@ batchesToReadback: [
 ]
 
 // Accumulated results for current head batch
-batchResultsRead: []
+batchResults: new Map()
 
 // Tracking state
 previousBatchEndIter: number,   // Previous batch's end iteration
@@ -198,7 +198,7 @@ while (batchesToReadback.length > 0) {
   // Step 3: Inner loop - collect results for this batch
   while (batch.remainingPixelCount > 0 && dataIndex < count) {
     // Parse result, update board state
-    batchResultsRead.push(change);
+    batchResultsAt(change.iter)  // add the pixel to this group;
     batch.remainingPixelCount--;
     dataIndex++;
   }
@@ -210,8 +210,8 @@ while (batchesToReadback.length > 0) {
 
   // Step 5: Flush and queue complete batch
   flushPrecomputedUpTo(batch.endIter - 1);
-  mergeSortAndQueue(batchResultsRead, changeList);
-  batchResultsRead = [];
+  mergeSortAndQueue(batchResults, changeList);
+  batchResults.clear();
   previousBatchEndIter = batch.endIter;
   batchesToReadback.shift();
 }
@@ -233,7 +233,7 @@ Where:
 - `activeCount` = total pixels sent to GPU
 - `deadSinceCompaction` = pixels finished and processed via readback
 - `pendingPrecomputed` = precomputed pixels waiting to be flushed
-- `pendingInBatchResults` = results in `batchResultsRead` not yet in changeList
+- `pendingInBatchResults` = results in `batchResults` not yet in changeList
 
 **Note**: The `pendingInBatchResults` term is crucial. Without it, `un` drops prematurely when results are read back but not yet flushed to changeList, causing the view to show incorrect progress.
 
@@ -242,7 +242,7 @@ Where:
 `un` is updated in `processResultsData`:
 ```javascript
 const pendingPrecomputed = this.precomputed ? this.precomputed.getPendingCount() : 0;
-const pendingInBatchResults = this.batchResultsRead.length;
+const pendingInBatchResults = this.batchResultCount;
 this.un = (this.activeCount - this.deadSinceCompaction) + pendingPrecomputed + pendingInBatchResults;
 ```
 
@@ -577,7 +577,7 @@ What IS invariant:
 - [x] Add `batchesToReadback` queue
 - [x] Parse staging header fields (firstEmpty, countInChunk, chunkStartIndex)
 - [x] Enqueue batch with computed size
-- [x] Accumulate changes per batch via `batchResultsRead`
+- [x] Accumulate changes per batch via `batchResults`
 - [x] Flush complete batches (remainingPixelCount <= 0)
 - [x] Sort before sending
 - [x] Verify iteration bounds (debug mode)

@@ -1431,7 +1431,7 @@ class View {
   initview(size, re, im) {
     // Store size as double (sufficient for scaling), coordinates as QD
     this.sizesQD = [typeof size === 'number' ? size : qdToNumber(size), toQD(re), toQD(im)];
-    this.nn = new Array(this.config.dimsArea).fill(0);
+    this.nn = new Int32Array(this.config.dimsArea);
     this.un = this.config.dimsArea;
     // For smooth colors, what to add to the iteration count of each escaped pixel
     this.fractions = this.config.smooth ? new Float32Array(this.config.dimsArea) : null;
@@ -1481,7 +1481,6 @@ class View {
       batchCollisionCount
     } = data;
 
-    const changedIndices = [];
     this.cycles.add(data.results);
     if (this.fractions) {
       const { escaped, fractions } = data.results;
@@ -1492,11 +1491,9 @@ class View {
       // nn and vv contain both GPU-computed and precomputed pixels (merged in GpuBoard)
       for (const index of nn) {
         this.nn[index] = iter;
-        changedIndices.push(index);
       }
       for (const index of vv) {
         this.nn[index] = -iter;
-        changedIndices.push(index);
       }
       this.di += nn.length;
       this.un -= nn.length + vv.length;
@@ -1542,15 +1539,6 @@ class View {
     if (this.unfinished() === 0 && !this.boardEndTime) {
       this.boardEndTime = Date.now();
     }
-
-    // Propagate updates to child view
-    if (this.childView && changedIndices.length > 0) {
-      this.updateChildPixels(changedIndices);
-    }
-  }
-
-  updateChildPixels(parentIndices) {
-    // No-op: child computes its own pixels, no need for parent updates
   }
 
   currentc(j) {
@@ -1780,11 +1768,7 @@ class View {
                 // Each parent pixel maps to a 3x3 block, plus 1px inflation = 5x5 area
                 const tx = (px - Math.floor(sx) + 1) * upsample;
                 const ty = (py - Math.floor(sy) + 1) * upsample;
-                for (let dy = -1; dy < upsample + 1; dy++) {
-                  for (let dx = -1; dx < upsample + 1; dx++) {
-                    tempCtx.clearRect(tx + dx, ty + dy, 1, 1);
-                  }
-                }
+                tempCtx.clearRect(tx - 1, ty - 1, upsample + 2, upsample + 2);
               }
             }
           }
@@ -6329,9 +6313,9 @@ class Board {
     this.changeList = [];   // List of new data to send
     this.updateSize = 0;    // Amount of data to send
 
-    // Initialize arrays
-    this.nn = new Array(this.config.dimsArea).fill(0);
-    this.pp = new Array(this.config.dimsArea).fill(0);
+    // Typed arrays, because Chrome limits a page and its workers to 4 GB of other objects
+    this.nn = new Int32Array(this.config.dimsArea);
+    this.pp = new Int32Array(this.config.dimsArea);
     this.cc = [];
     this.zz = [];
     this.bb = [];
@@ -6409,7 +6393,7 @@ class Board {
       this.lastQueuedIter = Math.max(this.lastQueuedIter, changes.iter);
       if (changes.vv.length) {
         if (!this.flood) this.flood = new InteriorFlood(this);
-        for (const pixel of changes.vv) this.flood.addSeed(pixel);
+        this.flood.addSeeds(changes.vv);
       }
       this.addChanges(changes);
     }
@@ -6566,6 +6550,7 @@ class InteriorFlood {
   constructor(board) {
     this.board = board;
     this.queue = [];  // Pixels known to be inside whose neighbors have not been tried
+    this.newSeeds = [];  // Lists of pixels to add to the queue
     this.attempts = new Uint8Array(board.config.dimsArea);
     // Pixels on the spike and inherited pixels are finished in other ways
     const width = board.config.dimsWidth;
@@ -6579,31 +6564,57 @@ class InteriorFlood {
     }
   }
 
-  // Start from a pixel that is proven to have a cycle of period p near z.
-  addSeed({ index, z, p }) {
-    this.queue.push({ index, z, p, cycle: null, dr: 0, di: 0 });
+  // Start from pixels that are proven to have a cycle of period p near z.
+  addSeeds(pixels) {
+    this.newSeeds.push(pixels);
+  }
+
+  // Most black pixels are surrounded by others that finished in the same batch. A queue of
+  // them all would take hundreds of MB for a large view, so keep only those at an edge.
+  queueSeeds() {
+    for (const pixels of this.newSeeds) {
+      for (const { index, z, p } of pixels) {
+        if (this.neighbors(index).some(i => this.isOpen(i))) {
+          this.queue.push({ index, z, p, cycle: null, dr: 0, di: 0 });
+        }
+      }
+    }
+    this.newSeeds = [];
+  }
+
+  neighbors(index) {
+    const { dimsWidth, dimsArea } = this.board.config;
+    const x = index % dimsWidth, result = [];
+    if (x > 0) result.push(index - 1);
+    if (x < dimsWidth - 1) result.push(index + 1);
+    if (index >= dimsWidth) result.push(index - dimsWidth);
+    if (index + dimsWidth < dimsArea) result.push(index + dimsWidth);
+    return result;
+  }
+
+  // Whether it is useful to try to finish this pixel
+  isOpen(index) {
+    return this.board.nn[index] === 0 && this.attempts[index] < InteriorFlood.MAX_ATTEMPTS;
   }
 
   // Spread for up to timeLimit ms. Returns the newly finished pixels as { index, z, p }.
   spread(timeLimit) {
     const deadline = performance.now() + timeLimit;
-    const { dimsWidth, dimsHeight } = this.board.config;
-    const { nn } = this.board;
+    const { dimsWidth } = this.board.config;
     const finished = [];
+    this.queueSeeds();
     let next = 0;
     while (next < this.queue.length && performance.now() < deadline) {
       const from = this.queue[next++];
-      const x = from.index % dimsWidth, y = Math.floor(from.index / dimsWidth);
-      for (const [nx, ny] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
-        if (nx < 0 || nx >= dimsWidth || ny < 0 || ny >= dimsHeight) continue;
-        const index = ny * dimsWidth + nx;
-        if (nn[index] !== 0 || this.attempts[index] >= InteriorFlood.MAX_ATTEMPTS) continue;
+      for (const index of this.neighbors(from.index)) {
+        if (!this.isOpen(index)) continue;
         if (!from.cycle) from.cycle = this.findCycle(from);
         if (!from.cycle) break;
         this.attempts[index]++;
-        const d = this.followCycle(from.cycle, nx, ny, from.dr, from.di);
+        const x = index % dimsWidth, y = Math.floor(index / dimsWidth);
+        const d = this.followCycle(from.cycle, x, y, from.dr, from.di);
         if (!d) continue;
-        nn[index] = -1;  // The caller sets the iteration
+        this.board.nn[index] = -1;  // The caller sets the iteration
         this.queue.push({ index, cycle: from.cycle, dr: d[0], di: d[1] });
         finished.push({
           index, z: complexAdd(from.cycle.z, d[0], d[1]), p: from.cycle.period
@@ -6787,7 +6798,7 @@ class CpuBoard extends Board {
     Object.assign(board, serialized);
 
     // Restore nn values for completed pixels
-    board.nn = new Array(serialized.config.dimsArea).fill(0);
+    board.nn = new Int32Array(serialized.config.dimsArea);
     if (serialized.completedIndexes) {
       for (let i = 0; i < serialized.completedIndexes.length; i++) {
         board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
@@ -7035,7 +7046,7 @@ class QDCpuBoard extends Board {
     Object.assign(board, serialized);
 
     // Restore nn values for completed pixels
-    board.nn = new Array(serialized.config.dimsArea).fill(0);
+    board.nn = new Int32Array(serialized.config.dimsArea);
     if (serialized.completedIndexes) {
       for (let i = 0; i < serialized.completedIndexes.length; i++) {
         board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
@@ -8080,7 +8091,7 @@ class CpuZhuoranBaseBoard extends Board {
 
   static restoreBaseState(board, serialized) {
     // Restore nn values for completed pixels
-    board.nn = new Array(serialized.config.dimsArea).fill(0);
+    board.nn = new Int32Array(serialized.config.dimsArea);
     if (serialized.completedIndexes) {
       for (let i = 0; i < serialized.completedIndexes.length; i++) {
         board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
@@ -8332,7 +8343,8 @@ class GpuBaseBoard extends Board {
     // This ensures batchesToReadback is defined for precomputed points processed before GPU init.
     // When empty, queueChanges() uses the fallback path that adds directly to changeList.
     this.batchesToReadback = [];
-    this.batchResultsRead = [];
+    this.batchResults = new Map();
+    this.batchResultCount = 0;
     this.previousBatchEndIter = 1;  // First batch starts at iter=1
     this.lastFlushedPrecomputedIter = 0;
   }
@@ -8603,7 +8615,8 @@ class GpuBaseBoard extends Board {
 
     // Batch tracking for ordered results (see docs/gpu-results-readback-design.md)
     this.batchesToReadback = [];  // Queue of {startIter, endIter, remainingPixelCount}
-    this.batchResultsRead = [];   // Accumulated results for current head batch
+    this.batchResults = new Map();  // For the first batch: iteration -> { iter, nn, vv }
+    this.batchResultCount = 0;      // Pixels in batchResults
     this.previousBatchEndIter = 1;  // First batch starts at iter=1
     this.previousFirstEmpty = 0;  // Track firstEmpty for batch size computation
     this.lastFlushedPrecomputedIter = 0;
@@ -9098,7 +9111,7 @@ class GpuBaseBoard extends Board {
    * Structure:
    *   1. Outer loop over batches in batchesToReadback
    *   2. Flush precomputed points before the head batch's start iteration
-   *   3. Inner loop: parse results, accumulate into batchResultsRead
+   *   3. Inner loop: parse results, accumulate into batchResults
    *   4. On batch completion: merge precomputed, sort, queue to changeList
    *
    * All boards keep orig_index, iter, status and base_iter in fields 0-3 of a record.
@@ -9167,7 +9180,8 @@ class GpuBaseBoard extends Board {
           this.nn[origIndex] = iters;
           this.pp[origIndex] = 1;
           this.di++;
-          this.batchResultsRead.push({ iter: iters, nn: [origIndex], vv: [] });
+          this.batchResultsAt(iters).nn.push(origIndex);
+          this.batchResultCount++;
           if (this.fractions) this.noteEscape(origIndex, this.readZ(pixelU32, pixelF32, record));
         } else {  // Converged
           const z = this.readZ(pixelU32, pixelF32, record);
@@ -9183,9 +9197,8 @@ class GpuBaseBoard extends Board {
           } else {
             this.nn[origIndex] = -iters;
             this.pp[origIndex] = p;
-            this.batchResultsRead.push({
-              iter: iters, nn: [], vv: [{ index: origIndex, z, p }]
-            });
+            this.batchResultsAt(iters).vv.push({ index: origIndex, z, p });
+            this.batchResultCount++;
           }
         }
 
@@ -9202,9 +9215,9 @@ class GpuBaseBoard extends Board {
 
       // Step 4: FLUSHING LOGIC - Batch is complete
 
-      // INVARIANT CHECK: batchResultsRead should have exactly originalPixelCount GPU results
-      if (this.batchResultsRead.length !== batch.originalPixelCount) {
-        console.error(`INVARIANT VIOLATION: batchResultsRead.length=${this.batchResultsRead.length} but originalPixelCount=${batch.originalPixelCount}`);
+      // INVARIANT CHECK: batchResults should have exactly originalPixelCount GPU results
+      if (this.batchResultCount !== batch.originalPixelCount) {
+        console.error(`INVARIANT VIOLATION: batchResultCount=${this.batchResultCount} but originalPixelCount=${batch.originalPixelCount}`);
       }
 
       // Flush precomputed points up to this batch's end iteration
@@ -9215,7 +9228,7 @@ class GpuBaseBoard extends Board {
 
       // INVARIANT CHECK: All results must be in half-open interval [startIter, endIter)
       // AND iter >= previousBatchEndIter (no late results from earlier batches)
-      for (const change of this.batchResultsRead) {
+      for (const change of this.batchResults.values()) {
         if (change.iter < this.previousBatchEndIter) {
           console.error(`INVARIANT VIOLATION at flush: iter=${change.iter} < previousEnd=${this.previousBatchEndIter}`);
         }
@@ -9231,17 +9244,26 @@ class GpuBaseBoard extends Board {
       }
 
       // Clear for next batch
-      this.batchResultsRead.length = 0;
+      this.batchResults.clear();
+      this.batchResultCount = 0;
       this.previousBatchEndIter = batch.endIter;
       this.batchesToReadback.shift();
     }
 
     // Update un count
-    // deadSinceCompaction includes results in batchResultsRead that aren't flushed yet
+    // deadSinceCompaction includes results in batchResults that aren't flushed yet
     // Add them back since they're not in changeList yet (view won't see them)
     const pendingPrecomputed = this.precomputed ? this.precomputed.getPendingCount() : 0;
-    const pendingInBatchResults = this.batchResultsRead.length;
+    const pendingInBatchResults = this.batchResultCount;
     this.un = (this.activeCount - this.deadSinceCompaction) + pendingPrecomputed + pendingInBatchResults;
+  }
+
+  // The results at one iteration of the batch that is being read. Millions of pixels can
+  // finish in a batch, so do not create an object for each.
+  batchResultsAt(iter) {
+    let changes = this.batchResults.get(iter);
+    if (!changes) this.batchResults.set(iter, changes = { iter, nn: [], vv: [] });
+    return changes;
   }
 
   /**
@@ -9255,7 +9277,7 @@ class GpuBaseBoard extends Board {
   }
 
   /**
-   * Flush precomputed points with iterations <= maxIter into batchResultsRead.
+   * Flush precomputed points with iterations <= maxIter into batchResults.
    * Called when a batch is complete to merge precomputed with GPU results.
    */
   flushPrecomputedIntoResults(maxIter) {
@@ -9271,17 +9293,20 @@ class GpuBaseBoard extends Board {
       const data = this.precomputed.extractAtIteration(iter);
       if (!data) continue;
 
+      const { nn, vv } = this.batchResultsAt(iter);
+      this.batchResultCount += data.diverged.length + data.converged.length;
+
       // Add diverged pixels
       for (const idx of data.diverged) {
         this.nn[idx] = iter;
         this.di++;
-        this.batchResultsRead.push({ iter, nn: [idx], vv: [] });
+        nn.push(idx);
       }
 
       // Add converged pixels
       for (const c of data.converged) {
         this.nn[c.index] = -iter;
-        this.batchResultsRead.push({ iter, nn: [], vv: [c] });
+        vv.push(c);
       }
     }
   }
@@ -9319,11 +9344,12 @@ class GpuBaseBoard extends Board {
 
       // Queue results to changeList
       // FractalWorker sorts changeList by iteration before sending, so we don't need to sort here
-      for (const change of this.batchResultsRead) {
+      for (const change of this.batchResults.values()) {
         this.queueChanges(change);
       }
 
-      this.batchResultsRead.length = 0;
+      this.batchResults.clear();
+      this.batchResultCount = 0;
       this.previousBatchEndIter = batch.endIter;
       this.batchesToReadback.shift();
     }
@@ -10030,7 +10056,7 @@ class GpuBoard extends GpuBaseBoard {
       board.ch = serialized.ch || 0;
 
       // Restore nn array
-      board.nn = new Array(serialized.config.dimsArea).fill(0);
+      board.nn = new Int32Array(serialized.config.dimsArea);
       if (serialized.completedIndexes) {
         for (let i = 0; i < serialized.completedIndexes.length; i++) {
           board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
@@ -11444,7 +11470,7 @@ class GlBoard extends Board {
       board.cMaxIm = serialized.cMaxIm;
 
       // Restore nn array
-      board.nn = new Array(serialized.config.dimsArea).fill(0);
+      board.nn = new Int32Array(serialized.config.dimsArea);
       if (serialized.completedIndexes) {
         for (let i = 0; i < serialized.completedIndexes.length; i++) {
           board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
@@ -12631,7 +12657,7 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
         board.refIter = serialized.refOrbit.length / 2;
       }
 
-      board.nn = new Array(serialized.config.dimsArea).fill(0);
+      board.nn = new Int32Array(serialized.config.dimsArea);
       if (serialized.completedIndexes) {
         for (let i = 0; i < serialized.completedIndexes.length; i++) {
           board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
@@ -13181,7 +13207,7 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
         board.pixelScale = new Int32Array(serialized.pixelScale);
       }
 
-      board.nn = new Array(serialized.config.dimsArea).fill(0);
+      board.nn = new Int32Array(serialized.config.dimsArea);
       if (serialized.completedIndexes) {
         for (let i = 0; i < serialized.completedIndexes.length; i++) {
           board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
@@ -14296,7 +14322,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       }
 
       // Restore nn array
-      board.nn = new Array(serialized.config.dimsArea).fill(0);
+      board.nn = new Int32Array(serialized.config.dimsArea);
       if (serialized.completedIndexes) {
         for (let i = 0; i < serialized.completedIndexes.length; i++) {
           board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
@@ -15349,7 +15375,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       }
 
       // Restore nn array
-      board.nn = new Array(serialized.config.dimsArea).fill(0);
+      board.nn = new Int32Array(serialized.config.dimsArea);
       if (serialized.completedIndexes) {
         for (let i = 0; i < serialized.completedIndexes.length; i++) {
           board.nn[serialized.completedIndexes[i]] = serialized.completedNn[i];
