@@ -133,7 +133,7 @@ and debugging the different computation engines.
 ```
 
 **When to use each board (auto-selection heuristics):**
-- GPU path (if available): `gpu` for shallow (pixel size > ~1e-7), `gpuz` for medium (pixel size > ~1e-30), `gpua` for ultra-deep (pixel size <= ~1e-30).
+- GPU path (if available): `gpu` for shallow (pixel size > ~1e-5), `gpuz` for medium (pixel size > ~1e-30), `gpua` for ultra-deep (pixel size <= ~1e-30).
 - CPU fallback: `cpu` for shallow (pixel size > ~1e-15), `ddz` for medium (pixel size > ~1e-30), `qdz` for ultra-deep (pixel size <= ~1e-30).
 - `qdcpu` is not auto-selected; use only when you want direct QD iteration (slower, stricter epsilon) for testing.
 

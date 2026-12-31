@@ -4,8 +4,8 @@
  * Tests GPU fallback chain: WebGPU → WebGL2 → CPU
  *
  * Board classes by zoom level and GPU capability:
- *   Shallow zoom (pixelSize > 1e-7):  GpuBoard → GlBoard → CpuBoard
- *   Medium zoom (1e-30 to 1e-7):      GpuZhuoranBoard → GlZhuoranBoard → DDZhuoranBoard
+ *   Shallow zoom (pixelSize > 1e-5):  GpuBoard → GlBoard → CpuBoard
+ *   Medium zoom (1e-30 to 1e-5):      GpuZhuoranBoard → GlZhuoranBoard → DDZhuoranBoard
  *   Deep zoom (< 1e-30):              GpuAdaptiveBoard → GlAdaptiveBoard → QDZhuoranBoard
  *
  * Uses debug flags (nogpu, nogl) to simulate different capability scenarios
@@ -62,7 +62,7 @@ describe('GPU Fallback Chain', () => {
     }, { timeout });
   }
 
-  describe('Shallow zoom (pixelSize > 1e-7)', () => {
+  describe('Shallow zoom (pixelSize > 1e-5)', () => {
     const shallowUrl = (debugFlags = '') => {
       const debug = debugFlags ? `dims:20x20,${debugFlags}` : 'dims:20x20';
       return `file://${indexPath}?debug=${debug}&pixelratio=1&grid=1`;
@@ -111,7 +111,7 @@ describe('GPU Fallback Chain', () => {
     }, TEST_TIMEOUT);
   });
 
-  describe('Medium zoom (1e-30 < pixelSize < 1e-7)', () => {
+  describe('Medium zoom (1e-30 < pixelSize < 1e-5)', () => {
     // z=1e10 gives pixelSize around 1e-10
     const mediumUrl = (debugFlags = '') => {
       const debug = debugFlags ? `dims:20x20,${debugFlags}` : 'dims:20x20';

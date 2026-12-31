@@ -142,11 +142,11 @@ The explorer has three GPU implementations, selected based on zoom depth:
 
 | Board | Pixel Size | Precision | Buffer Layout | Use Case |
 |-------|------------|-----------|---------------|----------|
-| **GpuBoard** | > 1e-7 | float32 | 3 bindings (36 bytes/pixel) | Shallow zoom (up to ~10^7×) |
-| **GpuZhuoranBoard** | 1e-30 to 1e-7 | float32 perturbation<br/>DD reference orbit | 3 bindings (56 bytes/pixel) | Deep zoom (10^7× to 10^30×) |
+| **GpuBoard** | > 1e-5 | float32 | 3 bindings (36 bytes/pixel) | Shallow zoom (up to ~10^3×) |
+| **GpuZhuoranBoard** | 1e-30 to 1e-5 | float32 perturbation<br/>DD reference orbit | 3 bindings (56 bytes/pixel) | Deep zoom (10^3× to 10^30×) |
 | **GpuAdaptiveBoard** | < 1e-30 | float32 perturbation<br/>QD reference orbit<br/>Per-pixel scaling | 3 bindings (60 bytes/pixel) | Ultra-deep zoom (10^30×+) |
 
-The threshold of 1e-7 reflects float32's precision limit (~7 decimal digits). Beyond this, raw float32 iteration breaks down—neighboring pixels become indistinguishable. At extreme depths (> 10^30), GpuAdaptiveBoard uses QD-precision references and per-pixel adaptive scaling to handle coordinates that exceed float32's exponent range.
+The threshold of 1e-5 is where float32 rounding starts to show. Neighboring pixels stay distinct down to about 1e-7, but errors grow along the orbit: at a pixel size of 1e-6, direct iteration gets about a quarter of the iteration counts wrong in a detailed view, and perturbation under 8%. At extreme depths (> 10^30), GpuAdaptiveBoard uses QD-precision references and per-pixel adaptive scaling to handle coordinates that exceed float32's exponent range.
 
 ## GpuBoard: The Simple Shader
 

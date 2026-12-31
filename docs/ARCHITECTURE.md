@@ -179,7 +179,7 @@ The board selection depends on both zoom depth and available GPU backend:
 
 | Pixel Size | Zoom Level | WebGPU | WebGL2 | CPU |
 |------------|------------|--------|--------|-----|
-| > 1e-7 | < ~10^7 | `GpuBoard` | `GlBoard` | `CpuBoard` |
+| > 1e-5 | < ~10^3 | `GpuBoard` | `GlBoard` | `CpuBoard` |
 | 1e-7 to 1e-30 | ~10^7 to ~10^30 | `GpuZhuoranBoard` | `GlZhuoranBoard` | `DDZhuoranBoard`* |
 | < 1e-30 | > ~10^30 | `GpuAdaptiveBoard` | `GlAdaptiveBoard` | `QDZhuoranBoard` |
 

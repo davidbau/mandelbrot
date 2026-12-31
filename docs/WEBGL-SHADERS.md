@@ -155,8 +155,8 @@ The explorer has three WebGL implementations, selected based on zoom depth:
 
 | Board | Pixel Size | Precision | MRT Count | Use Case |
 |-------|------------|-----------|-----------|----------|
-| **GlBoard** | > 1e-7 | float32 | 2 textures | Shallow zoom (up to ~10^7×) |
-| **GlZhuoranBoard** | 1e-30 to 1e-7 | float32 perturbation<br/>DD reference orbit | 3 textures | Deep zoom (10^7× to 10^30×) |
+| **GlBoard** | > 1e-5 | float32 | 2 textures | Shallow zoom (up to ~10^3×) |
+| **GlZhuoranBoard** | 1e-30 to 1e-5 | float32 perturbation<br/>DD reference orbit | 3 textures | Deep zoom (10^3× to 10^30×) |
 | **GlAdaptiveBoard** | < 1e-30 | float32 perturbation<br/>QD reference orbit<br/>Per-pixel scaling | 4 textures | Ultra-deep zoom (10^30×+) |
 
 All three share the same ping-pong architecture and hierarchical reduction for sparse readback. The differences are in precision handling and state size.

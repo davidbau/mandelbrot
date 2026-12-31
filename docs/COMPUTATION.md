@@ -88,16 +88,16 @@ The application uses a three-tier fallback: WebGPU → WebGL2 → CPU. Board sel
 
 | Pixel Size | Zoom Level | Board | Precision |
 |------------|------------|-------|-----------|
-| > 1e-7 | < ~10⁷ | `GpuBoard` | float32 (~7 digits) direct iteration |
-| 1e-30 to 1e-7 | ~10⁷ to ~10³⁰ | `GpuZhuoranBoard` | float32 perturbation + DDReferenceOrbitMixin |
+| > 1e-5 | < ~10³ | `GpuBoard` | float32 (~7 digits) direct iteration |
+| 1e-30 to 1e-5 | ~10³ to ~10³⁰ | `GpuZhuoranBoard` | float32 perturbation + DDReferenceOrbitMixin |
 | < 1e-30 | > ~10³⁰ | `GpuAdaptiveBoard` | float32 perturbation + QDReferenceOrbitMixin + adaptive scaling |
 
 **WebGL2 Boards** (fallback when WebGPU unavailable):
 
 | Pixel Size | Zoom Level | Board | Precision |
 |------------|------------|-------|-----------|
-| > 1e-7 | < ~10⁷ | `GlBoard` | float32 (~7 digits) direct iteration |
-| 1e-30 to 1e-7 | ~10⁷ to ~10³⁰ | `GlZhuoranBoard` | float32 perturbation + DDReferenceOrbitMixin |
+| > 1e-5 | < ~10³ | `GlBoard` | float32 (~7 digits) direct iteration |
+| 1e-30 to 1e-5 | ~10³ to ~10³⁰ | `GlZhuoranBoard` | float32 perturbation + DDReferenceOrbitMixin |
 | < 1e-30 | > ~10³⁰ | `GlAdaptiveBoard` | float32 perturbation + QDReferenceOrbitMixin + adaptive scaling |
 
 WebGL2 boards use a ping-pong framebuffer architecture with fragment shaders instead of compute shaders. See [WEBGL-SHADERS.md](WEBGL-SHADERS.md) for details.

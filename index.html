@@ -14496,6 +14496,11 @@ function isGlBoardAvailable() {
   return glBoardAvailable;
 }
 
+// Smallest pixel for direct float32 iteration. Neighboring pixels are still distinct
+// down to about 1e-7, but rounding errors grow along the orbit: at 1e-6 they change the
+// iteration of a quarter of the pixels in a detailed view, and perturbation of under 8%.
+const FLOAT32_PIXEL = 1e-5;
+
 function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
   if (forceBoard) {
     if (forceBoard in forcedBoardTypes) {
@@ -14507,7 +14512,7 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
       }
       return forcedBoardTypes[forceBoard];
     } else {
-      throw new Error(`Unknown board type: ${forcedBoardType}.` +
+      throw new Error(`Unknown board type: ${forceBoard}.` +
         ` Valid types: ${Object.keys(forcedBoardTypes).join(', ')}`);
     }
   }
@@ -14515,13 +14520,12 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
   // Prefer WebGPU boards when available
   if (gpuMaxBufferSize) {
     // Select board type based on zoom level and float32 precision limits
-    // Float32 has ~7 decimal digits, so direct iteration works to ~1e-7 pixel size
-    // Shallow zooms (z < ~1e7): GpuBoard with simple float32 iteration
-    // Medium zooms (z ~1e7 to ~1e30): GpuZhuoranBoard with quad-precision reference
+    // Shallow zooms (z < ~1e3): GpuBoard with simple float32 iteration
+    // Medium zooms (z ~1e3 to ~1e30): GpuZhuoranBoard with quad-precision reference
     // Deep zooms (z > ~1e30): GpuAdaptiveBoard with QD-precision reference
     //   orbit and adaptive per-pixel scaling for correct escape detection
     const GpuBoardClass = (
-        (pixelSize > 1e-7) ? GpuBoard :
+        (pixelSize > FLOAT32_PIXEL) ? GpuBoard :
         (pixelSize > 1e-30) ? GpuZhuoranBoard :
         GpuAdaptiveBoard);
     const largestBufferSize = dimsArea * GpuBoardClass.BYTES_PER_PIXEL;
@@ -14540,7 +14544,7 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
   // WebGPU not available or buffer too large - try WebGL2 boards as fallback
   if (isGlBoardAvailable()) {
     // Shallow zooms: GlBoard with simple float32 iteration
-    if (pixelSize > 1e-7) {
+    if (pixelSize > FLOAT32_PIXEL) {
       return GlBoard;
     }
     // Medium zooms: GlZhuoranBoard with DD-precision reference orbit
