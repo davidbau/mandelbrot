@@ -6,13 +6,13 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 
 | To | Do |
 |----|----|
-| Enter | **Alt-Enter**, the link in the help text, or `?explore=1` |
+| Enter | **Alt-Enter**, the full-screen icon, the link in the help text, or `?explore=1` |
 | Move | Drag, or the arrow keys |
 | Zoom | Scroll, pinch, double-click, or **I** / **O** or **+** / **-** |
 | Change colors | **T** (Shift-**T** for reverse) |
 | Leave | **Esc**, **Enter** or the × |
 
-It starts at the last visible view, and when you leave, the grid continues where you ended. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
+It starts at the most zoomed-in visible view, and when you leave, the grid shows a path of views to where you ended, each zoomed in 5 times as far as the one before. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
 
 It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have them. It stops zooming in when a pixel is 1e-30 wide, because differences between pixels are kept as float32. The regular views go much deeper.
 

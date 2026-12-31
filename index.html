@@ -156,7 +156,7 @@ body.starting div#b_0:after { display: flex; position: absolute;
 </svg>
 <div id=movie></div>
 <div id=grid></div>
-<div id=fullscreen-button title="Enter fullscreen (Enter)">⛶</div>
+<div id=fullscreen-button title="Explore in full screen (Alt-Enter)">⛶</div>
 <div id=text style="max-width: 442px">
 <div class=closebox></div>
 
@@ -616,7 +616,8 @@ class MandelbrotExplorer {
     const fullscreenButton = document.getElementById('fullscreen-button');
     if (fullscreenButton) {
       fullscreenButton.onclick = () => {
-        this.toggleFullscreen();
+        // Browsers without WebGPU cannot explore, but can still show the grid
+        if (navigator.gpu) { this.exploreMode.start(); } else { this.toggleFullscreen(); }
       };
     }
   }
@@ -4924,13 +4925,13 @@ class ExploreMode {
     this.active = false;
   }
 
-  // Start from the region of the last visible view.
+  // Start from the region of the most zoomed-in visible view.
   start() {
     if (this.active) return;
     this.active = true;
     const { grid } = this.explorer;
     const visible = grid.views.filter((view, k) => view && !grid.hiddencanvas(k));
-    this.region = visible[visible.length - 1].sizesQD;
+    this.region = visible.reduce((a, b) => b.sizesQD[0] <= a.sizesQD[0] ? b : a).sizesQD;
     this.moved = false;
     this.wasFullscreen = !!document.fullscreenElement;
     this.pointers = new Map();
@@ -4958,7 +4959,15 @@ class ExploreMode {
     grid.scheduler.pauseComputation(false);
     urlHandler.updateurl();
     // Continue at the same place. The back button returns to the previous views.
-    if (this.moved) grid.updateLayout({ hidden: [], sizes: [this.currentRegion()] });
+    if (this.moved) grid.updateLayout({ hidden: [], sizes: this.pathTo(this.currentRegion()) });
+  }
+
+  // Views that zoom in to a region in the same steps as clicks do. The first one is about
+  // as large as the whole set, but not exactly, so that all steps are equal.
+  pathTo([size, re, im]) {
+    const { firstsize, zoomfactor } = this.config;
+    const steps = Math.max(0, Math.round(Math.log(firstsize / size) / Math.log(zoomfactor)));
+    return Array.from({ length: steps + 1 }, (_, i) => [size * zoomfactor ** (steps - i), re, im]);
   }
 
   createElements() {

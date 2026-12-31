@@ -44,6 +44,36 @@ describe('Explore mode', () => {
     expect(await active()).toBe(true);
   }, TEST_TIMEOUT);
 
+  test('the full-screen icon starts it at the most zoomed-in view', async () => {
+    await open('c=-0.5+0i');
+    const smallest = [0.01, [-0.7463, 0, 0, 0], [0.1102, 0, 0, 0]];
+    await page.evaluate(smallest => explorer.grid.updateLayout({ hidden: [], sizes: [
+      explorer.grid.views[0].sizesQD, smallest, [0.2, [-0.6, 0, 0, 0], [0.4, 0, 0, 0]]
+    ] }), smallest);
+    await page.waitForFunction(() => explorer.grid.views.length === 3 &&
+      explorer.grid.views.every(view => view) && !explorer.grid.currentUpdateProcess);
+    await page.evaluate(() => document.getElementById('fullscreen-button').click());
+    if (!await page.evaluate(() => !!navigator.gpu)) return;
+    expect(await active()).toBe(true);
+    const region = await page.evaluate(() => explorer.exploreMode.region);
+    expect(region).toEqual(smallest);
+  }, TEST_TIMEOUT);
+
+  test('without WebGPU, the full-screen icon shows the grid in full screen', async () => {
+    await page.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined });
+    });
+    await open('c=-0.5+0i');
+    const target = await page.evaluate(() => {
+      let element = null;
+      Element.prototype.requestFullscreen = async function () { element = this.tagName; };
+      document.getElementById('fullscreen-button').click();
+      return element;
+    });
+    expect(target).toBe('HTML');
+    expect(await active()).toBe(false);
+  }, TEST_TIMEOUT);
+
   test('it says so when WebGPU is not available', async () => {
     await page.addInitScript(() => {
       Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined });
@@ -107,7 +137,7 @@ describe('Explore mode', () => {
     }
   }, TEST_TIMEOUT);
 
-  test('the wheel zooms, the URL follows, and leaving continues in the grid', async () => {
+  test('the wheel zooms, the URL follows, and leaving makes a path of views to that place', async () => {
     await open('explore=1&c=-0.7463+0.1102i&z=100');
     if (!await hasWebGPU()) return;
     await finished();
@@ -116,9 +146,23 @@ describe('Explore mode', () => {
     await page.waitForFunction(() => /z=7[.0-9]*e2/.test(location.search));  // 100 * e^2
     expect(page.url()).toMatch(/explore=1/);
     await page.keyboard.press('Escape');
+    // About 739 = 5^4.1, so four steps lead there from a view of the whole set
     await page.waitForFunction(() => !explorer.grid.currentUpdateProcess &&
-      explorer.grid.views.length === 1 && explorer.grid.views[0].zoomFactor > 700);
-    await page.waitForFunction(() => explorer.grid.views[0].un === 0);
+      explorer.grid.views.length === 5 && explorer.grid.views.every(view => view?.un === 0));
+    const path = () => page.evaluate(() =>
+      explorer.grid.views.map(({ zoomFactor, re, im }) => [zoomFactor, re[0], im[0]]));
+    const views = await path();
+    expect(views[4][0]).toBeGreaterThan(700);
+    for (let i = 1; i < 5; i++) {
+      expect(views[i][0] / views[i - 1][0]).toBeCloseTo(5, 6);
+      expect(views[i].slice(1)).toEqual(views[0].slice(1));
+    }
+    // The URL leads to the same path
+    await page.reload();
+    await page.waitForFunction(() => window.explorer?.grid?.views?.length === 5 &&
+      explorer.grid.views.every(view => view));
+    const reloaded = await path();
+    reloaded.forEach((view, i) => expect(view[0] / views[i][0]).toBeCloseTo(1, 1));
     expect(page.url()).not.toMatch(/explore/);
   }, TEST_TIMEOUT);
 });
