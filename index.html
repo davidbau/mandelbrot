@@ -5501,21 +5501,17 @@ class ExploreInfo {
 
   // center is the real and the imaginary part, in decimal
   setPlace(scale, [re, im]) {
-    this.iterations = 0;
     this.label.textContent = formatScale(scale);
     this.set('center', `${re}\n${im.startsWith('-') ? '' : '+'}${im}i`);
   }
 
-  // The iterations say how far the picture is: all pixels that escape within that many are
-  // visible. At the end, it is what the slowest pixel needed. A full layer starts again from
-  // 0, but until it gets as far as the coarse one before it, that one is still visible.
-  //
-  // Coarse layers and the frames of a movie are not the finished picture. At the limit of
-  // iterations, a picture stays unfinished.
+  // The GPU reports the minimum over unfinished pixels in the current layer.
+  // A finer layer can start below its preview. Once no pixels remain, the
+  // minimum is undefined, so show the deepest iteration reached instead.
   setProgress({ iterations, deepest, unfinished, total, full, done }) {
-    this.iterations = Math.max(this.iterations, unfinished > 0 ? iterations : deepest);
+    const count = unfinished > 0 ? iterations : deepest;
     const limit = done && unfinished > 0 ? ' (max)' : '';
-    this.set('iterations', this.iterations.toLocaleString(SELECTED_LANG) + limit);
+    this.set('iterations', count.toLocaleString(SELECTED_LANG) + limit);
     const part = full ? 1 - unfinished / total : 0;
     // Round down, so that 100% means that nothing is left
     this.set('finished', full ? `${Math.floor(part * 1000) / 10}%` : '–');

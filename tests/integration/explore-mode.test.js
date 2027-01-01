@@ -347,13 +347,35 @@ describe('Explore mode', () => {
     expect(await shown()).toBe(false);
   }, TEST_TIMEOUT);
 
+  test('iterations follow the current layer even when the preview got further', async () => {
+    await open('explore=1&lang=en');
+    const counts = await page.evaluate(() => {
+      const info = explorer.exploreMode.info;
+      function report(full, iterations, deepest, unfinished, done) {
+        info.setProgress({ full, iterations, deepest, unfinished, done, total: 100 });
+        return info.panel.querySelector('.info-iterations').textContent;
+      }
+      return [
+        report(false, 9000, 12000, 1, false),
+        report(true, 40, 500, 60, false),
+        report(true, 80, 600, 60, false),
+        report(true, 1048575, 700, 0, true),
+        report(true, 1048575, 1048575, 1, true)
+      ];
+    });
+    expect(counts).toEqual(['9,000', '40', '80', '700', '1,048,575 (max)']);
+  }, TEST_TIMEOUT);
+
   test('the iterations in the panel tick up while the picture gets finished', async () => {
     await page.setViewportSize({ width: 300, height: 200 });
     await page.addInitScript(() => {
       window.shown = [];
       new MutationObserver(() => {
         const text = document.querySelector('.info-iterations')?.textContent;
-        if (text && text !== '–') window.shown.push(parseInt(text.replace(/,/g, '')));
+        const progress = window.explorer?.exploreMode.progress;
+        if (text && progress?.unfinished) {
+          window.shown.push([parseInt(text.replace(/,/g, '')), progress.iterations]);
+        }
       }).observe(document, { childList: true, characterData: true, subtree: true });
     });
     await open('explore=1&lang=en&z=5e3&c=-0.68024272111883353%2B0.29713449425261371i');
@@ -361,8 +383,9 @@ describe('Explore mode', () => {
     await page.waitForFunction(() => explorer.exploreMode.progress?.full);
     await page.waitForTimeout(500);
     const shown = await page.evaluate(() => window.shown);
-    expect(new Set(shown).size).toBeGreaterThan(3);
-    expect(shown).toEqual([...shown].sort((a, b) => a - b));
+    const counts = shown.map(([count]) => count);
+    expect(new Set(counts).size).toBeGreaterThan(3);
+    expect(counts).toEqual(shown.map(([, iterations]) => iterations));
   }, TEST_TIMEOUT);
 
   test('it says so when WebGPU is not available', async () => {

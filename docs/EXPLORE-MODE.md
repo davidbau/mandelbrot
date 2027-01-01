@@ -25,7 +25,7 @@ It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have
 - **`ExploreMode`** (page): elements, input, the URL, and messages to the worker.
 - **`ExploreCamera`** (page): the visible region. The center is in quad-double precision.
 - **`ExploreColors`** (page): turns a histogram into a table of colors.
-- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Its iterations say how far the picture is: all pixels that escape within that many are visible. "(max)" means that the rest of the pixels reached the limit, about a million.
+- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Iterations shows the smallest count among unfinished pixels in the layer being computed. The count can drop when a finer layer replaces a preview. Once all pixels finish, the panel shows the deepest iteration reached. "(max)" means that the rest of the pixels reached the limit, about a million.
 - **`ExploreRenderer`** (worker): computes layers with WebGPU and draws them on the canvas.
 
 The renderer has a worker of its own, so a deep reference orbit never delays the mouse. The page tells it where the camera is, once per frame.
