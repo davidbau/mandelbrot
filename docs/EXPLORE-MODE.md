@@ -32,10 +32,10 @@ The renderer has a worker of its own, so a deep reference orbit never delays the
 
 ## Layers
 
-A *layer* is one computed picture: a smooth iteration count for each pixel, and where it is in the complex plane. There are four, and each frame draws the three that suit the camera best, moved and scaled to where the camera is now.
+A *layer* is one computed picture: a smooth iteration count for each pixel, and where it is in the complex plane. There are six, and each frame draws the three that suit the camera best, moved and scaled to where the camera is now.
 
 - **While the camera moves**, the renderer computes coarse layers, one after the other, for where the camera will be in 100 ms. They get finer while the GPU keeps up. While it zooms out, they show up to 4 times as much as the screen, more when it is faster. Otherwise the edges would be black again before the next layer is ready, and flicker.
-- **When it rests**, it computes a layer with every pixel. It also computes margins for when the user starts to zoom out: first a very coarse one that is 4 times as wide as the screen, and after the picture, two finer ones that are 4 and 16 times as wide. The camera moves by less than a pixel so that this layer lines up with the previous full one. After a drag, the pixels that both have are copied, and only the new edges are computed.
+- **When it rests**, it computes a layer with every pixel. It also computes margins for when the user starts to zoom out, 4 and 16 times as wide as the screen: first very coarse ones, then finer ones. The picture and the margins take turns, each with an `ExploreWorkspace` of its own. Margins get 0.3 s at the start, or 5% of the time if that is more, and all of it when the picture is done. The camera moves by less than a pixel so that this layer lines up with the previous full one. After a drag, the pixels that both have are copied, and only the new edges are computed.
 
 Copying happens only between pixels at the *same point c*. Nothing is guessed from neighbors or from other zoom levels.
 

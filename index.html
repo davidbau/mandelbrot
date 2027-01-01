@@ -17006,20 +17006,66 @@ const EXPLORE_HISTOGRAM_SHADER = WGSL_EXPLORE_LAYERS + `
   }
 `;
 
+// What it takes to continue computing a layer. The picture and its margins have one each, so
+// that they can take turns. Their skip tables differ because margins are larger.
+class ExploreWorkspace {
+  constructor(device) {
+    const { STORAGE, COPY_DST } = GPUBufferUsage;
+    const create = size => device.createBuffer({ size, usage: STORAGE | COPY_DST });
+    const points = ExploreRenderer.MAX_ITERATIONS + 1;
+    this.create = create;
+    this.skipBlocks = create(points / 4 * SkipTable.FIELDS * 4);
+    this.anchorBlocks = create(Math.ceil(points / 9) * SkipTable.FIELDS * 4);
+    this.pixels = null;         // State of each pixel
+    this.list = null;           // Pixels that are not known yet
+    this.layer = null;          // The layer being computed
+    this.batchSizer = new BatchSizer();
+    this.spentMs = 0;           // Time since the picture was started
+    this.forgetReference();
+  }
+
+  resize(pixelCount) {
+    this.layer = null;
+    this.pixels?.destroy();
+    this.pixels = this.create(pixelCount * ExploreRenderer.PIXEL_BYTES);
+    this.list?.destroy();
+    this.list = this.create((pixelCount + 1) * 4);
+  }
+
+  forgetReference() {
+    this.layer = null;
+    this.skipTable = null;
+    this.anchorTable = null;
+  }
+
+  // The tables hold for every |dc| up to a limit. A much larger limit than needed is
+  // correct, but skips less.
+  prepareTables(exponent, needed) {
+    const dcMax = this.skipTable?.dcMax ?? 0;
+    if (needed <= dcMax && needed >= dcMax / 16) return;
+    this.skipTable = new SkipTable(exponent, 2 * needed);
+    this.anchorTable = new AnchorTable(exponent, 2 * needed);
+    this.uploadedBlocks = 0;
+    this.uploadedAnchors = 0;
+  }
+}
+
 class ExploreRenderer {
   static MAX_ITERATIONS = (1 << 20) - 1;
   static PIXEL_BYTES = 48;
   static COLOR_COUNT = 4096;
-  static LAYERS = 5;          // The picture, two margins, and two for while the camera moves
+  static LAYERS = 6;          // The picture, a coarse one before it, and the margins. While a
+                              // finer margin is computed, the one before it is still there
   static MOVING_MS = 8;       // Length of a GPU batch while the camera moves...
   static RESTING_MS = 30;     // ...while it rests...
   static WAITING_MS = 150;    // ...and when the user waits for a picture, or for a tour
   static PATIENCE_MS = 1000;  // Waiting starts after this time
-  // At rest, coarse layers show more than the screen, in case the user zooms out: a very
-  // coarse one before the picture is computed, and these after it
-  static FIRST_MARGIN = { zoomOut: 4, stride: 12 };
-  static MARGINS = [{ zoomOut: 4, stride: 3 }, { zoomOut: 16, stride: 3 }];
-  static FIRST_MARGIN_MS = 300;  // The picture does not wait longer than this
+  // At rest, coarse layers show more than the screen, in case the user zooms out. They get
+  // a start, then at most a part of the time of the picture, and all of it when that is done.
+  static MARGINS = [{ zoomOut: 4, stride: 12 }, { zoomOut: 16, stride: 12 },
+    { zoomOut: 4, stride: 3 }, { zoomOut: 16, stride: 3 }];
+  static MARGIN_START_MS = 300;
+  static MARGIN_PART = 0.05;
   static COARSE_MS = 150;     // Show at least this many ms of work on a coarse layer
   static HISTOGRAM_MS = 50;   // Time between histograms
   static TOUR_MS = 12;        // Length of a GPU batch while a tour moves
@@ -17060,10 +17106,8 @@ class ExploreRenderer {
     this.tour = [];             // The frames of a tour, as { camera, layer }, from small to large
     this.tourReady = 0;         // How many of them were computed
     this.touring = false;       // The camera follows the tour
-    this.work = null;           // The layer being computed
     this.coarseStride = 6;
     this.orbit = null;
-    this.batchSizer = new BatchSizer();
     this.batchRunning = false;
     this.histogramTime = 0;
     this.histogramStale = false;
@@ -17075,6 +17119,8 @@ class ExploreRenderer {
     this.context.configure({ device, format: this.format, alphaMode: 'opaque' });
     this.createPipelines();
     this.createBuffers();
+    this.picture = new ExploreWorkspace(device);  // Also for the frames of a tour
+    this.margin = new ExploreWorkspace(device);
     device.lost.then(({ message }) => send({ type: 'failed', message }));
     device.addEventListener('uncapturederror', ({ error }) =>
       send({ type: 'failed', message: error.message }));
@@ -17108,8 +17154,6 @@ class ExploreRenderer {
       listSize: create(16, UNIFORM | COPY_DST),
       scene: create(112, UNIFORM | COPY_DST),
       orbit: create(points * 16, STORAGE | COPY_DST),
-      skipBlocks: create(points / 4 * SkipTable.FIELDS * 4, STORAGE | COPY_DST),
-      anchorBlocks: create(Math.ceil(points / 9) * SkipTable.FIELDS * 4, STORAGE | COPY_DST),
       progress: create(12, STORAGE | COPY_DST | COPY_SRC),
       progressRead: create(12, MAP_READ | COPY_DST),
       counts: create(ExploreRenderer.COLOR_COUNT * 4, STORAGE | COPY_DST | COPY_SRC),
@@ -17120,16 +17164,12 @@ class ExploreRenderer {
 
   // The page sends the size of the screen in pixels. It never exceeds maxPixels.
   resize(width, height) {
-    const { STORAGE, COPY_SRC, COPY_DST } = GPUBufferUsage;
+    const { STORAGE, COPY_SRC } = GPUBufferUsage;
     this.canvas.width = width;
     this.canvas.height = height;
-    this.work = null;
-    this.buffers.pixels?.destroy();
-    this.buffers.pixels = this.device.createBuffer({
-      size: width * height * ExploreRenderer.PIXEL_BYTES, usage: STORAGE });
-    this.buffers.list?.destroy();
-    this.buffers.list = this.device.createBuffer({
-      size: (width * height + 1) * 4, usage: STORAGE | COPY_DST });
+    this.picture.resize(width * height);
+    const { stride } = ExploreRenderer.MARGINS.at(-1);
+    this.margin.resize(Math.ceil(width / stride) * Math.ceil(height / stride));
     this.startTour([]);
     this.touring = false;
     for (const layer of this.layers) layer.buffer.destroy();
@@ -17154,7 +17194,7 @@ class ExploreRenderer {
     this.tourReady = 0;
     this.tourNeeds = null;
     this.touring = true;
-    this.work = null;
+    this.picture.layer = null;
   }
 
   endTour() { this.touring = false; }
@@ -17177,12 +17217,22 @@ class ExploreRenderer {
   compute() {
     if (this.batchRunning) return;
     this.chooseWork();
-    if (this.work) this.runBatch();
+    this.chooseMargin();
+    const space = this.isMarginsTurn() ? this.margin : this.picture;
+    if (space.layer) this.runBatch(space);
+  }
+
+  isMarginsTurn() {
+    const { picture, margin } = this;
+    const { MARGIN_START_MS, MARGIN_PART } = ExploreRenderer;
+    if (!margin.layer || !picture.layer) return !!margin.layer;
+    return picture.layer.stride === 1 &&
+      margin.spentMs < Math.max(MARGIN_START_MS, MARGIN_PART * picture.spentMs);
   }
 
   // The next frame of the tour. Returns whether there was one.
   chooseFrame() {
-    const { tour, work } = this;
+    const { tour } = this, work = this.picture.layer;
     if (work && work === tour[this.tourReady]?.layer) {
       const { FRAME_MS, EMPTY_FRAME_MS } = ExploreRenderer;
       const now = performance.now();
@@ -17191,7 +17241,7 @@ class ExploreRenderer {
       if (!work.done && !late && !work.settles()) return true;
       work.givenUp = true;
       this.tourReady++;
-      this.work = null;
+      this.picture.layer = null;
       this.tourNeeds ??= this.iterationsNeeded(tour.map(({ camera }) => camera));
       this.send({ type: 'tourProgress',
         progress: { ready: this.tourReady, needs: this.tourNeeds } });
@@ -17202,7 +17252,7 @@ class ExploreRenderer {
     next.layer = new ExploreLayer(this.device.createBuffer({
       size: Math.ceil(width / stride) * Math.ceil(height / stride) * 4,
       usage: GPUBufferUsage.STORAGE }));
-    this.startLayer(next.layer, stride, next.camera, null);
+    this.startLayer(this.picture, next.layer, stride, next.camera, null);
     return true;
   }
 
@@ -17210,11 +17260,9 @@ class ExploreRenderer {
     if (this.touring) {
       if (this.chooseFrame() || this.moving) return;
     }
-    const { work, moving } = this;
+    const { moving } = this, work = this.picture.layer;
     const camera = this.ahead ?? this.layerCamera(this.camera);
     if (work && !work.done) {
-      if (work.zoomOut > 1 && work.shows(zoomedOut(camera, work.zoomOut)) &&
-          !this.finishMargin(work)) return;
       const coarse = work.stride > 1;
       if (coarse && moving && !this.finishCoarse(work)) return;
       if (work.shows(camera) && (!coarse || (!moving && !work.settles()))) return;
@@ -17224,41 +17272,41 @@ class ExploreRenderer {
     const shown = this.layers.some(layer => layer.done && layer.stride <= stride &&
       layer.shows(camera));
     if (shown) {
-      this.work = null;
-      if (!moving) ExploreRenderer.MARGINS.some(margin => this.computeMargin(camera, margin));
+      this.picture.layer = null;
       return;
     }
-    if (stride === 1 && this.computeMargin(camera, ExploreRenderer.FIRST_MARGIN)) return;
     const latestFull = this.latestFullLayer();
     const earlier = stride === 1 && latestFull?.pixel === camera.pixel ? latestFull : null;
-    this.startLayer(this.leastUseful(), stride, camera, earlier);
+    this.startLayer(this.picture, this.leastUseful(), stride, camera, earlier);
+    this.picture.spentMs = this.margin.spentMs = 0;
   }
 
-  // Compute what surrounds the picture, so that the edges are not black when the user starts
-  // to zoom out. Returns false if that was done, or if older layers show it well enough.
-  computeMargin(camera, { zoomOut, stride }) {
-    const wide = zoomedOut(camera, zoomOut);
-    const isEnough = layer => layer.pixel <= stride * wide.pixel &&
-      (layer.covers(wide, this.canvas) || (layer.zoomOut > 1 && layer.shows(wide)));
-    if (this.layers.some(isEnough)) return false;
-    const layer = this.leastUseful();
-    this.startLayer(layer, stride, wide, null);
-    layer.zoomOut = zoomOut;
-    return true;
-  }
-
-  finishMargin(layer) {
-    const { FIRST_MARGIN, FIRST_MARGIN_MS } = ExploreRenderer;
-    const late = layer.stride === FIRST_MARGIN.stride &&
-      performance.now() - layer.startTime > FIRST_MARGIN_MS;
-    return late || layer.settles();
+  // Margins are what surrounds the picture, so that the edges are not black when the user
+  // starts to zoom out.
+  chooseMargin() {
+    const { margin } = this, { layer } = margin;
+    const resting = !this.moving && !this.touring;
+    const camera = this.layerCamera(this.camera);
+    if (resting && layer && !layer.done && layer.shows(zoomedOut(camera, layer.zoomOut)) &&
+        !layer.settles()) return;
+    margin.layer = null;
+    if (!resting) return;
+    const next = ExploreRenderer.MARGINS.find(({ zoomOut, stride }) => {
+      const wide = zoomedOut(camera, zoomOut);
+      return !this.layers.some(layer => layer.pixel <= stride * wide.pixel &&
+        (layer.covers(wide, this.canvas) || (layer.zoomOut > 1 && layer.shows(wide))));
+    });
+    if (!next) return;
+    const wider = this.leastUseful();
+    this.startLayer(margin, wider, next.stride, zoomedOut(camera, next.zoomOut), null);
+    wider.zoomOut = next.zoomOut;
   }
 
   // The layer to compute a new one in
   leastUseful() {
-    const latestFull = this.latestFullLayer();
-    const background = this.background(this.camera);
-    return this.layers.filter(layer => layer !== latestFull && layer !== background)
+    const inUse = [this.latestFullLayer(), this.background(this.camera),
+      this.picture.layer, this.margin.layer];
+    return this.layers.filter(layer => !inUse.includes(layer))
       .reduce((a, b) => a.order < b.order ? a : b);
   }
 
@@ -17338,12 +17386,12 @@ class ExploreRenderer {
   }
 
   // Pixels are copied from the earlier layer, if there is one.
-  startLayer(layer, stride, camera, earlier) {
+  startLayer(space, layer, stride, camera, earlier) {
     const { device, canvas } = this;
     layer.start(++this.layersStarted, stride, camera, canvas.width, canvas.height);
-    this.work = layer;
-    this.batchSizer = new BatchSizer();
-    this.prepareReference(layer);
+    this.prepareReference(space, layer);
+    space.layer = layer;
+    space.batchSizer = new BatchSizer();
 
     if (earlier) layer.deepest = earlier.deepest;  // It keeps most pixels
     const [right, up] = earlier ? earlier.offsetTo(layer).map(Math.round) : [0, 0];
@@ -17352,7 +17400,7 @@ class ExploreRenderer {
     const encoder = device.createCommandEncoder();
     this.dispatch(encoder, this.startPipeline, [this.buffers.start,
       (earlier ?? this.layers.find(other => other !== layer)).buffer,
-      layer.buffer, this.buffers.pixels],
+      layer.buffer, space.pixels],
       Math.ceil(layer.width / 8), Math.ceil(layer.height / 8));
     device.queue.submit([encoder.finish()]);
     this.changed = true;
@@ -17374,7 +17422,7 @@ class ExploreRenderer {
   }
 
   // Keep the reference orbit while it is near enough, because a deep one is slow to compute.
-  prepareReference(layer) {
+  prepareReference(space, layer) {
     const radius = Math.hypot(layer.width, layer.height) / 2 * layer.pixel;
     const distance = this.orbit ? Math.hypot(
       qdToNumber(toQDSub(layer.re, this.orbit.re)),
@@ -17382,23 +17430,17 @@ class ExploreRenderer {
     if (distance > 3 * radius) {
       this.orbit = new ExploreOrbit(this.exponent, layer.re, layer.im);
       this.uploadedPoints = 0;
-      this.skipTable = null;
+      this.picture.forgetReference();
+      this.margin.forgetReference();
     }
-    // The table holds for every |dc| up to a limit. A much larger limit than needed is
-    // correct, but skips less.
-    const needed = radius + Math.min(distance, 3 * radius);
-    if (!this.skipTable || needed > this.skipTable.dcMax || needed < this.skipTable.dcMax / 16) {
-      this.skipTable = new SkipTable(this.exponent, 2 * needed);
-      this.anchorTable = new AnchorTable(this.exponent, 2 * needed);
-      this.uploadedBlocks = 0;
-      this.uploadedAnchors = 0;
-    }
+    space.prepareTables(this.exponent, radius + Math.min(distance, 3 * radius));
   }
 
-  extendReference(iterations) {
-    const { orbit, skipTable, anchorTable, device, buffers } = this;
+  extendReference(space, iterations) {
+    const { orbit, device, buffers } = this;
+    const { skipTable, anchorTable } = space;
     orbit.extend(Math.min(iterations, ExploreRenderer.MAX_ITERATIONS),
-      performance.now() + this.batchSizer.targetMs);
+      performance.now() + space.batchSizer.targetMs);
     const end = orbit.refIterations;
     while (skipTable.points < end) {
       const z = orbit.getRefOrbit(skipTable.points + 1);
@@ -17416,11 +17458,12 @@ class ExploreRenderer {
       device.queue.writeBuffer(buffers.orbit, this.uploadedPoints * 16, points);
       this.uploadedPoints = end + 1;
     }
-    this.uploadBlocks(skipTable, buffers.skipBlocks, this.uploadedBlocks);
-    this.uploadedBlocks = skipTable.blocks;
-    this.uploadBlocks(anchorTable, buffers.anchorBlocks, this.uploadedAnchors);
-    for (; this.uploadedAnchors < anchorTable.blocks; this.uploadedAnchors++) {
-      const block = this.uploadedAnchors;
+    this.uploadBlocks(skipTable, space.skipBlocks, space.uploadedBlocks);
+    space.uploadedBlocks = skipTable.blocks;
+    this.uploadBlocks(anchorTable, space.anchorBlocks, space.uploadedAnchors);
+    // Anchors depend only on the orbit, so they are the same for both workspaces
+    for (; space.uploadedAnchors < anchorTable.blocks; space.uploadedAnchors++) {
+      const block = space.uploadedAnchors;
       device.queue.writeBuffer(buffers.orbit, anchorTable.starts[block] * 16 + 8,
         new Uint32Array([block, anchorTable.lengths[block]]));
     }
@@ -17436,22 +17479,22 @@ class ExploreRenderer {
 
   // The length of a batch in ms, and its least number of steps for a pixel of the screen.
   // Long ones get more done, but delay the next drawing.
-  batchLimits() {
+  batchLimits(layer) {
     const R = ExploreRenderer;
     if (this.moving) {
       return this.touring ? [R.TOUR_MS, R.LEAST_WORK] : [R.MOVING_MS, R.LEAST_WORK_MOVING];
     }
-    const waiting = this.touring || performance.now() - this.work.startTime > R.PATIENCE_MS;
+    const waiting = this.touring || performance.now() - layer.startTime > R.PATIENCE_MS;
     return waiting ? [R.WAITING_MS, R.LEAST_WORK_WAITING] : [R.RESTING_MS, R.LEAST_WORK];
   }
 
   // Make the list of pixels to compute shorter
-  listPixels(encoder, layer) {
+  listPixels(encoder, { layer, list }) {
     const { device, buffers } = this;
     const { width, height } = layer;
     device.queue.writeBuffer(buffers.listSize, 0, new Uint32Array([width, height, 0, 0]));
-    encoder.clearBuffer(buffers.list, 0, 4);
-    this.dispatch(encoder, this.listPipeline, [buffers.listSize, layer.buffer, buffers.list],
+    encoder.clearBuffer(list, 0, 4);
+    this.dispatch(encoder, this.listPipeline, [buffers.listSize, layer.buffer, list],
       Math.ceil(width / 8), Math.ceil(height / 8));
     layer.listed = layer.unfinished;
   }
@@ -17459,17 +17502,19 @@ class ExploreRenderer {
   // Compute some steps of the layer in work. A step is one iteration, or many that are
   // skipped at once, so pixels get ahead of each other. The GPU never has more than one batch
   // waiting.
-  async runBatch() {
-    const { device, buffers, work, orbit } = this;
+  async runBatch(space) {
+    const { device, buffers, orbit } = this;
+    const { batchSizer, layer: work } = space;
+    const batchStart = performance.now();
     const { MAX_ITERATIONS } = ExploreRenderer;
     // Every batch takes some time besides its steps, much more while other pages use the
     // GPU. Then small batches would hardly be shorter, and get almost nothing done.
-    const [targetMs, least] = this.batchLimits();
-    this.batchSizer.targetMs = targetMs;
-    const steps = Math.round(Math.max(this.batchSizer.next(200 * work.stride ** 2),
+    const [targetMs, least] = this.batchLimits(work);
+    batchSizer.targetMs = targetMs;
+    const steps = Math.round(Math.max(batchSizer.next(200 * work.stride ** 2),
       least * work.stride ** 2));
     // Pixels wait at the end of the reference orbit, so let it be far ahead of the slowest
-    this.extendReference(2 * work.iterations + steps);
+    this.extendReference(space, 2 * work.iterations + steps);
 
     this.batchRunning = true;
     const params = new ArrayBuffer(48);
@@ -17480,12 +17525,11 @@ class ExploreRenderer {
       orbit.refIterations, orbit.refOrbitEscaped ? 1 : 0, MAX_ITERATIONS], 4);
     device.queue.writeBuffer(buffers.params, 0, params);
     const encoder = device.createCommandEncoder();
-    if (work.unfinished < 0.9 * work.listed) this.listPixels(encoder, work);
+    if (work.unfinished < 0.9 * work.listed) this.listPixels(encoder, space);
     encoder.clearBuffer(buffers.progress);
     const groups = Math.ceil(work.listed / 64);
-    this.dispatch(encoder, this.computePipeline, [buffers.params, buffers.pixels, work.buffer,
-      buffers.progress, buffers.orbit, buffers.skipBlocks, buffers.list,
-      buffers.anchorBlocks],
+    this.dispatch(encoder, this.computePipeline, [buffers.params, space.pixels, work.buffer,
+      buffers.progress, buffers.orbit, space.skipBlocks, space.list, space.anchorBlocks],
       Math.min(groups, EXPLORE_GROUPS_PER_ROW), Math.ceil(groups / EXPLORE_GROUPS_PER_ROW));
     encoder.copyBufferToBuffer(buffers.progress, 0, buffers.progressRead, 0, 12);
     const startTime = performance.now(), orbitEnd = orbit.refIterations;
@@ -17498,10 +17542,11 @@ class ExploreRenderer {
     const iterations = MAX_ITERATIONS - beforeMax;
     // When all pixels wait for the reference orbit, the time says nothing about the steps
     const waiting = !orbit.refOrbitEscaped && iterations >= orbitEnd;
-    if (!waiting) this.batchSizer.record(steps, performance.now() - startTime);
+    if (!waiting) batchSizer.record(steps, performance.now() - startTime);
     this.batchRunning = false;
-    if (work !== this.work) return;  // Resized in the meantime
+    if (work !== space.layer) return;  // Resized in the meantime
 
+    space.spentMs += performance.now() - batchStart;
     work.iterations = iterations;
     work.deepest = Math.max(work.deepest, deepest);
     const shown = !this.touring;  // Frames of a tour are shown when they are ready
@@ -17513,7 +17558,7 @@ class ExploreRenderer {
       work.done = true;
       this.changed = true;
     }
-    if (work.zoomOut === 1) {
+    if (space === this.picture) {
       this.send({ type: 'progress', unfinished, iterations, deepest: work.deepest,
         total: work.width * work.height, done: work.done, full: work.stride === 1 });
     }

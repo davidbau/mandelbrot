@@ -209,7 +209,8 @@ describe('The layers of explore mode', () => {
   // of 300 x 200 pixels.
   const rendererWith = layers => {
     const renderer = Object.create(ExploreRenderer.prototype);
-    Object.assign(renderer, { canvas: { width: 300, height: 200 }, tour: [], tourReady: 0 });
+    Object.assign(renderer, { canvas: { width: 300, height: 200 }, tour: [],
+      tourReady: 0, picture: { layer: null }, margin: { layer: null } });
     renderer.layers = layers.map(({ stride, zoomOut }, i) => {
       const layer = new ExploreLayer(null);
       layer.start(i + 1, stride, cameraAt(zoomOut), 300, 200);
@@ -218,6 +219,25 @@ describe('The layers of explore mode', () => {
     });
     return renderer;
   };
+  test('margins get a start, then a small part of the time, and then all of it', () => {
+    const renderer = rendererWith([{ stride: 6, zoomOut: 1 }, { stride: 1, zoomOut: 1 },
+      { stride: 12, zoomOut: 4 }]);
+    const [preview, full, margin] = renderer.layers;
+    const turn = (layer, pictureMs, marginMs) => {
+      renderer.picture = { layer, spentMs: pictureMs };
+      renderer.margin = { layer: margin, spentMs: marginMs };
+      return renderer.isMarginsTurn();
+    };
+    expect(turn(preview, 500, 0)).toBe(false);  // First something to look at
+    expect(turn(full, 0, 0)).toBe(true);
+    expect(turn(full, 1000, 400)).toBe(false);
+    expect(turn(full, 60000, 2900)).toBe(true);
+    expect(turn(full, 60000, 3100)).toBe(false);
+    expect(turn(null, 1000, 5000)).toBe(true);
+    renderer.margin.layer = null;
+    expect(renderer.isMarginsTurn()).toBe(false);
+  });
+
   const cameraAt = zoomOut => ({ re: [0, 0, 0, 0], im: [0, 0, 0, 0], pixel: 1e-6 * zoomOut });
 
   test('while it zooms out, the one that fills the screen is kept and drawn', () => {
