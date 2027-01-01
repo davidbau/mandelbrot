@@ -184,6 +184,7 @@ causes were guesses, made when reusing results of a coarser view and when detect
   most zoomed-in view. When you leave, the grid shows a path of views to where you ended.
 - **Zoom-out movie.** In explore mode, **M** zooms out smoothly to the whole set, and back.
 - **Deep places with long orbits.** Explore mode shows a coarse picture within seconds where the screen stayed black, and needs far fewer steps in tiny copies of the set.
+- **About this place.** In explore mode, point at the zoom in the corner, or tap it, to see the center, the iterations and how much is finished, and to copy a link.
 - **Better guesses while you wait.** In explore mode, pixels that are not known yet are black or colored depending on whether their orbits contract.
 - **Faster explore mode in grainy places.** The GPU computes only a list of the pixels that are left, instead of waiting for slow pixels all over the picture.
 - **Long paths of large views.** They are computed a few at a time, the most zoomed-in first,

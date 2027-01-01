@@ -313,6 +313,41 @@ describe('Explore mode', () => {
     expect(await active()).toBe(true);
   }, TEST_TIMEOUT);
 
+  test('pointing at the zoom shows more about the place, and copies its URL', async () => {
+    await page.setViewportSize({ width: 600, height: 400 });  // Larger than the panel
+    await open('explore=1&lang=en&c=0.5+0.5i&z=20');
+    const shown = () => page.isVisible('.explore-info');
+    const text = name => page.textContent(`.info-${name}`);
+    expect(await shown()).toBe(false);
+    await page.hover('.explore-zoom');
+    expect(await shown()).toBe(true);
+    await page.hover('.explore-info button');  // It stays open on the way there
+    expect(await shown()).toBe(true);
+
+    if (await hasWebGPU()) {
+      await finished();
+      expect(await text('zoom')).toBe('20x');
+      expect(await text('center')).toMatch(/^0\.5\d*\n\+0\.5\d*i$/);
+      expect(await text('finished')).toBe('100%');  // All pixels here escape soon
+      const iterations = Number((await text('iterations')).replace(/,/g, ''));
+      expect(iterations).toBeGreaterThan(3);
+      expect(iterations).toBeLessThan(1000);  // Not just the limit
+
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard',
+          { value: { writeText: async text => { window.copied = text; } } });
+      });
+      await page.click('.explore-info button');
+      expect(await page.innerText('.explore-info button')).toBe('Copied');
+      const { searchParams } = new URL(await page.evaluate(() => window.copied));
+      expect(searchParams.get('explore')).toBe('1');
+      expect(searchParams.get('c')).toMatch(/^0\.5\d*\+0\.5\d*i$/);
+      expect(Number(searchParams.get('z'))).toBeCloseTo(20, 1);
+    }
+    await page.mouse.move(80, 20);
+    expect(await shown()).toBe(false);
+  }, TEST_TIMEOUT);
+
   test('it says so when WebGPU is not available', async () => {
     await page.addInitScript(() => {
       Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined });

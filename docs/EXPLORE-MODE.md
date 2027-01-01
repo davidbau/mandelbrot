@@ -10,6 +10,7 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 | Move | Drag, or the arrow keys |
 | Zoom | Click or tap (3×, toward that point), scroll, pinch, or **I** / **O** or **+** / **-** |
 | Zoom out to the whole set, and back | **M** |
+| See the center, the iterations and how much is finished, or copy a link | Point at the zoom in the corner, or tap it |
 | Change colors | **T** (Shift-**T** for reverse) |
 | Leave | **Esc**, **Enter** or the × (on touch screens, anywhere near it) |
 
@@ -24,6 +25,7 @@ It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have
 - **`ExploreMode`** (page): elements, input, the URL, and messages to the worker.
 - **`ExploreCamera`** (page): the visible region. The center is in quad-double precision.
 - **`ExploreColors`** (page): turns a histogram into a table of colors.
+- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Its iterations are the most that any pixel did. "(max)" means that the rest of the pixels reached the limit, about a million.
 - **`ExploreRenderer`** (worker): computes layers with WebGPU and draws them on the canvas.
 
 The renderer has a worker of its own, so a deep reference orbit never delays the mouse. The page tells it where the camera is, once per frame.

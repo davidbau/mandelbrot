@@ -141,8 +141,28 @@ body.starting div#b_0:after { display: flex; position: absolute;
 #explore .explore-hint progress[hidden] { display: none; }
 #explore .explore-hint.explore-failed { animation: none; opacity: 1; bottom: 50%; }
 @keyframes explore-hint { to { opacity: 0; } }
-#explore .explore-zoom { position: absolute; right: 12px; bottom: 8px; color: yellow;
-  text-shadow: 0 0 3px black; pointer-events: none; }
+#explore .explore-corner { position: absolute; right: 0; bottom: 0; max-width: 100%;
+  box-sizing: border-box; padding: 0 12px 8px; display: flex; flex-direction: column;
+  align-items: flex-end; pointer-events: none; }
+#explore .explore-zoom { padding: 8px 0 0 24px; color: yellow; text-shadow: 0 0 3px black;
+  cursor: default; pointer-events: auto; }
+#explore .explore-info { display: none; box-sizing: border-box; max-width: 100%;
+  padding: 12px 16px; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 12px;
+  background: rgba(0, 0, 0, 0.8); color: white; font-size: 14px; line-height: 1.4;
+  text-align: start; pointer-events: auto; }
+#explore .explore-open .explore-info { display: block; }
+#explore .explore-info dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px;
+  margin: 0 0 10px; }
+#explore:has(.explore-open) .explore-hint { visibility: hidden; }
+#explore .explore-info dt { opacity: 0.65; }
+#explore .explore-info dd { margin: 0; direction: ltr; white-space: pre-line; overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums; user-select: text; -webkit-user-select: text; }
+#explore .explore-info progress { display: block; width: 100%; height: 6px;
+  margin-bottom: 12px; }
+#explore .explore-info button { display: flex; align-items: center; gap: 6px; margin: 0;
+  padding: 5px 10px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, 0.15);
+  color: white; font: inherit; cursor: pointer; }
+#explore .explore-info button:hover { background: rgba(255, 255, 255, 0.3); }
 #explore .closebox { right: 10px; top: 4px; color: white; text-shadow: 0 0 3px black;
   opacity: 0.6; }
 #explore .closebox:hover { opacity: 1; }
@@ -5098,18 +5118,19 @@ class ExploreMode {
     this.element = document.createElement('div');
     this.element.id = 'explore';
     this.element.innerHTML = `<canvas></canvas><div class="explore-hint"></div>
-      <div class="explore-zoom"></div><div class="closebox"></div>`;
+      <div class="closebox"></div>`;
+    this.info = new ExploreInfo(() => this.url());
+    this.element.append(this.info.element);
     document.body.append(this.element);
     this.canvas = this.element.querySelector('canvas');
     this.hint = this.element.querySelector('.explore-hint');
-    this.zoomLabel = this.element.querySelector('.explore-zoom');
     this.showHint(MSG.explore_hint);
     this.element.querySelector('.closebox').onclick = () => this.stop();
 
     this.canvas.onpointerdown = e => this.onpointerdown(e);
     this.canvas.onpointermove = e => this.onpointermove(e);
     this.canvas.onpointerup = this.canvas.onpointercancel = e => this.onpointerup(e);
-    this.canvas.addEventListener('wheel', e => this.onwheel(e), { passive: false });
+    this.element.addEventListener('wheel', e => this.onwheel(e), { passive: false });
     // Safari reports a pinch on a trackpad this way. A pinch on a touch screen also has
     // pointers, which are handled above.
     this.canvas.addEventListener('gesturestart', e => {
@@ -5150,7 +5171,10 @@ class ExploreMode {
         this.resizeObserver.observe(this.element);
         break;
       case 'histogram': this.colors.setHistogram(data.counts); break;
-      case 'progress': this.progress = data; break;
+      case 'progress':
+        this.progress = data;
+        this.info.setProgress(data);
+        break;
       case 'tourProgress': if (this.tour) Object.assign(this.tour, data.progress); break;
       case 'layer': this.onlayer?.(data.layer); break;
       case 'failed': this.fail(data.message); break;
@@ -5271,7 +5295,7 @@ class ExploreMode {
     const ahead = moving ? this.camera.ahead(ExploreMode.AHEAD_MS, velocity) : null;
     this.moving = moving;
     this.worker.postMessage({ type: 'camera', camera: this.camera.position(), ahead });
-    this.zoomLabel.textContent = formatScale(this.config.firstsize / this.currentRegion()[0]);
+    this.info.setPlace(this.config.firstsize / this.currentRegion()[0], this.center());
   }
 
   // Browsers limit how often the URL may change
@@ -5282,16 +5306,21 @@ class ExploreMode {
     }, 500);
   }
 
-  url() {
+  // In decimal, with as many digits as the zoom needs
+  center() {
     const [size, re, im] = this.currentRegion();
     const digits = Math.max(0, 3 - Math.floor(Math.log10(size)));
-    const [r, i] = [re, im].map(x => qdToDecimalString(toQD(x), digits));
+    return [re, im].map(x => qdToDecimalString(toQD(x), digits));
+  }
+
+  url() {
+    const [r, i] = this.center();
     const url = new URL(window.location);
     url.searchParams.delete('h');
     url.searchParams.delete('s');
     url.searchParams.set('explore', '1');
     url.searchParams.set('theme', this.config.theme);
-    url.searchParams.set('z', formatZoom(this.config.firstsize / size));
+    url.searchParams.set('z', formatZoom(this.config.firstsize / this.currentRegion()[0]));
     url.searchParams.set('c', `${r}${i.startsWith('-') ? '' : '+'}${i}i`);
     return url;
   }
@@ -5315,6 +5344,7 @@ class ExploreMode {
     const still = !this.tour && !this.camera.velocity.some(v => v) && this.pointers.size === 0;
     this.tap = still ? { x: e.clientX, y: e.clientY, time: e.timeStamp,
       zoomLeft: this.camera.zoomLeft } : null;
+    this.info.open(false);
     this.stopTour();
     this.camera.stop();
     this.pointers.set(e.pointerId, this.point(e));
@@ -5407,6 +5437,85 @@ class ExploreMode {
   onfullscreenchange() {
     if (this.wasFullscreen && !document.fullscreenElement) this.stop();
     this.wasFullscreen = !!document.fullscreenElement;
+  }
+}
+
+// The zoom in the corner of explore mode. Pointing at it, or tapping it, opens a panel with
+// more about the place.
+class ExploreInfo {
+  static COPIED_MS = 1500;
+  static COPY_ICON = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"
+    stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+    <rect x="5.5" y="5.5" width="9" height="9" rx="2"/>
+    <path d="M10.5 5.5v-2a2 2 0 0 0-2-2h-5a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h2"/></svg>`;
+
+  // getUrl returns the URL of the place
+  constructor(getUrl) {
+    this.getUrl = getUrl;
+    this.element = document.createElement('div');
+    this.element.className = 'explore-corner';
+    this.element.innerHTML = `<div class="explore-info"><dl>
+        <dt>${MSG.info_zoom}</dt><dd class="info-zoom"></dd>
+        <dt>${MSG.info_center}</dt><dd class="info-center"></dd>
+        <dt>${MSG.info_iterations}</dt><dd class="info-iterations">–</dd>
+        <dt>${MSG.info_finished}</dt><dd class="info-finished">–</dd>
+      </dl><progress value="0"></progress></div><div class="explore-zoom"></div>`;
+    this.panel = this.element.querySelector('.explore-info');
+    this.panel.dir = SELECTED_LANG === 'ar' ? 'rtl' : 'ltr';
+    this.label = this.element.querySelector('.explore-zoom');
+    this.copyButton = document.createElement('button');
+    this.copyButton.tabIndex = -1;  // Enter leaves explore mode
+    this.copyButton.onclick = () => this.copy();
+    this.panel.append(this.copyButton);
+    this.showCopy(MSG.info_copy);
+
+    // Touch screens cannot hover
+    const isMouse = e => e.pointerType === 'mouse';
+    this.label.onpointerenter = e => { if (isMouse(e)) this.open(true); };
+    this.element.onpointerleave = e => { if (isMouse(e)) this.open(false); };
+    this.label.onpointerup = e => { if (!isMouse(e)) this.open(!this.isOpen()); };
+  }
+
+  isOpen() { return this.element.classList.contains('explore-open'); }
+  open(open) { this.element.classList.toggle('explore-open', open); }
+
+  set(name, text) { this.panel.querySelector(`.info-${name}`).textContent = text; }
+
+  // center is the real and the imaginary part, in decimal
+  setPlace(scale, [re, im]) {
+    this.label.textContent = formatScale(scale);
+    const [digits, exponent] = scale.toExponential(2).split('e+');
+    const raised = exponent?.replace(/\d/g, digit => '⁰¹²³⁴⁵⁶⁷⁸⁹'[digit]);
+    this.set('zoom', scale < 100000 ? formatScale(scale) : `${digits} × 10${raised}`);
+    this.set('center', `${re}\n${im.startsWith('-') ? '' : '+'}${im}i`);
+  }
+
+  // Coarse layers, which come first, and the frames of a movie are not the finished picture
+  // of the place. At the limit of iterations, a picture stays unfinished.
+  setProgress({ deepest, unfinished, total, full, done }) {
+    const limit = done && unfinished > 0 ? ' (max)' : '';
+    this.set('iterations', deepest.toLocaleString(SELECTED_LANG) + limit);
+    const part = full ? 1 - unfinished / total : 0;
+    // Round down, so that 100% means that nothing is left
+    this.set('finished', full ? `${Math.floor(part * 1000) / 10}%` : '–');
+    this.panel.querySelector('progress').value = part;
+  }
+
+  showCopy(text) {
+    this.copyButton.innerHTML = ExploreInfo.COPY_ICON;
+    this.copyButton.append(text);
+  }
+
+  async copy() {
+    try {
+      await navigator.clipboard.writeText(this.getUrl().href);
+      this.showCopy(MSG.info_copied);
+    } catch (error) {  // Browsers allow it only on secure pages
+      console.warn('Copying the URL failed:', error);
+      this.showCopy(MSG.info_copy_failed);
+    }
+    clearTimeout(this.copyTimer);
+    this.copyTimer = setTimeout(() => this.showCopy(MSG.info_copy), ExploreInfo.COPIED_MS);
   }
 }
 
@@ -16347,6 +16456,7 @@ class ExploreLayer {
     this.re = camera.re;
     this.im = camera.im;
     this.iterations = 1;               // Every unfinished pixel got this far, or further
+    this.deepest = 1;                  // Most iterations of a pixel
     this.unfinished = this.width * this.height;
     this.listed = Infinity;            // Length of the list of unknown pixels
     this.done = false;
@@ -16437,6 +16547,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
   struct Progress {
     unfinished: atomic<u32>,
     before_max: atomic<u32>,  // How far the slowest pixel is from max_iterations
+    deepest: atomic<u32>,     // Most iterations of a pixel
   }
   struct Pixel {
     dz: vec2<f32>,
@@ -16471,6 +16582,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
 
   var<workgroup> unfinished_here: atomic<u32>;
   var<workgroup> before_max_here: atomic<u32>;
+  var<workgroup> deepest_here: atomic<u32>;
 
   // (Z + dz)^n - Z^n = dz * (sum of z^j Z^(n-1-j)), where z = Z + dz
   fn step_difference(dz: vec2<f32>, z: vec2<f32>, z_ref: vec2<f32>) -> vec2<f32> {
@@ -16648,6 +16760,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
         let right = f32(x) + 0.5 - 0.5 * f32(params.width);
         let up = 0.5 * f32(params.height) - f32(y) - 0.5;
         values[index] = iterate(index, params.offset + params.pixel * vec2<f32>(right, up));
+        atomicMax(&deepest_here, pixels[index].iter);
         if (!is_known(values[index])) {
           atomicAdd(&unfinished_here, 1u);
           atomicMax(&before_max_here, params.max_iterations - pixels[index].iter);
@@ -16658,6 +16771,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
     if (local == 0u) {
       atomicAdd(&progress.unfinished, atomicLoad(&unfinished_here));
       atomicMax(&progress.before_max, atomicLoad(&before_max_here));
+      atomicMax(&progress.deepest, atomicLoad(&deepest_here));
     }
   }
 `;
@@ -16958,8 +17072,8 @@ class ExploreRenderer {
       orbit: create(points * 16, STORAGE | COPY_DST),
       skipBlocks: create(points / 4 * SkipTable.FIELDS * 4, STORAGE | COPY_DST),
       anchorBlocks: create(Math.ceil(points / 9) * SkipTable.FIELDS * 4, STORAGE | COPY_DST),
-      progress: create(8, STORAGE | COPY_DST | COPY_SRC),
-      progressRead: create(8, MAP_READ | COPY_DST),
+      progress: create(12, STORAGE | COPY_DST | COPY_SRC),
+      progressRead: create(12, MAP_READ | COPY_DST),
       counts: create(ExploreRenderer.COLOR_COUNT * 4, STORAGE | COPY_DST | COPY_SRC),
       countsRead: create(ExploreRenderer.COLOR_COUNT * 4, MAP_READ | COPY_DST),
       colors: create(ExploreRenderer.COLOR_COUNT * 4, STORAGE | COPY_DST)
@@ -17156,6 +17270,7 @@ class ExploreRenderer {
     this.batchSizer = new BatchSizer();
     this.prepareReference(layer);
 
+    if (earlier) layer.deepest = earlier.deepest;  // It keeps most pixels
     const [right, up] = earlier ? earlier.offsetTo(layer).map(Math.round) : [0, 0];
     device.queue.writeBuffer(this.buffers.start, 0, new Int32Array(
       [right, -up, layer.width, layer.height, earlier ? 1 : 0]));
@@ -17297,12 +17412,13 @@ class ExploreRenderer {
       buffers.progress, buffers.orbit, buffers.skipBlocks, buffers.list,
       buffers.anchorBlocks],
       Math.min(groups, EXPLORE_GROUPS_PER_ROW), Math.ceil(groups / EXPLORE_GROUPS_PER_ROW));
-    encoder.copyBufferToBuffer(buffers.progress, 0, buffers.progressRead, 0, 8);
+    encoder.copyBufferToBuffer(buffers.progress, 0, buffers.progressRead, 0, 12);
     const startTime = performance.now(), orbitEnd = orbit.refIterations;
     device.queue.submit([encoder.finish()]);
 
     await buffers.progressRead.mapAsync(GPUMapMode.READ);
-    const [unfinished, beforeMax] = new Uint32Array(buffers.progressRead.getMappedRange());
+    const [unfinished, beforeMax, deepest] =
+      new Uint32Array(buffers.progressRead.getMappedRange());
     buffers.progressRead.unmap();
     const iterations = MAX_ITERATIONS - beforeMax;
     // When all pixels wait for the reference orbit, the time says nothing about the steps
@@ -17312,6 +17428,7 @@ class ExploreRenderer {
     if (work !== this.work) return;  // Resized in the meantime
 
     work.iterations = iterations;
+    work.deepest = Math.max(work.deepest, deepest);
     const shown = !this.touring;  // Frames of a tour are shown when they are ready
     if (shown && unfinished < work.unfinished) this.changed = true;
     const hadPicture = work.hasPicture();
@@ -17321,8 +17438,8 @@ class ExploreRenderer {
       work.done = true;
       this.changed = true;
     }
-    this.send({ type: 'progress', unfinished, iterations,
-      done: work.done, full: work.stride === 1 });
+    this.send({ type: 'progress', unfinished, iterations, deepest: work.deepest,
+      total: work.width * work.height, done: work.done, full: work.stride === 1 });
     // Do not wait for the next frame of the screen while the page waits for the tour
     if (this.touring && !this.moving) this.compute();
   }
@@ -19459,6 +19576,13 @@ const Messages = {
     explore_hint: 'Drag to move. Tap, scroll or pinch to zoom. Esc to leave.',
     explore_preparing: 'Preparing zoom-out movie',
     explore_failed: 'Explore mode needs WebGPU, which is not available here. Press Esc to leave.',
+    info_zoom: 'Zoom',
+    info_center: 'Center',
+    info_iterations: 'Iterations',
+    info_finished: 'Finished',
+    info_copy: 'Copy link',
+    info_copied: 'Copied',
+    info_copy_failed: 'Copy not available',
     center_at_: 'center at ',
     percent_done_after_: '% done after ',
     iters: ' iters',
@@ -19474,6 +19598,13 @@ const Messages = {
     explore_hint: 'Arrastra para mover. Toque, rueda o pellizco para ampliar. Esc para salir.',
     explore_preparing: 'Preparando el video de alejamiento',
     explore_failed: 'El modo de exploración necesita WebGPU, que no está disponible aquí. Pulsa Esc para salir.',
+    info_zoom: 'Zoom',
+    info_center: 'Centro',
+    info_iterations: 'Iteraciones',
+    info_finished: 'Completado',
+    info_copy: 'Copiar enlace',
+    info_copied: 'Copiado',
+    info_copy_failed: 'No se puede copiar',
     center_at_: 'centro en ',
     percent_done_after_: '% completado después de ',
     iters: ' iteraciones',
@@ -19489,6 +19620,13 @@ const Messages = {
     explore_hint: '拖动以移动，点按、滚动或双指缩放，按 Esc 退出。',
     explore_preparing: '正在准备缩小动画',
     explore_failed: '探索模式需要 WebGPU，此处不可用。按 Esc 退出。',
+    info_zoom: '缩放',
+    info_center: '中心',
+    info_iterations: '迭代次数',
+    info_finished: '已完成',
+    info_copy: '复制链接',
+    info_copied: '已复制',
+    info_copy_failed: '无法复制',
     center_at_: '中心位于 ',
     percent_done_after_: '% 完成，已迭代 ',
     iters: ' 次',
@@ -19504,6 +19642,13 @@ const Messages = {
     explore_hint: '拖曳以移動，點按、捲動或雙指縮放，按 Esc 離開。',
     explore_preparing: '正在準備縮小動畫',
     explore_failed: '探索模式需要 WebGPU，此處無法使用。按 Esc 離開。',
+    info_zoom: '縮放',
+    info_center: '中心',
+    info_iterations: '迭代次數',
+    info_finished: '已完成',
+    info_copy: '複製連結',
+    info_copied: '已複製',
+    info_copy_failed: '無法複製',
     center_at_: '中心位於 ',
     percent_done_after_: '% 完成，已迭代 ',
     iters: ' 次',
@@ -19519,6 +19664,13 @@ const Messages = {
     explore_hint: 'اسحب للتحريك. انقر أو مرّر أو اقرص للتكبير. Esc للخروج.',
     explore_preparing: 'جارٍ تحضير فيلم التصغير',
     explore_failed: 'يحتاج وضع الاستكشاف إلى WebGPU وهو غير متاح هنا. اضغط Esc للخروج.',
+    info_zoom: 'التكبير',
+    info_center: 'المركز',
+    info_iterations: 'التكرارات',
+    info_finished: 'المكتمل',
+    info_copy: 'نسخ الرابط',
+    info_copied: 'تم النسخ',
+    info_copy_failed: 'النسخ غير متاح',
     center_at_: 'المركز في ',
     percent_done_after_: '% مكتمل بعد ',
     iters: ' تكرار',
@@ -19534,6 +19686,13 @@ const Messages = {
     explore_hint: 'Seret untuk menggeser. Ketuk, gulir, atau cubit untuk zoom. Esc untuk keluar.',
     explore_preparing: 'Menyiapkan film perkecil',
     explore_failed: 'Mode jelajah memerlukan WebGPU, yang tidak tersedia di sini. Tekan Esc untuk keluar.',
+    info_zoom: 'Zoom',
+    info_center: 'Pusat',
+    info_iterations: 'Iterasi',
+    info_finished: 'Selesai',
+    info_copy: 'Salin tautan',
+    info_copied: 'Tersalin',
+    info_copy_failed: 'Tidak dapat menyalin',
     center_at_: 'pusat di ',
     percent_done_after_: '% selesai setelah ',
     iters: ' iterasi',
@@ -19549,6 +19708,13 @@ const Messages = {
     explore_hint: 'Arraste para mover. Toque, role ou pince para ampliar. Esc para sair.',
     explore_preparing: 'Preparando o vídeo de afastamento',
     explore_failed: 'O modo de exploração precisa de WebGPU, que não está disponível aqui. Pressione Esc para sair.',
+    info_zoom: 'Zoom',
+    info_center: 'Centro',
+    info_iterations: 'Iterações',
+    info_finished: 'Concluído',
+    info_copy: 'Copiar link',
+    info_copied: 'Copiado',
+    info_copy_failed: 'Não é possível copiar',
     center_at_: 'centro em ',
     percent_done_after_: '% concluído após ',
     iters: ' iterações',
@@ -19564,6 +19730,13 @@ const Messages = {
     explore_hint: 'Glissez pour déplacer. Touchez, molette ou pincement pour zoomer. Échap pour quitter.',
     explore_preparing: 'Préparation du film de zoom arrière',
     explore_failed: 'Le mode exploration nécessite WebGPU, indisponible ici. Appuyez sur Échap pour quitter.',
+    info_zoom: 'Zoom',
+    info_center: 'Centre',
+    info_iterations: 'Itérations',
+    info_finished: 'Terminé',
+    info_copy: 'Copier le lien',
+    info_copied: 'Copié',
+    info_copy_failed: 'Copie impossible',
     center_at_: 'centre à ',
     percent_done_after_: '% terminé après ',
     iters: ' itérations',
@@ -19579,6 +19752,13 @@ const Messages = {
     explore_hint: 'ドラッグで移動、タップ、スクロール、ピンチでズーム、Esc で終了。',
     explore_preparing: 'ズームアウト映像を準備中',
     explore_failed: '探索モードには WebGPU が必要ですが、ここでは利用できません。Esc で終了します。',
+    info_zoom: 'ズーム',
+    info_center: '中心',
+    info_iterations: '反復回数',
+    info_finished: '完了',
+    info_copy: 'リンクをコピー',
+    info_copied: 'コピーしました',
+    info_copy_failed: 'コピーできません',
     center_at_: '中心: ',
     percent_done_after_: '% 完了、',
     iters: ' 回反復',
@@ -19594,6 +19774,13 @@ const Messages = {
     explore_hint: 'Перетаскивайте для перемещения. Нажатие, колесо или щипок для масштаба. Esc для выхода.',
     explore_preparing: 'Подготовка видео с отдалением',
     explore_failed: 'Режиму исследования нужен WebGPU, который здесь недоступен. Нажмите Esc для выхода.',
+    info_zoom: 'Масштаб',
+    info_center: 'Центр',
+    info_iterations: 'Итерации',
+    info_finished: 'Готово',
+    info_copy: 'Копировать ссылку',
+    info_copied: 'Скопировано',
+    info_copy_failed: 'Копирование недоступно',
     center_at_: 'центр в ',
     percent_done_after_: '% завершено после ',
     iters: ' итераций',
@@ -19609,6 +19796,13 @@ const Messages = {
     explore_hint: 'Ziehen zum Bewegen. Tippen, Scrollen oder Aufziehen zum Zoomen. Esc zum Beenden.',
     explore_preparing: 'Herauszoom-Film wird vorbereitet',
     explore_failed: 'Der Erkundungsmodus braucht WebGPU, das hier nicht verfügbar ist. Esc zum Beenden.',
+    info_zoom: 'Zoom',
+    info_center: 'Zentrum',
+    info_iterations: 'Iterationen',
+    info_finished: 'Fertig',
+    info_copy: 'Link kopieren',
+    info_copied: 'Kopiert',
+    info_copy_failed: 'Kopieren nicht möglich',
     center_at_: 'Zentrum bei ',
     percent_done_after_: '% abgeschlossen nach ',
     iters: ' Iterationen',
