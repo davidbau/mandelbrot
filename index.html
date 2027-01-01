@@ -142,25 +142,28 @@ body.starting div#b_0:after { display: flex; position: absolute;
 #explore .explore-hint.explore-failed { animation: none; opacity: 1; bottom: 50%; }
 @keyframes explore-hint { to { opacity: 0; } }
 #explore .explore-corner { position: absolute; right: 0; bottom: 0; max-width: 100%;
-  box-sizing: border-box; padding: 0 12px 8px; display: flex; flex-direction: column;
-  align-items: flex-end; pointer-events: none; }
-#explore .explore-zoom { padding: 8px 0 0 24px; color: yellow; text-shadow: 0 0 3px black;
-  cursor: default; pointer-events: auto; }
-#explore .explore-info { display: none; box-sizing: border-box; max-width: 100%;
-  padding: 12px 16px; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 12px;
+  pointer-events: none; }
+#explore .explore-zoom { position: absolute; right: 12px; bottom: 8px; color: yellow;
+  text-shadow: 0 0 3px black; white-space: nowrap; cursor: default; pointer-events: auto; }
+/* The panel grows out of the corner, around the zoom, which stays where it is */
+#explore .explore-info { visibility: hidden; opacity: 0; transform: scale(0.3);
+  transform-origin: right bottom; margin: 2px; padding: 12px 14px 4px;
+  border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 12px;
   background: rgba(0, 0, 0, 0.8); color: white; font-size: 14px; line-height: 1.4;
-  text-align: start; pointer-events: auto; }
-#explore .explore-open .explore-info { display: block; }
+  text-align: start; }
+#explore .explore-open .explore-info { visibility: visible; opacity: 1; transform: none;
+  transition: opacity 0.15s, transform 0.15s; pointer-events: auto; }
 #explore .explore-info dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px;
-  margin: 0 0 10px; }
+  margin: 0 0 8px; }
 #explore:has(.explore-open) .explore-hint { visibility: hidden; }
 #explore .explore-info dt { opacity: 0.65; }
-#explore .explore-info dd { margin: 0; direction: ltr; white-space: pre-line; overflow-wrap: anywhere;
-  font-variant-numeric: tabular-nums; user-select: text; -webkit-user-select: text; }
+#explore .explore-info dd { margin: 0; direction: ltr; white-space: pre-line;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums; user-select: text; -webkit-user-select: text; }
 #explore .explore-info progress { display: block; width: 100%; height: 6px;
-  margin-bottom: 12px; }
-#explore .explore-info button { display: flex; align-items: center; gap: 6px; margin: 0;
-  padding: 5px 10px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, 0.15);
+  margin-bottom: 10px; }
+/* The zoom is to the right of the button */
+#explore .explore-info button { display: flex; align-items: center; gap: 6px;
+  margin: 0 100px 0 -4px; padding: 2px 8px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, 0.15);
   color: white; font: inherit; cursor: pointer; }
 #explore .explore-info button:hover { background: rgba(255, 255, 255, 0.3); }
 #explore .closebox { right: 10px; top: 4px; color: white; text-shadow: 0 0 3px black;
@@ -4832,12 +4835,16 @@ class ExploreCamera {
   static MIN_PIXEL = 1e-30;   // Smaller differences between pixels do not fit in a float32
   static ZOOM_MS = 70;        // Time in which most of a zoom step happens
   static GLIDE_MS = 250;      // Time in which most of the glide after a drag happens
+  static MARGIN_MS = 300;     // While zooming out, show what will be visible after this time
+  static MAX_MARGIN = Math.log(4);
 
   constructor(re, im, pixel, maxPixel) {
     this.re = toQD(re);
     this.im = toQD(im);
     this.pixel = Math.max(ExploreCamera.MIN_PIXEL, pixel);
     this.maxPixel = maxPixel;
+    this.measuredPixel = this.pixel;
+    this.outSpeed = 0;        // How fast it zooms out: change of log(pixel) per ms
     this.stop();
   }
 
@@ -4868,11 +4875,22 @@ class ExploreCamera {
 
   glide(right, up) { this.velocity = [right, up]; }
 
+  // Measure the speed of all kinds of zooms, averaged over about 100 ms
+  measureSpeed(ms) {
+    const speed = Math.log(this.pixel / this.measuredPixel) / ms;
+    this.outSpeed += (speed - this.outSpeed) * (1 - Math.exp(-ms / 100));
+    this.measuredPixel = this.pixel;
+  }
+
   // Where the camera will be soon, for a layer that should still fit when it is ready.
-  // When zooming in, what is visible now is needed longest. velocity is in pixels per ms.
+  // When zooming in, what is visible now is needed longest. When zooming out, the layer gets
+  // a margin. Otherwise its edges are inside the screen again before the next one is ready.
+  // velocity is in pixels per ms.
   ahead(ms, [right, up]) {
     const camera = new ExploreCamera(this.re, this.im, this.pixel, this.maxPixel);
     if (this.zoomLeft < 0) camera.zoom(Math.exp(this.zoomLeft), ...this.zoomPoint);
+    const margin = Math.min(ExploreCamera.MAX_MARGIN, this.outSpeed * ExploreCamera.MARGIN_MS);
+    if (margin > 0) camera.zoom(Math.exp(-margin), 0, 0);
     camera.pan(right * ms * this.pixel / camera.pixel, up * ms * this.pixel / camera.pixel);
     return camera.position();
   }
@@ -5276,6 +5294,7 @@ class ExploreMode {
     if (!camera) return;
 
     const animated = this.tour ? this.advanceTour(ms) : camera.advance(ms);
+    camera.measureSpeed(Math.max(1, ms));
     if (animated && !this.tour) this.moved = true;
     if (animated || this.cameraChanged) {
       this.cameraChanged = false;
@@ -5440,8 +5459,8 @@ class ExploreMode {
   }
 }
 
-// The zoom in the corner of explore mode. Pointing at it, or tapping it, opens a panel with
-// more about the place.
+// The zoom in the corner of explore mode. Pointing at it, or tapping it, opens a panel around
+// it with more about the place.
 class ExploreInfo {
   static COPIED_MS = 1500;
   static COPY_ICON = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"
@@ -5455,7 +5474,6 @@ class ExploreInfo {
     this.element = document.createElement('div');
     this.element.className = 'explore-corner';
     this.element.innerHTML = `<div class="explore-info"><dl>
-        <dt>${MSG.info_zoom}</dt><dd class="info-zoom"></dd>
         <dt>${MSG.info_center}</dt><dd class="info-center"></dd>
         <dt>${MSG.info_iterations}</dt><dd class="info-iterations">–</dd>
         <dt>${MSG.info_finished}</dt><dd class="info-finished">–</dd>
@@ -5483,18 +5501,21 @@ class ExploreInfo {
 
   // center is the real and the imaginary part, in decimal
   setPlace(scale, [re, im]) {
+    this.iterations = 0;
     this.label.textContent = formatScale(scale);
-    const [digits, exponent] = scale.toExponential(2).split('e+');
-    const raised = exponent?.replace(/\d/g, digit => '⁰¹²³⁴⁵⁶⁷⁸⁹'[digit]);
-    this.set('zoom', scale < 100000 ? formatScale(scale) : `${digits} × 10${raised}`);
     this.set('center', `${re}\n${im.startsWith('-') ? '' : '+'}${im}i`);
   }
 
-  // Coarse layers, which come first, and the frames of a movie are not the finished picture
-  // of the place. At the limit of iterations, a picture stays unfinished.
-  setProgress({ deepest, unfinished, total, full, done }) {
+  // The iterations say how far the picture is: all pixels that escape within that many are
+  // visible. At the end, it is what the slowest pixel needed. A full layer starts again from
+  // 0, but until it gets as far as the coarse one before it, that one is still visible.
+  //
+  // Coarse layers and the frames of a movie are not the finished picture. At the limit of
+  // iterations, a picture stays unfinished.
+  setProgress({ iterations, deepest, unfinished, total, full, done }) {
+    this.iterations = Math.max(this.iterations, unfinished > 0 ? iterations : deepest);
     const limit = done && unfinished > 0 ? ' (max)' : '';
-    this.set('iterations', deepest.toLocaleString(SELECTED_LANG) + limit);
+    this.set('iterations', this.iterations.toLocaleString(SELECTED_LANG) + limit);
     const part = full ? 1 - unfinished / total : 0;
     // Round down, so that 100% means that nothing is left
     this.set('finished', full ? `${Math.floor(part * 1000) / 10}%` : '–');
@@ -16438,6 +16459,9 @@ class ExploreOrbit extends QDReferenceOrbitMixin(Object) {
   }
 }
 
+// The camera that shows this many times as much
+function zoomedOut(camera, factor) { return { ...camera, pixel: camera.pixel * factor }; }
+
 // One computed picture: a smooth iteration count per pixel. 0 means not known yet, and
 // INSIDE that the pixel is proven to be in the set.
 class ExploreLayer {
@@ -16461,6 +16485,7 @@ class ExploreLayer {
     this.listed = Infinity;            // Length of the list of unknown pixels
     this.done = false;
     this.givenUp = false;              // It is shown, though some pixels are not known
+    this.zoomOut = 1;                  // More for a margin, see computeMargin()
     this.checked = { iterations: 500, unfinished: Infinity };
     this.startTime = performance.now();
   }
@@ -16491,6 +16516,14 @@ class ExploreLayer {
   shows(camera) {
     const [right, up] = this.offsetTo(camera);
     return this.pixel === camera.pixel * this.stride && Math.hypot(right, up) < 1e-3;
+  }
+
+  // Whether it fills the screen, which has this size in screen pixels
+  covers(camera, { width, height }) {
+    if (this.order === 0 || !(this.done || this.hasPicture())) return false;
+    const [right, up] = this.offsetTo(camera).map(Math.abs);
+    const size = camera.pixel / this.pixel / 2;  // Of half a pixel of the screen
+    return right + size * width <= this.width / 2 + 1 && up + size * height <= this.height / 2 + 1;
   }
 
   // How badly this layer suits the camera: 1 if its pixels are the size of screen pixels.
@@ -16977,11 +17010,16 @@ class ExploreRenderer {
   static MAX_ITERATIONS = (1 << 20) - 1;
   static PIXEL_BYTES = 48;
   static COLOR_COUNT = 4096;
-  static LAYERS = 4;          // Three to draw, and one to compute
+  static LAYERS = 5;          // The picture, two margins, and two for while the camera moves
   static MOVING_MS = 8;       // Length of a GPU batch while the camera moves...
   static RESTING_MS = 30;     // ...while it rests...
   static WAITING_MS = 150;    // ...and when the user waits for a picture, or for a tour
   static PATIENCE_MS = 1000;  // Waiting starts after this time
+  // At rest, coarse layers show more than the screen, in case the user zooms out: a very
+  // coarse one before the picture is computed, and these after it
+  static FIRST_MARGIN = { zoomOut: 4, stride: 12 };
+  static MARGINS = [{ zoomOut: 4, stride: 3 }, { zoomOut: 16, stride: 3 }];
+  static FIRST_MARGIN_MS = 300;  // The picture does not wait longer than this
   static COARSE_MS = 150;     // Show at least this many ms of work on a coarse layer
   static HISTOGRAM_MS = 50;   // Time between histograms
   static TOUR_MS = 12;        // Length of a GPU batch while a tour moves
@@ -17175,6 +17213,8 @@ class ExploreRenderer {
     const { work, moving } = this;
     const camera = this.ahead ?? this.layerCamera(this.camera);
     if (work && !work.done) {
+      if (work.zoomOut > 1 && work.shows(zoomedOut(camera, work.zoomOut)) &&
+          !this.finishMargin(work)) return;
       const coarse = work.stride > 1;
       if (coarse && moving && !this.finishCoarse(work)) return;
       if (work.shows(camera) && (!coarse || (!moving && !work.settles()))) return;
@@ -17185,13 +17225,48 @@ class ExploreRenderer {
       layer.shows(camera));
     if (shown) {
       this.work = null;
+      if (!moving) ExploreRenderer.MARGINS.some(margin => this.computeMargin(camera, margin));
       return;
     }
+    if (stride === 1 && this.computeMargin(camera, ExploreRenderer.FIRST_MARGIN)) return;
     const latestFull = this.latestFullLayer();
     const earlier = stride === 1 && latestFull?.pixel === camera.pixel ? latestFull : null;
-    const oldest = this.layers.filter(layer => layer !== latestFull)
+    this.startLayer(this.leastUseful(), stride, camera, earlier);
+  }
+
+  // Compute what surrounds the picture, so that the edges are not black when the user starts
+  // to zoom out. Returns false if that was done, or if older layers show it well enough.
+  computeMargin(camera, { zoomOut, stride }) {
+    const wide = zoomedOut(camera, zoomOut);
+    const isEnough = layer => layer.pixel <= stride * wide.pixel &&
+      (layer.covers(wide, this.canvas) || (layer.zoomOut > 1 && layer.shows(wide)));
+    if (this.layers.some(isEnough)) return false;
+    const layer = this.leastUseful();
+    this.startLayer(layer, stride, wide, null);
+    layer.zoomOut = zoomOut;
+    return true;
+  }
+
+  finishMargin(layer) {
+    const { FIRST_MARGIN, FIRST_MARGIN_MS } = ExploreRenderer;
+    const late = layer.stride === FIRST_MARGIN.stride &&
+      performance.now() - layer.startTime > FIRST_MARGIN_MS;
+    return late || layer.settles();
+  }
+
+  // The layer to compute a new one in
+  leastUseful() {
+    const latestFull = this.latestFullLayer();
+    const background = this.background(this.camera);
+    return this.layers.filter(layer => layer !== latestFull && layer !== background)
       .reduce((a, b) => a.order < b.order ? a : b);
-    this.startLayer(oldest, stride, camera, earlier);
+  }
+
+  // The sharpest layer that fills the screen. Without it, the edges would be black until
+  // another one is ready.
+  background(camera) {
+    return this.layers.filter(layer => layer.covers(camera, this.canvas))
+      .sort((a, b) => a.pixel - b.pixel)[0];
   }
 
   // Whether a layer already shows roughly what is at the camera. If not, a full layer could
@@ -17438,8 +17513,10 @@ class ExploreRenderer {
       work.done = true;
       this.changed = true;
     }
-    this.send({ type: 'progress', unfinished, iterations, deepest: work.deepest,
-      total: work.width * work.height, done: work.done, full: work.stride === 1 });
+    if (work.zoomOut === 1) {
+      this.send({ type: 'progress', unfinished, iterations, deepest: work.deepest,
+        total: work.width * work.height, done: work.done, full: work.stride === 1 });
+    }
     // Do not wait for the next frame of the screen while the page waits for the tour
     if (this.touring && !this.moving) this.compute();
   }
@@ -17462,7 +17539,9 @@ class ExploreRenderer {
       .sort(byMismatch);
     // Behind them, the frame of the last tour that surrounds the camera
     const behind = frames.find(layer => layer.pixel >= 2 * camera.pixel);
-    return behind ? [...layers.slice(0, 2), behind] : layers.slice(0, 3);
+    const background = behind ?? this.background(camera);
+    return !background || layers.slice(0, 3).includes(background) ? layers.slice(0, 3) :
+      [...layers.slice(0, 2), background];
   }
 
   // See the constants in WGSL_EXPLORE_LAYERS
@@ -19576,7 +19655,6 @@ const Messages = {
     explore_hint: 'Drag to move. Tap, scroll or pinch to zoom. Esc to leave.',
     explore_preparing: 'Preparing zoom-out movie',
     explore_failed: 'Explore mode needs WebGPU, which is not available here. Press Esc to leave.',
-    info_zoom: 'Zoom',
     info_center: 'Center',
     info_iterations: 'Iterations',
     info_finished: 'Finished',
@@ -19598,7 +19676,6 @@ const Messages = {
     explore_hint: 'Arrastra para mover. Toque, rueda o pellizco para ampliar. Esc para salir.',
     explore_preparing: 'Preparando el video de alejamiento',
     explore_failed: 'El modo de exploración necesita WebGPU, que no está disponible aquí. Pulsa Esc para salir.',
-    info_zoom: 'Zoom',
     info_center: 'Centro',
     info_iterations: 'Iteraciones',
     info_finished: 'Completado',
@@ -19620,7 +19697,6 @@ const Messages = {
     explore_hint: '拖动以移动，点按、滚动或双指缩放，按 Esc 退出。',
     explore_preparing: '正在准备缩小动画',
     explore_failed: '探索模式需要 WebGPU，此处不可用。按 Esc 退出。',
-    info_zoom: '缩放',
     info_center: '中心',
     info_iterations: '迭代次数',
     info_finished: '已完成',
@@ -19642,7 +19718,6 @@ const Messages = {
     explore_hint: '拖曳以移動，點按、捲動或雙指縮放，按 Esc 離開。',
     explore_preparing: '正在準備縮小動畫',
     explore_failed: '探索模式需要 WebGPU，此處無法使用。按 Esc 離開。',
-    info_zoom: '縮放',
     info_center: '中心',
     info_iterations: '迭代次數',
     info_finished: '已完成',
@@ -19664,7 +19739,6 @@ const Messages = {
     explore_hint: 'اسحب للتحريك. انقر أو مرّر أو اقرص للتكبير. Esc للخروج.',
     explore_preparing: 'جارٍ تحضير فيلم التصغير',
     explore_failed: 'يحتاج وضع الاستكشاف إلى WebGPU وهو غير متاح هنا. اضغط Esc للخروج.',
-    info_zoom: 'التكبير',
     info_center: 'المركز',
     info_iterations: 'التكرارات',
     info_finished: 'المكتمل',
@@ -19686,7 +19760,6 @@ const Messages = {
     explore_hint: 'Seret untuk menggeser. Ketuk, gulir, atau cubit untuk zoom. Esc untuk keluar.',
     explore_preparing: 'Menyiapkan film perkecil',
     explore_failed: 'Mode jelajah memerlukan WebGPU, yang tidak tersedia di sini. Tekan Esc untuk keluar.',
-    info_zoom: 'Zoom',
     info_center: 'Pusat',
     info_iterations: 'Iterasi',
     info_finished: 'Selesai',
@@ -19708,7 +19781,6 @@ const Messages = {
     explore_hint: 'Arraste para mover. Toque, role ou pince para ampliar. Esc para sair.',
     explore_preparing: 'Preparando o vídeo de afastamento',
     explore_failed: 'O modo de exploração precisa de WebGPU, que não está disponível aqui. Pressione Esc para sair.',
-    info_zoom: 'Zoom',
     info_center: 'Centro',
     info_iterations: 'Iterações',
     info_finished: 'Concluído',
@@ -19730,7 +19802,6 @@ const Messages = {
     explore_hint: 'Glissez pour déplacer. Touchez, molette ou pincement pour zoomer. Échap pour quitter.',
     explore_preparing: 'Préparation du film de zoom arrière',
     explore_failed: 'Le mode exploration nécessite WebGPU, indisponible ici. Appuyez sur Échap pour quitter.',
-    info_zoom: 'Zoom',
     info_center: 'Centre',
     info_iterations: 'Itérations',
     info_finished: 'Terminé',
@@ -19752,7 +19823,6 @@ const Messages = {
     explore_hint: 'ドラッグで移動、タップ、スクロール、ピンチでズーム、Esc で終了。',
     explore_preparing: 'ズームアウト映像を準備中',
     explore_failed: '探索モードには WebGPU が必要ですが、ここでは利用できません。Esc で終了します。',
-    info_zoom: 'ズーム',
     info_center: '中心',
     info_iterations: '反復回数',
     info_finished: '完了',
@@ -19774,7 +19844,6 @@ const Messages = {
     explore_hint: 'Перетаскивайте для перемещения. Нажатие, колесо или щипок для масштаба. Esc для выхода.',
     explore_preparing: 'Подготовка видео с отдалением',
     explore_failed: 'Режиму исследования нужен WebGPU, который здесь недоступен. Нажмите Esc для выхода.',
-    info_zoom: 'Масштаб',
     info_center: 'Центр',
     info_iterations: 'Итерации',
     info_finished: 'Готово',
@@ -19796,7 +19865,6 @@ const Messages = {
     explore_hint: 'Ziehen zum Bewegen. Tippen, Scrollen oder Aufziehen zum Zoomen. Esc zum Beenden.',
     explore_preparing: 'Herauszoom-Film wird vorbereitet',
     explore_failed: 'Der Erkundungsmodus braucht WebGPU, das hier nicht verfügbar ist. Esc zum Beenden.',
-    info_zoom: 'Zoom',
     info_center: 'Zentrum',
     info_iterations: 'Iterationen',
     info_finished: 'Fertig',

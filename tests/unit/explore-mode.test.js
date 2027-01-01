@@ -62,6 +62,22 @@ describe('ExploreCamera', () => {
     expect(camera.pixel).toBe(0.01);
   });
 
+  test('while it zooms out, it looks further ahead the faster it goes', () => {
+    const margin = factor => {  // Of a pinch that zooms by this factor in each frame
+      const camera = new ExploreCamera(0, 0, 1e-9, 1);
+      for (let i = 0; i < 20; i++) {
+        camera.zoom(factor, 0, 0);
+        camera.measureSpeed(16);
+      }
+      return camera.ahead(100, [0, 0]).pixel / camera.pixel;
+    };
+    expect(margin(1)).toBe(1);
+    expect(margin(1.05)).toBe(1);  // It zooms in
+    expect(margin(0.99)).toBeGreaterThan(1.1);
+    expect(margin(0.96)).toBeGreaterThan(margin(0.99));
+    expect(margin(0.5)).toBeCloseTo(4, 5);
+  });
+
   test('a glide slows down and stops', () => {
     const camera = new ExploreCamera(0, 0, 1, 1);
     camera.glide(2, 0);
@@ -179,5 +195,42 @@ describe('A frame of the zoom-out movie', () => {
 
   test('settles when more iterations hardly change it', () => {
     expect(settlesAt(n => n < 1000 ? 1 : 0.3)).toBeLessThan(5000);
+  });
+});
+
+describe('The layers of explore mode', () => {
+  const { ExploreRenderer, ExploreLayer } = new Function(`
+    ${math}
+    ${part(/^class ExploreLayer[\s\S]*?^\}/m)}
+    ${part(/^class ExploreRenderer[\s\S]*?^\}/m)}
+    return { ExploreRenderer, ExploreLayer };`)();
+
+  // Layers around the same center, computed in this order. zoomOut is relative to a screen
+  // of 300 x 200 pixels.
+  const rendererWith = layers => {
+    const renderer = Object.create(ExploreRenderer.prototype);
+    Object.assign(renderer, { canvas: { width: 300, height: 200 }, tour: [], tourReady: 0 });
+    renderer.layers = layers.map(({ stride, zoomOut }, i) => {
+      const layer = new ExploreLayer(null);
+      layer.start(i + 1, stride, cameraAt(zoomOut), 300, 200);
+      layer.done = true;
+      return layer;
+    });
+    return renderer;
+  };
+  const cameraAt = zoomOut => ({ re: [0, 0, 0, 0], im: [0, 0, 0, 0], pixel: 1e-6 * zoomOut });
+
+  test('while it zooms out, the one that fills the screen is kept and drawn', () => {
+    const renderer = rendererWith([{ stride: 3, zoomOut: 4 }, { stride: 1, zoomOut: 1 },
+      { stride: 2, zoomOut: 1.2 }, { stride: 2, zoomOut: 1.3 }]);
+    const [margin, full, older, newer] = renderer.layers;
+    const camera = renderer.camera = cameraAt(2);
+    expect(renderer.layers.filter(layer => layer.covers(camera, renderer.canvas)))
+      .toEqual([margin]);
+    expect(renderer.leastUseful()).toBe(older);
+    expect(renderer.layersToDraw(camera)).toContain(margin);
+    expect(renderer.background(cameraAt(1))).toBe(full);
+    expect(renderer.background(cameraAt(1.25))).toBe(newer);
+    expect(renderer.background(cameraAt(5))).toBeUndefined();
   });
 });

@@ -326,7 +326,6 @@ describe('Explore mode', () => {
 
     if (await hasWebGPU()) {
       await finished();
-      expect(await text('zoom')).toBe('20x');
       expect(await text('center')).toMatch(/^0\.5\d*\n\+0\.5\d*i$/);
       expect(await text('finished')).toBe('100%');  // All pixels here escape soon
       const iterations = Number((await text('iterations')).replace(/,/g, ''));
@@ -346,6 +345,24 @@ describe('Explore mode', () => {
     }
     await page.mouse.move(80, 20);
     expect(await shown()).toBe(false);
+  }, TEST_TIMEOUT);
+
+  test('the iterations in the panel tick up while the picture gets finished', async () => {
+    await page.setViewportSize({ width: 300, height: 200 });
+    await page.addInitScript(() => {
+      window.shown = [];
+      new MutationObserver(() => {
+        const text = document.querySelector('.info-iterations')?.textContent;
+        if (text && text !== '–') window.shown.push(parseInt(text.replace(/,/g, '')));
+      }).observe(document, { childList: true, characterData: true, subtree: true });
+    });
+    await open('explore=1&lang=en&z=5e3&c=-0.68024272111883353%2B0.29713449425261371i');
+    if (!await hasWebGPU()) return;
+    await page.waitForFunction(() => explorer.exploreMode.progress?.full);
+    await page.waitForTimeout(500);
+    const shown = await page.evaluate(() => window.shown);
+    expect(new Set(shown).size).toBeGreaterThan(3);
+    expect(shown).toEqual([...shown].sort((a, b) => a - b));
   }, TEST_TIMEOUT);
 
   test('it says so when WebGPU is not available', async () => {

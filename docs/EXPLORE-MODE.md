@@ -25,7 +25,7 @@ It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have
 - **`ExploreMode`** (page): elements, input, the URL, and messages to the worker.
 - **`ExploreCamera`** (page): the visible region. The center is in quad-double precision.
 - **`ExploreColors`** (page): turns a histogram into a table of colors.
-- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Its iterations are the most that any pixel did. "(max)" means that the rest of the pixels reached the limit, about a million.
+- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Its iterations say how far the picture is: all pixels that escape within that many are visible. "(max)" means that the rest of the pixels reached the limit, about a million.
 - **`ExploreRenderer`** (worker): computes layers with WebGPU and draws them on the canvas.
 
 The renderer has a worker of its own, so a deep reference orbit never delays the mouse. The page tells it where the camera is, once per frame.
@@ -34,8 +34,8 @@ The renderer has a worker of its own, so a deep reference orbit never delays the
 
 A *layer* is one computed picture: a smooth iteration count for each pixel, and where it is in the complex plane. There are four, and each frame draws the three that suit the camera best, moved and scaled to where the camera is now.
 
-- **While the camera moves**, the renderer computes coarse layers, one after the other, for where the camera will be in 100 ms. They get finer while the GPU keeps up.
-- **When it rests**, it computes a layer with every pixel. The camera moves by less than a pixel so that this layer lines up with the previous full one. After a drag, the pixels that both have are copied, and only the new edges are computed.
+- **While the camera moves**, the renderer computes coarse layers, one after the other, for where the camera will be in 100 ms. They get finer while the GPU keeps up. While it zooms out, they show up to 4 times as much as the screen, more when it is faster. Otherwise the edges would be black again before the next layer is ready, and flicker.
+- **When it rests**, it computes a layer with every pixel. It also computes margins for when the user starts to zoom out: first a very coarse one that is 4 times as wide as the screen, and after the picture, two finer ones that are 4 and 16 times as wide. The camera moves by less than a pixel so that this layer lines up with the previous full one. After a drag, the pixels that both have are copied, and only the new edges are computed.
 
 Copying happens only between pixels at the *same point c*. Nothing is guessed from neighbors or from other zoom levels.
 
