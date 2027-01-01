@@ -259,14 +259,14 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 <text x="1144" y="1196" text-anchor="start" class="al" fill="var(--ink)">reads</text>
 <rect x="18" y="1216" width="220" height="194" fill="var(--lane)"/>
 <text x="20" y="1231" text-anchor="start" class="bt" fill="var(--ink)">Unknown pixels</text>
-<text x="20" y="1386" text-anchor="start" class="bl" fill="var(--ink)">scattered, so threads would</text>
-<text x="20" y="1403" text-anchor="start" class="bl" fill="var(--ink)">wait for each other</text>
+<text x="20" y="1386" text-anchor="start" class="bl" fill="var(--ink)">shaded by column. Scattered, so</text>
+<text x="20" y="1403" text-anchor="start" class="bl" fill="var(--ink)">threads would wait for each other</text>
 <image id="i-mask" x="20" y="1238" width="216" height="132" preserveAspectRatio="none"/>
 <rect x="20" y="1238" width="216" height="132" fill="none" stroke="var(--ink)" stroke-width="1.5"/>
 <rect x="258" y="1216" width="220" height="194" fill="var(--lane)"/>
 <text x="260" y="1231" text-anchor="start" class="bt" fill="var(--ink)">Packed list</text>
-<text x="260" y="1386" text-anchor="start" class="bl" fill="var(--ink)">the same pixels, side by side,</text>
-<text x="260" y="1403" text-anchor="start" class="bl" fill="var(--ink)">4 bytes each</text>
+<text x="260" y="1386" text-anchor="start" class="bl" fill="var(--ink)">the same pixels, side by side. Each</text>
+<text x="260" y="1403" text-anchor="start" class="bl" fill="var(--ink)">sweep from dark to yellow is a row</text>
 <image id="i-list" x="260" y="1238" width="216" height="132" preserveAspectRatio="none"/>
 <rect x="260" y="1238" width="216" height="132" fill="none" stroke="var(--ink)" stroke-width="1.5"/>
 <rect x="498" y="1216" width="220" height="194" fill="var(--lane)"/>
@@ -310,7 +310,7 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 <polyline points="700,1530 1060,1530 1060,1414" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
 <polyline points="1130,1408 1130,1554 128,1554 128,1414" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
 <text x="724" y="1524" text-anchor="start" class="al" fill="var(--ink)">start: clear, and copy what is the same</text>
-<text x="724" y="1548" text-anchor="start" class="al" fill="var(--ink)">the next list comes from the layer</text></svg></div><figcaption>Explore mode at work. White boxes run on the page, gray ones in the worker, and black ones on the GPU. The pictures between them are the data that they pass on, computed in your browser with the same rules, but in JavaScript. The yellow square marks one pixel, whose state is shown at the bottom. The thick line is the only path to the screen: pixels never pass through the page.</figcaption></figure></header>
+<text x="724" y="1548" text-anchor="start" class="al" fill="var(--ink)">the next list comes from the layer</text></svg></div><figcaption>Explore mode at work. Each band is a place where code runs. The pictures between them are the data that they pass on, computed in your browser with the same rules, but in JavaScript. The yellow square marks one pixel, whose state is shown at the bottom. The thick line is the only path to the screen: pixels never pass through the page.</figcaption></figure></header>
 <nav class="scroll" aria-label="Sections"><a href="#loops">Loops</a><a href="#you">What you do</a><a href="#layers">Layers</a><a href="#pixel">One pixel</a><a href="#math">Mathematics</a><a href="#origins">Origins</a><a href="#memory">Memory</a><a href="#grid">Click-to-zoom</a><a href="#results">Results</a></nav>
 <section id="loops"><h2>Drawing never waits for computing</h2><div class="in"><p>One loop runs with the screen, the other with the GPU. They meet only in the layers: batches fill them in, and frames show them.</p></div>
 <figure><div class="scroll">
@@ -631,8 +631,9 @@ function show(j){const T=TS[j],N=VW*VH,st=q=>cnt[q]<=T&&cnt[q]<1e9?1:ins[q]<=T?2
  const grey=q=>{const v=60+180*(1-pos(cnt[q])**1.5);return[v,v,v*.97]};
  img('c-pic',VW,VH,q=>{const k=st(q);return k===1?theme(frac(cnt[q])):k===2||gr(q)<0?[0,0,0]:theme(1)});
  img('c-val',VW,VH,q=>{const k=st(q);return k===1?grey(q):k===2?[0,0,0]:yel});
- img('c-mask',VW,VH,q=>st(q)?[255,255,255]:[17,17,17]);
- img('c-list',VW,VH,q=>{if(q>=un.length)return[255,255,255];const v=20+150*(un[q]/N);return[v,v,v]});
+ const byColumn=q=>{const t=q%VW/VW;return[17+238*t,17+213*t,17-17*t]}; // Rows of the list show as sweeps
+ img('c-mask',VW,VH,q=>st(q)?[255,255,255]:byColumn(q));
+ img('c-list',VW,VH,q=>q<un.length?byColumn(un[q]):[255,255,255]);
  img('c-hint',VW,VH,q=>st(q)?[200,200,196]:gr(q)<0?[0,0,0]:yel);
  {const g=plot('c-orb'),xs=orb.map(o=>o[0]),ys=orb.map(o=>o[1]),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys),S=Math.min(290/(x1-x0),170/(y1-y0)),ox=162-(x0+x1)/2*S,oy=99+(y0+y1)/2*S;g.strokeStyle='#bbb';g.lineWidth=.6;g.beginPath();g.moveTo(0,oy);g.lineTo(324,oy);g.moveTo(ox,0);g.lineTo(ox,198);g.stroke();g.strokeStyle='rgba(17,17,17,.25)';g.beginPath();const M=Math.min(T,700);for(let n=0;n<=M;n++)g.lineTo(ox+orb[n][0]*S,oy-orb[n][1]*S);g.stroke();g.fillStyle='#111';for(let n=0;n<=M;n++)g.fillRect(ox+orb[n][0]*S-1,oy-orb[n][1]*S-1,2,2);g.fillStyle='#ffe600';g.strokeStyle='#111';g.lineWidth=1;g.beginPath();g.arc(ox+orb[T][0]*S,oy-orb[T][1]*S,5,0,7);g.fill();g.stroke()}
  {const g=plot('c-skip'),X=n=>8+(n-1)*308/Math.max(T,64);for(const b of blocks){if(b.s+b.n-1>Math.max(T,64))continue;const row=Math.log2(b.n)-3,w=X(b.s+b.n)-X(b.s);const v=b.R>0?Math.min(1,Math.max(0,(-24-Math.log2(b.R))/42)):1;const c=225-205*v;g.fillStyle=b.R>0?`rgb(${c},${c},${c*.97})`:'#ffe600';g.fillRect(X(b.s),176-row*20,Math.max(.4,w-Math.min(1,w*.2)),16)}}
