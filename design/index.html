@@ -23,7 +23,7 @@ svg{display:block;width:100%;height:auto;font-family:inherit}
 .dg{display:grid;grid-template-columns:auto 1fr;gap:8px 18px;align-items:center;font-weight:500}.dg code{font:500 clamp(22px,3vw,34px)/1.3 ui-monospace,Menlo,monospace}.dg mark{background:#ffe600;color:#111}.dg small{grid-column:1/-1;font-size:14px;font-weight:400}@media(max-width:800px){.sk{grid-template-columns:minmax(0,1fr)}}
 sup{font-size:.7em;line-height:0;vertical-align:.45em}sub{font-size:.7em;line-height:0;vertical-align:-.25em}
 .gap{margin-top:34px}code{font:500 .88em/1.3 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}.note{margin-top:14px;max-width:80ch}.tree{font:500 14px/1.55 ui-monospace,Menlo,monospace;margin-top:10px;padding:16px 18px;background:var(--lane);overflow-x:auto}#code td:first-child{min-width:235px}@media(max-width:600px){.stack td[data-h]::before{content:attr(data-h) ': ';font-weight:600}}.stack a{color:inherit;text-underline-offset:3px}#proof .why{grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr))}
-.tabs{display:flex;flex-wrap:wrap;gap:0}.tabs button{min-width:0;padding:0 16px;background:none;color:var(--ink);font-weight:500;margin-right:-1.5px}.tabs button.on{background:#ffe600;color:#111;font-weight:600}#track .bar,#proof .bar,#guess .bar{position:static;background:none;flex-wrap:wrap}
+.tabs{display:flex;flex-wrap:wrap;gap:0}.tabs button{min-width:0;padding:0 16px;background:none;color:var(--ink);font-weight:500;margin-right:-1.5px}.tabs button.on{background:#ffe600;color:#111;font-weight:600}#loops .bar,#track .bar,#proof .bar,#guess .bar{position:static;background:none;flex-wrap:wrap}
 .gs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px;margin-top:8px}.gs canvas{image-rendering:pixelated;outline:1.5px solid var(--ink)}.gs b{display:block;margin-top:8px;font-weight:600}.gs span{font-size:15px}@media(max-width:700px){.gs{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}}#guess .in .fx{background:var(--lane)}#proof .in .fx{background:var(--bg)}#proof .in .fx,#guess .in .fx{padding:12px 16px;font-weight:500}
 image,.lay canvas,#l-six canvas{image-rendering:pixelated}.lay{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;margin-top:10px}.lay figure{margin:0}.lay figcaption b{color:var(--ink)}#l-world{image-rendering:auto}.lay i{font-style:normal;font-weight:600;padding:1px 9px;border:1.5px solid var(--ink)}.k1{background:#ffe600;color:#111}.k2{background:#8c8c86;color:#111}.k3{background:#111;color:#fff}
 #l-six{list-style:none;padding:0;margin:30px auto 0;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:18px}#l-six li{opacity:.45;font-size:14px;line-height:1.35}#l-six li.on{opacity:1}#l-six div{outline:1.5px solid var(--ink);margin-bottom:8px}#l-six .on div{outline:4px solid #ffe600}#l-six canvas{background:repeating-linear-gradient(45deg,#fff 0 4px,#bbb 4px 8px)}#l-six b,#l-six span,#l-six em{display:block}#l-six b{font-weight:600}#l-six em{font-style:normal;font-weight:600}
@@ -34,7 +34,7 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 .row{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr) 72px;gap:16px;align-items:center;padding:7px 0}.row b{height:24px}.row i{display:block;height:100%;background:var(--ink)}.row em{font-style:normal;font-weight:600;text-align:end}
 .cmps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:30px 40px;margin-top:26px}.cmp p{margin:0 0 6px;font-weight:500}.cmp div{display:flex;align-items:center;gap:10px;margin-bottom:5px}.cmp span{display:block;height:30px}.o{background:var(--cpu);padding:2px 10px}.n{background:#ffe600;flex:none}.cmp strong{font-size:22px;font-weight:600}
 @media(max-width:600px){.row{grid-template-columns:minmax(0,1fr) 64px}.row span{grid-column:1/-1}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-top:1.5px solid var(--ink)}.stack td{border:0;padding:3px 0}}
-</style></head><body>
+#loops td:first-child{min-width:125px}#loops .why p+p{margin-top:12px}</style></head><body>
 <header id="map"><h1>How the Mandelbrot explorer works now</h1><div class="in"><p>The CPU follows one point exactly, and the GPU follows millions of others by how little they differ from it. Everything else decides what to compute first, so that the screen always has something good to show. Move the slider to see the data change as the iterations go on. This describes the code as of December 31, 2026. “New” marks what was added that month.</p><p><a href="../">Open the explorer</a> &nbsp; <a href="https://github.com/davidbau/mandelbrot">Source code</a> &nbsp; <a href="../coverage/callgraph.html#play">Call graph</a> &nbsp; <a href="../coverage/">Test coverage</a></p></div>
 <div class="bar"><button id="v-p">Play</button><label for="v-s">Iterations</label><input id="v-s" type="range" min="0" max="25" value="13"><strong><span id="v-t">…</span>, <span id="v-d">…</span> finished</strong></div><figure><div class="scroll"><svg viewBox="0 0 1240 1572" style="min-width:1000px" role="img" aria-label="Live map of explore mode. Gestures go to the page, the camera to the worker, the reference orbit and skip blocks to the GPU, and the GPU draws the screen. Pictures on the arrows show the data that they carry.">
 <rect x="0" y="0" width="1240" height="330" fill="var(--lane)"/>
@@ -320,7 +320,7 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 <polyline points="1130,1408 1130,1554 128,1554 128,1414" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
 <text x="724" y="1524" text-anchor="start" class="al" fill="var(--ink)">start: clear, and copy what is the same</text>
 <text x="724" y="1548" text-anchor="start" class="al" fill="var(--ink)">the next list comes from the layer</text></svg></div><figcaption>Explore mode at work. Each band is a place where code runs. The pictures between them are the data that they pass on, computed in your browser with the same rules, but in JavaScript. The yellow square marks one pixel, whose state is shown at the bottom. The thick line is the only path to the screen: pixels never pass through the page.</figcaption></figure></header>
-<nav class="scroll" aria-label="Sections"><a href="#code">Code</a><a href="#loops">Loops</a><a href="#you">What you do</a><a href="#layers">Layers</a><a href="#pixel">One pixel</a><a href="#track">Bookkeeping</a><a href="#skip">Skip blocks</a><a href="#proof">Proof of black</a><a href="#guess">Best guess</a><a href="#math">Mathematics</a><a href="#origins">Origins</a><a href="#memory">Memory</a><a href="#grid">Click-to-zoom</a><a href="#results">Results</a></nav>
+<nav class="scroll" aria-label="Sections"><a href="#code">Code</a><a href="#loops">Messages</a><a href="#you">What you do</a><a href="#layers">Layers</a><a href="#pixel">One pixel</a><a href="#track">Bookkeeping</a><a href="#skip">Skip blocks</a><a href="#proof">Proof of black</a><a href="#guess">Best guess</a><a href="#math">Mathematics</a><a href="#origins">Origins</a><a href="#memory">Memory</a><a href="#grid">Click-to-zoom</a><a href="#results">Results</a></nav>
 <section id="code"><h2>Where each part lives in the code</h2><div class="in"><p>Each box in the GPU band of the map is a shader: a small program for the GPU, written as a constant in <code>index.html</code>. The worker starts it with one function. Most other boxes are classes. “Choose work” and “Draw” are functions of the class <code>ExploreRenderer</code>, which ties everything together.</p></div>
 <h3 class="gap">The five shaders</h3><div class="scroll"><table class="stack"><thead><tr><th>Shader</th><th>Started by</th><th>Reads</th><th>Writes</th></tr></thead><tbody><tr><td><b>Start</b><br><code>EXPLORE_START_SHADER</code></td><td data-h="Started by"><code>startLayer()</code><br>once per layer</td><td data-h="Reads">an earlier layer, and how far it is shifted</td><td data-h="Writes">the new layer, with known values copied, and every pixel’s state cleared</td></tr><tr><td><b>List</b><br><code>EXPLORE_LIST_SHADER</code></td><td data-h="Started by"><code>listPixels()</code><br>when a tenth of the listed pixels are finished</td><td data-h="Reads">the layer</td><td data-h="Writes">the packed list of unknown pixels</td></tr><tr><td><b>Compute</b><br><code>EXPLORE_COMPUTE_SHADER</code></td><td data-h="Started by"><code>runBatch()</code><br>once per batch</td><td data-h="Reads">the list, reference orbit, skip and anchor blocks</td><td data-h="Writes">each pixel’s state, the layer, and three progress numbers</td></tr><tr><td><b>Histogram</b><br><code>EXPLORE_HISTOGRAM_SHADER</code></td><td data-h="Started by"><code>draw()</code><br>at most every 50 ms</td><td data-h="Reads">the three layers on screen</td><td data-h="Writes">4096 counts</td></tr><tr><td><b>Draw</b><br><code>EXPLORE_DRAW_SHADER</code></td><td data-h="Started by"><code>draw()</code><br>when something changed</td><td data-h="Reads">the same three layers, and the color table</td><td data-h="Writes">the screen</td></tr></tbody></table></div>
 <p class="note">The progress numbers come from the last lines of Compute, not from a shader of their own. Shared pieces are kept once and pasted in: <code>WGSL_SKIP</code> looks up blocks, <code>WGSL_ATTRACTION</code> proves black, <code>WGSL_EXPLORE_VALUES</code> defines what a layer’s numbers mean, and <code>WGSL_EXPLORE_LAYERS</code> finds the value at a point of the screen.</p>
@@ -336,68 +336,125 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 └─ draw()                         only if something changed
    ├─ layersToDraw()              the best three of six
    └─ Draw shader, Histogram shader</pre></section>
-<section id="loops"><h2>Drawing never waits for computing</h2><div class="in"><p>One loop runs with the screen, the other with the GPU. They meet only in the layers: batches fill them in, and frames show them.</p></div>
-<figure><div class="scroll">
-<svg viewBox="0 0 1200 290" style="min-width:900px" role="img" aria-label="Time line of display frames and GPU batches while moving and at rest">
-<text x="0" y="20" text-anchor="start" class="bt" fill="var(--ink)">Screen frames</text>
-<text x="0" y="90" text-anchor="start" class="bt" fill="var(--ink)">GPU batches</text>
-<text x="0" y="144" text-anchor="start" class="bt" fill="var(--ink)">Priority</text>
-<line x1="170" x2="170" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="212" x2="212" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="254" x2="254" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="296" x2="296" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="338" x2="338" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="380" x2="380" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="422" x2="422" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="464" x2="464" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="506" x2="506" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="548" x2="548" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="590" x2="590" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="632" x2="632" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="674" x2="674" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="716" x2="716" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="758" x2="758" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="800" x2="800" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="842" x2="842" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="884" x2="884" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="926" x2="926" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="968" x2="968" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="1010" x2="1010" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="1052" x2="1052" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="1094" x2="1094" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="1136" x2="1136" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<line x1="1178" x2="1178" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
-<rect x="170" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="212" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="254" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="296" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="338" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="380" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="422" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="464" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="506" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="548" y="70" width="20" height="30" fill="var(--gpu)"/>
-<rect x="590" y="70" width="76" height="30" fill="var(--gpu)"/>
-<rect x="674" y="70" width="76" height="30" fill="var(--gpu)"/>
-<rect x="758" y="70" width="76" height="30" fill="var(--gpu)"/>
-<rect x="842" y="70" width="76" height="30" fill="var(--gpu)"/>
-<rect x="926" y="70" width="248" height="30" fill="var(--gpu)"/>
-<line x1="170" x2="580" y1="122" y2="122" stroke="var(--ink)"/>
-<text x="170" y="144" text-anchor="start" class="bt" fill="var(--ink)">The camera moves</text>
-<text x="170" y="164" text-anchor="start" class="bl" fill="var(--ink)">8 ms batches</text>
-<text x="170" y="184" text-anchor="start" class="bl" fill="var(--ink)">coarse layers, aimed ahead</text>
-<line x1="590" x2="916" y1="122" y2="122" stroke="var(--ink)"/>
-<text x="590" y="144" text-anchor="start" class="bt" fill="var(--ink)">It rests</text>
-<text x="590" y="164" text-anchor="start" class="bl" fill="var(--ink)">30 ms batches</text>
-<text x="590" y="184" text-anchor="start" class="bl" fill="var(--ink)">picture, and margins in turn</text>
-<line x1="926" x2="1178" y1="122" y2="122" stroke="var(--ink)"/>
-<text x="926" y="144" text-anchor="start" class="bt" fill="var(--ink)">After a second</text>
-<text x="926" y="164" text-anchor="start" class="bl" fill="var(--ink)">up to 150 ms</text>
-<text x="926" y="184" text-anchor="start" class="bl" fill="var(--ink)">get more done per batch</text>
-<rect x="170" y="214" width="1008" height="60" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
-<text x="182" y="240" fill="var(--ink)" class="bt">After each batch: read 12 bytes back, measure the time, choose the next size, check again what is most useful</text>
-<text x="182" y="260" fill="var(--ink)" class="bl">A batch also has a least number of steps, because each one has a fixed cost that grows when other pages use the GPU</text></svg></div>
-<figcaption>The two loops are independent. A frame redraws the layers it has, moved to where the camera is now. A batch is never longer than the user would notice, and the GPU never has a second one waiting. That queue is what used to crash the GPU. Lengths are to scale only roughly.</figcaption></figure></section>
+<section id="loops"><h2>Three parts that send notes and do not wait</h2><div class="in"><p>The page, the worker and the GPU run side by side. None of them calls the other and waits for an answer. They send notes. A note only overwrites a field, and the loop of its reader looks there at its next turn. So a slow part makes the picture less fresh, but it does not stop the others.</p></div>
+<figure><div class="scroll"><svg viewBox="0 0 1240 640" style="min-width:1000px" role="img" aria-label="Page, worker and GPU as three separate parts. Notes go between them, and each lands in a field that holds only the newest one."><rect x="0" y="0" width="280" height="640" fill="var(--lane)"/>
+<text x="14" y="26" class="ln" text-anchor="start" fill="var(--ink)">Page</text>
+<text x="266" y="26" class="bl" text-anchor="end" fill="var(--ink)">main thread of the browser</text>
+<rect x="480" y="0" width="280" height="640" fill="var(--lane)"/>
+<text x="494" y="26" class="ln" text-anchor="start" fill="var(--ink)">Worker</text>
+<text x="746" y="26" class="bl" text-anchor="end" fill="var(--ink)">a thread of its own</text>
+<rect x="960" y="0" width="280" height="640" fill="var(--lane)"/>
+<text x="974" y="26" class="ln" text-anchor="start" fill="var(--ink)">GPU</text>
+<text x="1226" y="26" class="bl" text-anchor="end" fill="var(--ink)">one queue, in order</text>
+<rect x="14" y="44" width="252" height="66" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="26" y="66" class="bt" text-anchor="start" fill="#111">Your hands</text>
+<text x="26" y="84" class="bl" text-anchor="start" fill="#111">events change the camera at once</text>
+<rect x="14" y="122" width="252" height="84" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="26" y="144" class="bt" text-anchor="start" fill="var(--ink)">Loop: frame()</text>
+<text x="26" y="162" class="bl" text-anchor="start" fill="var(--ink)">once per frame: move the camera,</text>
+<text x="26" y="179" class="bl" text-anchor="start" fill="var(--ink)">send what has changed</text>
+<rect x="494" y="44" width="252" height="66" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="506" y="66" class="bt" text-anchor="start" fill="var(--ink)">Loop: update()</text>
+<text x="506" y="84" class="bl" text-anchor="start" fill="var(--ink)">once per frame, on its own clock</text>
+<rect x="494" y="122" width="252" height="84" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="506" y="144" class="bt" text-anchor="start" fill="var(--ink)">compute(), then draw()</text>
+<text x="506" y="162" class="bl" text-anchor="start" fill="var(--ink)">skip compute() if a batch is running,</text>
+<text x="506" y="179" class="bl" text-anchor="start" fill="var(--ink)">skip draw() if nothing has changed</text>
+<text x="14" y="236" class="bt" text-anchor="start" fill="var(--ink)">What it knows</text>
+<text x="494" y="236" class="bt" text-anchor="start" fill="var(--ink)">What it knows</text>
+<text x="974" y="64" class="bt" text-anchor="start" fill="var(--ink)">Work that was handed in</text>
+<text x="974" y="236" class="bt" text-anchor="start" fill="var(--ink)">Memory that both use</text>
+<rect x="494" y="252" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="506" y="274" class="bt" text-anchor="start" fill="var(--ink)">camera, ahead</text>
+<text x="506" y="292" class="bl" text-anchor="start" fill="var(--ink)">where you are, and will be in 100 ms</text>
+<rect x="494" y="320" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="506" y="342" class="bt" text-anchor="start" fill="var(--ink)">tour</text>
+<text x="506" y="360" class="bl" text-anchor="start" fill="var(--ink)">the frames of a movie, if there is one</text>
+<rect x="14" y="252" width="252" height="56" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="26" y="274" class="bt" text-anchor="start" fill="var(--ink)">ExploreCamera</text>
+<text x="26" y="292" class="bl" text-anchor="start" fill="var(--ink)">changed only here</text>
+<rect x="14" y="320" width="252" height="56" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="26" y="342" class="bt" text-anchor="start" fill="var(--ink)">ExploreTour</text>
+<text x="26" y="360" class="bl" text-anchor="start" fill="var(--ink)">plans the movie</text>
+<rect x="494" y="524" width="252" height="56" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="506" y="546" class="bt" text-anchor="start" fill="var(--ink)">tourReady</text>
+<text x="506" y="564" class="bl" text-anchor="start" fill="var(--ink)">frames of the movie so far</text>
+<rect x="14" y="388" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="26" y="410" class="bt" text-anchor="start" fill="var(--ink)">ExploreInfo</text>
+<text x="26" y="428" class="bl" text-anchor="start" fill="var(--ink)">progress of the picture</text>
+<rect x="14" y="456" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="26" y="478" class="bt" text-anchor="start" fill="var(--ink)">ExploreColors</text>
+<text x="26" y="496" class="bl" text-anchor="start" fill="var(--ink)">histogram of what is visible</text>
+<rect x="14" y="524" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="26" y="546" class="bt" text-anchor="start" fill="var(--ink)">ExploreTour</text>
+<text x="26" y="564" class="bl" text-anchor="start" fill="var(--ink)">how many frames are ready</text>
+<rect x="494" y="388" width="252" height="56" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="506" y="410" class="bt" text-anchor="start" fill="var(--ink)">batchRunning</text>
+<text x="506" y="428" class="bl" text-anchor="start" fill="var(--ink)">yes, until the 12 bytes are back</text>
+<rect x="494" y="456" width="252" height="56" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="506" y="478" class="bt" text-anchor="start" fill="var(--ink)">histogramRunning</text>
+<text x="506" y="496" class="bl" text-anchor="start" fill="var(--ink)">the same for the 4096 counts</text>
+<rect x="974" y="76" width="252" height="56" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="986" y="98" class="bt" text-anchor="start" fill="var(--gpuink)">at most one batch</text>
+<text x="986" y="116" class="bl" text-anchor="start" fill="var(--gpuink)">8 to 150 ms long</text>
+<rect x="974" y="144" width="252" height="56" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="986" y="166" class="bt" text-anchor="start" fill="var(--gpuink)">at most one drawing per frame</text>
+<text x="986" y="184" class="bl" text-anchor="start" fill="var(--gpuink)">short</text>
+<rect x="974" y="252" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="986" y="274" class="bt" text-anchor="start" fill="var(--ink)">orbit, skip blocks</text>
+<text x="986" y="292" class="bl" text-anchor="start" fill="var(--ink)">only new ones are sent</text>
+<rect x="974" y="320" width="252" height="56" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="986" y="342" class="bt" text-anchor="start" fill="#111">six layers</text>
+<text x="986" y="360" class="bl" text-anchor="start" fill="#111">batches write, drawings read</text>
+<rect x="974" y="388" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="986" y="410" class="bt" text-anchor="start" fill="var(--ink)">progress</text>
+<text x="986" y="428" class="bl" text-anchor="start" fill="var(--ink)">3 numbers</text>
+<rect x="974" y="456" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="986" y="478" class="bt" text-anchor="start" fill="var(--ink)">counts</text>
+<text x="986" y="496" class="bl" text-anchor="start" fill="var(--ink)">4096 numbers</text>
+<rect x="974" y="524" width="252" height="56" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="986" y="546" class="bt" text-anchor="start" fill="var(--ink)">colors</text>
+<text x="986" y="564" class="bl" text-anchor="start" fill="var(--ink)">4096 colors</text>
+<path d="M266 280H492" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="379.0" y="273" class="bt" text-anchor="middle" fill="var(--ink)">camera</text>
+<text x="379.0" y="296" class="bl" text-anchor="middle" fill="var(--ink)">every frame while it moves</text>
+<path d="M266 348H492" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="379.0" y="341" class="bt" text-anchor="middle" fill="var(--ink)">tour, endTour</text>
+<text x="379.0" y="364" class="bl" text-anchor="middle" fill="var(--ink)">when you press M</text>
+<path d="M494 416H268" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="381.0" y="409" class="bt" text-anchor="middle" fill="var(--ink)">progress</text>
+<text x="381.0" y="432" class="bl" text-anchor="middle" fill="var(--ink)">after each batch of the picture</text>
+<path d="M494 484H268" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="381.0" y="477" class="bt" text-anchor="middle" fill="var(--ink)">histogram</text>
+<text x="381.0" y="500" class="bl" text-anchor="middle" fill="var(--ink)">at most every 50 ms</text>
+<path d="M494 552H268" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="381.0" y="545" class="bt" text-anchor="middle" fill="var(--ink)">tourProgress</text>
+<text x="381.0" y="568" class="bl" text-anchor="middle" fill="var(--ink)">after each frame of the movie</text>
+<path d="M746 104H972" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="859.0" y="97" class="bt" text-anchor="middle" fill="var(--ink)">batch</text>
+<text x="859.0" y="120" class="bl" text-anchor="middle" fill="var(--ink)">if none is running</text>
+<path d="M746 172H972" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="859.0" y="165" class="bt" text-anchor="middle" fill="var(--ink)">draw</text>
+<text x="859.0" y="188" class="bl" text-anchor="middle" fill="var(--ink)">if something changed</text>
+<path d="M746 280H972" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="859.0" y="273" class="bt" text-anchor="middle" fill="var(--ink)">orbit points, blocks</text>
+<text x="859.0" y="296" class="bl" text-anchor="middle" fill="var(--ink)">before a batch</text>
+<path d="M974 416H748" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="861.0" y="409" class="bt" text-anchor="middle" fill="var(--ink)">12 bytes</text>
+<text x="861.0" y="432" class="bl" text-anchor="middle" fill="var(--ink)">when the batch is done</text>
+<path d="M974 484H748" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="861.0" y="477" class="bt" text-anchor="middle" fill="var(--ink)">counts</text>
+<text x="861.0" y="500" class="bl" text-anchor="middle" fill="var(--ink)">when counted</text>
+<path d="M266 612H1100V582" stroke="var(--ink)" stroke-width="1.5" fill="none" marker-end="url(#ar)"/>
+<text x="379" y="605" class="bt" text-anchor="middle" fill="var(--ink)">colors</text>
+<text x="379" y="628" class="bl" text-anchor="middle" fill="var(--ink)">while they change</text>
+<text x="620" y="605" class="bl" text-anchor="middle" fill="var(--ink)">the worker only passes them on</text></svg></div><figcaption>Every note in normal use. White fields are filled by notes from another part, gray ones belong to the part itself. The yellow field is where computing and drawing meet: batches fill the layers in, and drawings show whatever is there.</figcaption></figure>
+<h3 class="gap">The same, over a quarter of a second</h3>
+<div class="bar"><div class="tabs" id="m-b"></div></div>
+<figure><div class="scroll" id="m-map"></div><figcaption id="m-c"></figcaption></figure>
+<div class="why"><div><h3>What keeps the parts loosely coupled</h3><p><b>Each thing has one owner.</b> Only the page changes the camera and the colors. Only the worker decides what to compute. Even the canvas belongs to the worker: the page hands it over at the start, and never touches a pixel.</p><p><b>Notes describe a state, not a task.</b> “The camera is here” stays useful when it is late, and a newer one replaces it. When several arrive at once, only the last one counts. “Move left by 3” would have to be obeyed each time.</p><p><b>Everyone works with what they have.</b> No new camera? Draw at the last one. Layer not finished? Show what is known. No histogram yet? Keep the old colors.</p></div><div><h3>Where something does wait</h3><p><b>In the GPU.</b> Batches and drawings stand in one line, so a drawing can wait for the batch before it. That is why batches take only 8 ms while you move. At rest they may be longer, and the first movement after that can lag by up to 150 ms.</p><p><b>In the worker.</b> It makes the reference orbit itself, for no longer than one batch at a time. Meanwhile it does not draw, but the page keeps track of your hands.</p><p><b>At the start.</b> The page waits for “ready” before it sends its size, because the worker has to find a GPU first.</p></div></div>
+<h3 class="gap">All the notes</h3><div class="scroll"><table class="stack"><thead><tr><th>Note</th><th>Way</th><th>When</th><th>Contains</th><th>Effect</th></tr></thead><tbody><tr><td><code>start</code></td><td data-h="Way">page&nbsp;→&nbsp;worker</td><td data-h="When">once</td><td data-h="Contains">the canvas, and the power of z</td><td data-h="Effect">creates the <code>ExploreRenderer</code></td></tr><tr><td><code>ready</code></td><td data-h="Way">worker&nbsp;→&nbsp;page</td><td data-h="When">once</td><td data-h="Contains">the most pixels that this GPU can hold</td><td data-h="Effect">the page starts to send its size</td></tr><tr><td><code>resize</code></td><td data-h="Way">page&nbsp;→&nbsp;worker</td><td data-h="When">at the start, and when the window changes</td><td data-h="Contains">width and height</td><td data-h="Effect">makes new, empty layers</td></tr><tr><td><code>camera</code></td><td data-h="Way">page&nbsp;→&nbsp;worker</td><td data-h="When">every frame while it moves, and once when it rests</td><td data-h="Contains">center and pixel size, now and in 100 ms</td><td data-h="Effect">replaces <code>camera</code> and <code>ahead</code></td></tr><tr><td><code>colors</code></td><td data-h="Way">page&nbsp;→&nbsp;worker</td><td data-h="When">every frame while they change</td><td data-h="Contains">4096 colors</td><td data-h="Effect">replaces the table on the GPU</td></tr><tr><td><code>tour</code>, <code>endTour</code></td><td data-h="Way">page&nbsp;→&nbsp;worker</td><td data-h="When">when a movie starts or stops</td><td data-h="Contains">the cameras of its frames</td><td data-h="Effect">replaces the plan of what to compute</td></tr><tr><td><code>progress</code></td><td data-h="Way">worker&nbsp;→&nbsp;page</td><td data-h="When">after each batch of the picture</td><td data-h="Contains">iterations, unfinished pixels</td><td data-h="Effect">replaces the numbers in the corner panel</td></tr><tr><td><code>histogram</code></td><td data-h="Way">worker&nbsp;→&nbsp;page</td><td data-h="When">at most every 50 ms</td><td data-h="Contains">how many pixels have each count</td><td data-h="Effect">becomes the new goal of the colors, which glide there</td></tr><tr><td><code>tourProgress</code></td><td data-h="Way">worker&nbsp;→&nbsp;page</td><td data-h="When">after each frame of a movie</td><td data-h="Contains">how many are ready</td><td data-h="Effect">lets the movie start, and sets its speed</td></tr><tr><td><code>failed</code></td><td data-h="Way">worker&nbsp;→&nbsp;page</td><td data-h="When">if something breaks</td><td data-h="Contains">a message</td><td data-h="Effect">the page says that explore mode does not work</td></tr></tbody></table></div>
+<p class="note">This list is the whole contract, except for one pair of notes that only the tests use. The page does not know about shaders, layers or skip blocks, and the worker knows nothing about fingers, URLs or languages. Each side can be changed without the other, as long as the notes stay the same.</p></section>
 <section id="you"><h2>What each gesture sets in motion</h2><div class="scroll"><table class="stack"><thead>
 <tr><th>You</th><th>The page</th><th>The worker computes</th><th>What makes it smooth</th></tr></thead><tbody>
 <tr><td>Drag</td><td>pans, then glides</td><td>coarse layers for 100 ms ahead</td><td>Copies what both pictures share at the same points, computes only the new edge</td></tr>
@@ -863,5 +920,33 @@ function explain(){const Mu=(a,b)=>[a[0]*b[0]-a[1]*b[1],a[0]*b[1]+a[1]*b[0]],Ad=
   $('g-n').textContent='Percentages count only the pixels that are not known at that moment. The average is over all positions of the slider. We tried other parts than half in ten views. Half was right for 93% of the unknown pixels on average, and for 84% in the worst view. Two fifths did equally well. With nothing taken off it was 80% and 58%, and with all of it 79% and 72%.'}
 }
 
-skipping();explain();fill()
+// Who sends what when. A simulation with the rules of ExploreMode.frame() and ExploreRenderer.update()
+function messages(){const END=250,F=1000/60,X=t=>120+t*1100/END,cases=[
+  ['You drag',{move:true,batch:8},'While you drag, the page sends the camera in every frame. The worker picks up the newest one at its own next beat. Each batch takes about 8 ms, so the drawing behind it is never late by much.'],
+  ['At rest',{batch:30},'Nothing moves, so no camera is sent. The batches are longer. While one runs, the worker looks in at every beat and starts no second one. When a batch is done, it starts the next and draws what is new. The colors glide to each new histogram, so for a while they are sent and drawn in every frame.'],
+  ['You wait for a deep picture',{batch:150},'After a second of rest, batches take up to 150 ms, because long ones get more done. The page is as quick as ever, since none of this runs there.'],
+  ['The page is busy',{move:true,batch:8,hang:[60,165]},'Something else on the page takes 100 ms. No camera arrives. The worker does not notice: it goes on computing for the last camera that it has. Notes from the worker wait for the page, and then each overwrites the one before. The page sends one camera, the newest, and all is as before.'],
+  ['The GPU is busy',{move:true,batch:60},'Here each batch takes 60 ms, as if other programs used the GPU too. Four cameras arrive during one batch. Each replaces the one before, so the next batch starts with the newest. Drawings have to stand in line behind the batch, and this is the delay that you would see.']];
+ const text=(x,y,t,c='bl',a='start',f='var(--ink)')=>`<text x="${x}" y="${y}" class="${c}" text-anchor="${a}" fill="${f}">${t}</text>`;
+ function run({move,batch,hang}){const o={page:[],worker:[],gpu:[],cam:[],sub:[],back:[],prog:[],hist:[],color:[]};let free=0,busy=0,changed=true,camera=null,lastHist=-99,stale=false,counting=-1,inbox=[],doneAt=null,colorAt=null;const ev=[];
+  for(let t=3;t<END;t+=F)ev.push([t,'p']);for(let t=10;t<END;t+=F)ev.push([t,'w']);ev.sort((a,b)=>a[0]-b[0]);let caught=false;
+  for(const[t,who]of ev){if(who==='p'){const stuck=hang&&t>hang[0]&&t<hang[1];if(stuck)continue;o.page.push(t);if(move){o.cam.push([t+1,t+2.500]);inbox.push(t+2.5)}if(colorAt!==null&&t>colorAt){o.color.push([t+1.5,t+3]);inbox.push(t+3)}continue}
+   const got=inbox.filter(a=>a<=t);inbox=inbox.filter(a=>a>t);if(got.length)changed=true;if(doneAt!==null&&t>=doneAt){changed=true;doneAt=null}
+   const idle=t>=busy;let what=[];if(idle){const s=Math.max(free,t+1.5);free=s+batch;busy=free+1.5;doneAt=busy;o.gpu.push([s,free,'b']);o.sub.push([t+.8,s]);o.back.push([free,busy]);o.prog.push([busy+.3,busy+2]);what.push('batch')}
+   if(changed||(stale&&t>=counting)){if(changed)stale=true;const s=Math.max(free,t+2.5);free=s+2;o.gpu.push([s,free,'d']);o.sub.push([t+1.8,Math.min(s,t+3.2),s]);changed=false;what.push('draw');if(stale&&t>=counting&&t-lastHist>=50){stale=false;lastHist=t;counting=free+1.5;o.hist.push([free+1.5,free+3]);colorAt??=free+3}}
+   o.worker.push([t,what])}return o}
+ $('m-b').innerHTML=cases.map(c=>`<button>${c[0]}</button>`).join('');const bs=[...$('m-b').children];
+ const pick=i=>{bs.forEach((b,j)=>b.className=j===i?'on':'');const o=run(cases[i][1]),hang=cases[i][1].hang,P=50,W=172,G=294;let h='';for(const[y,n,l]of[[P,'Page','frame()'],[W,'Worker','update()'],[G,'GPU','its queue']])h+=`<rect x="0" y="${y-8}" width="1240" height="46" fill="var(--lane)"/>`+text(14,y+12,n,'bt')+text(14,y+29,l);
+  const R=(a,b,y,ht,f,sw=1.2)=>`<rect x="${X(a).toFixed(1)}" y="${y}" width="${Math.max(2,X(Math.min(b,END))-X(a)).toFixed(1)}" height="${ht}" fill="${f}" stroke="var(--ink)" stroke-width="${sw}"/>`,A=(a,b,y1,y2,dash)=>b>END?'':`<path d="M${X(a).toFixed(1)} ${y1}L${X(b).toFixed(1)} ${y2}" stroke="var(--ink)" stroke-width="1.3" ${dash?'stroke-dasharray="4 3"':''} fill="none" marker-end="url(#ar)"/>`;
+  if(hang)h+=R(hang[0]-7,hang[1]+4,P,30,'var(--cpu)')+text(X((hang[0]+hang[1])/2),P+20,'busy with something else','bt','middle');
+  o.page.forEach(t=>h+=R(t,t+2,P,30,'var(--page)'));o.worker.forEach(([t,w])=>h+=R(t,t+3,W,30,w.length?'var(--cpu)':'none'));
+  o.gpu.forEach(([a,b,k])=>{if(a<END)h+=R(a,b,G,30,k==='b'?'var(--gpu)':'#ffe600');if(k==='b'&&X(Math.min(b,END))-X(a)>70)h+=text((X(a)+X(Math.min(b,END)))/2,G+20,'batch','bt','middle','var(--gpuink)')});
+  o.cam.forEach(([a,b])=>h+=A(a,b+.5,P+30,W-3));o.color.forEach(([a,b])=>h+=A(a,b+.5,P+30,W-3)+`<circle cx="${X(a).toFixed(1)}" cy="${P+30}" r="4" fill="var(--ink)"/>`);o.prog.forEach(([a,b])=>h+=A(a,b,W,P+33,true));o.hist.forEach(([a,b])=>h+=A(a,b,W,P+33,true)+`<circle cx="${X(b).toFixed(1)}" cy="${P+30}" r="4" fill="#ffe600" stroke="var(--ink)"/>`);
+  o.sub.forEach(([a,b])=>h+=A(a,Math.min(b,a+1.4),W+30,G-3));o.back.forEach(([a,b])=>h+=A(a,b,G,W+33,true));
+  const y=G+70;h+=text(120,y,'0')+text(1220,y,END+' ms','bl','end');[['var(--gpu)','batch'],['#ffe600','drawing'],['none','the worker looks in, nothing to do']].forEach(([f,l],k)=>{const x=250+[0,90,200][k];h+=`<rect x="${x}" y="${y-11}" width="20" height="13" fill="${f}" stroke="var(--ink)" stroke-width="1.2"/>`+text(x+28,y,l)});
+  h+=`<path d="M720 ${y-4}h30" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>`+text(762,y,'camera, or work for the GPU')+`<path d="M970 ${y-4}h30" stroke="var(--ink)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar)"/>`+text(1012,y,'results')+text(120,26,'Yellow dot: a histogram arrives. Plain dot: new colors leave. Other notes at the top are cameras going down and progress coming up.','bl');
+  $('m-map').innerHTML=`<svg viewBox="0 0 1240 ${y+12}" style="min-width:1000px" role="img" aria-label="Time line of page, worker and GPU with the notes between them">${h}</svg>`;$('m-c').textContent=cases[i][2]+' Simulated with the rules of the program, not measured.'};
+ bs.forEach((b,i)=>b.onclick=()=>pick(i));pick(0)}
+
+messages();skipping();explain();fill()
 }</script></body></html>
