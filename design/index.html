@@ -19,6 +19,8 @@ svg{display:block;width:100%;height:auto;font-family:inherit}
 .math{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:34px 40px;margin-top:34px}
 .fx{font-size:18px;font-weight:500;background:var(--cpu);padding:10px 14px;margin:10px 0 12px}.new{font-size:15px;color:var(--soft)}.math article p{max-width:60ch}
 .bar{display:flex;align-items:center;gap:16px;padding:10px 0;background:var(--bg);position:sticky;top:0;z-index:3}.bar input{flex:1;max-width:520px;height:44px;margin:0;accent-color:var(--ink)}.bar label{font-weight:500}.bar button{font:600 16px/1 inherit;font-family:inherit;min-height:44px;min-width:96px;background:#ffe600;color:#111;border:1.5px solid var(--ink);cursor:pointer}.bar strong{font-weight:600;font-variant-numeric:tabular-nums}
+.sk{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:20px 56px;align-items:center;margin-top:26px}.sk p,.sk1 p{margin-top:6px;max-width:66ch}.sk1{margin-top:36px}#skip figure{margin-top:14px}#skip .bar{position:static;background:none}
+.dg{display:grid;grid-template-columns:auto 1fr;gap:8px 18px;align-items:center;font-weight:500}.dg code{font:500 clamp(22px,3vw,34px)/1.3 ui-monospace,Menlo,monospace}.dg mark{background:#ffe600;color:#111}.dg small{grid-column:1/-1;font-size:14px;font-weight:400}@media(max-width:800px){.sk{grid-template-columns:minmax(0,1fr)}}
 image,.lay canvas,#l-six canvas{image-rendering:pixelated}.lay{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;margin-top:10px}.lay figure{margin:0}.lay figcaption b{color:var(--ink)}#l-world{image-rendering:auto}.lay i{font-style:normal;font-weight:600;padding:1px 9px;border:1.5px solid var(--ink)}.k1{background:#ffe600;color:#111}.k2{background:#8c8c86;color:#111}.k3{background:#111;color:#fff}
 #l-six{list-style:none;padding:0;margin:30px auto 0;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:18px}#l-six li{opacity:.45;font-size:14px;line-height:1.35}#l-six li.on{opacity:1}#l-six div{outline:1.5px solid var(--ink);margin-bottom:8px}#l-six .on div{outline:4px solid #ffe600}#l-six canvas{background:repeating-linear-gradient(45deg,#fff 0 4px,#bbb 4px 8px)}#l-six b,#l-six span,#l-six em{display:block}#l-six b{font-weight:600}#l-six em{font-style:normal;font-weight:600}
 .why{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:24px 48px;margin-top:32px}.why p{margin-top:6px;max-width:62ch}@media(max-width:700px){.lay{grid-template-columns:minmax(0,1fr)}#l-six{grid-template-columns:repeat(3,minmax(0,1fr))}}
@@ -205,6 +207,7 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 <rect x="260" y="860" width="216" height="132" fill="none" stroke="var(--ink)" stroke-width="1.5"/>
 <rect x="498" y="838" width="220" height="194" fill="var(--bg)"/>
 <text x="500" y="853" text-anchor="start" class="bt" fill="var(--ink)">Skip blocks</text>
+<a href="#skip"><text x="716" y="853" text-anchor="end" class="bl" fill="var(--ink)" text-decoration="underline">what are they?</text></a>
 <text x="500" y="1008" text-anchor="start" class="bl" fill="var(--ink)">rows of 8, 16, 32 … iterations.</text>
 <text x="500" y="1025" text-anchor="start" class="bl" fill="var(--ink)">Darker ones need a smaller |dz|</text>
 <image id="i-skip" x="500" y="860" width="216" height="132" preserveAspectRatio="none"/>
@@ -311,7 +314,7 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 <polyline points="1130,1408 1130,1554 128,1554 128,1414" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
 <text x="724" y="1524" text-anchor="start" class="al" fill="var(--ink)">start: clear, and copy what is the same</text>
 <text x="724" y="1548" text-anchor="start" class="al" fill="var(--ink)">the next list comes from the layer</text></svg></div><figcaption>Explore mode at work. Each band is a place where code runs. The pictures between them are the data that they pass on, computed in your browser with the same rules, but in JavaScript. The yellow square marks one pixel, whose state is shown at the bottom. The thick line is the only path to the screen: pixels never pass through the page.</figcaption></figure></header>
-<nav class="scroll" aria-label="Sections"><a href="#loops">Loops</a><a href="#you">What you do</a><a href="#layers">Layers</a><a href="#pixel">One pixel</a><a href="#math">Mathematics</a><a href="#origins">Origins</a><a href="#memory">Memory</a><a href="#grid">Click-to-zoom</a><a href="#results">Results</a></nav>
+<nav class="scroll" aria-label="Sections"><a href="#loops">Loops</a><a href="#you">What you do</a><a href="#layers">Layers</a><a href="#pixel">One pixel</a><a href="#skip">Skip blocks</a><a href="#math">Mathematics</a><a href="#origins">Origins</a><a href="#memory">Memory</a><a href="#grid">Click-to-zoom</a><a href="#results">Results</a></nav>
 <section id="loops"><h2>Drawing never waits for computing</h2><div class="in"><p>One loop runs with the screen, the other with the GPU. They meet only in the layers: batches fill them in, and frames show them.</p></div>
 <figure><div class="scroll">
 <svg viewBox="0 0 1200 290" style="min-width:900px" role="img" aria-label="Time line of display frames and GPU batches while moving and at rest">
@@ -518,6 +521,15 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 <text x="927.5" y="233" text-anchor="middle" class="bt" fill="var(--gpuink)">237 iterations, one step</text>
 <text x="170" y="272" text-anchor="start" class="bl" fill="var(--ink)">No block can contain a near-0 point, because there dz² is not small next to 2·Z·dz. Anchors are cut exactly at those points.</text></svg></div>
 <figcaption>Why tiny copies of the set became fast. At a place at 1.8 × 10²⁰ the orbit almost repeats every 238 iterations, so a pixel needs about 2,300 steps instead of 12,600. The curve is schematic. The blocks follow the real alignment rule, but which of them a pixel can use also depends on its |dz|.</figcaption></figure></section>
+<section id="skip"><h2>A skip block can do hundreds of iterations in one step</h2><div class="in"><p>A deep picture can need many thousands of iterations for each of millions of pixels. But for most of the way, all of those pixels do nearly the same thing. A skip block does that shared part once, for all of them.</p></div>
+<div class="sk"><div><h3>1. While dz is tiny, an iteration is only a multiplication</h3><p>A pixel keeps only its difference dz from the reference orbit Z. Each iteration turns it into 2·Z·dz + dz² + dc, where dc is the pixel’s fixed distance from the reference point. When dz is tiny, dz² is far tinier. The GPU’s numbers have about 7 digits, so adding dz² changes nothing.</p></div>
+<div class="dg" role="img" aria-label="With Z = 0.7 and dz = 5e-10, 2 Z dz is 7.00000000000e-10 and dz squared is 0.00000000250e-10, which lies beyond the 7 digits that are kept"><span>2·Z·dz</span><code><mark>7.000000</mark>00000</code><span>dz²</span><code><mark>0.000000</mark>00250</code><small>Both × 10⁻¹⁰, for Z = 0.7 and dz = 5 × 10⁻¹⁰. Yellow is what the GPU keeps.</small></div></div>
+<div class="sk1"><h3>2. Many multiplications make one</h3><p>Multiplying by the complex number 2Z turns and stretches. Z belongs to the reference, so all pixels turn and stretch alike. Eight turns in a row are one bigger turn, and eight stretches are one bigger stretch. The CPU works out that single number, A, once. A second number, B, sums up what dc adds on the way. Then any pixel can jump: new dz = A·dz + B·dc.</p></div>
+<figure><div class="scroll" id="k-turn"></div><figcaption>The differences dz of 25 pixels, computed for eight real iterations. They only turn and stretch together. The block goes from the first square to the last in one step.</figcaption></figure>
+<div class="sk1"><h3>3. Each pixel takes the longest block that is safe</h3><p>Two blocks of 8 join into one of 16, two of those into one of 32, and so on. Each block has a limit R: if |dz| is below it, dz² stays too small to matter all the way through. So a pixel looks for the longest block that starts where it is and has |dz|&nbsp;&lt;&nbsp;R. If there is none, it does one ordinary iteration.</p><p>Change the depth, and follow one pixel from left to right.</p></div>
+<div class="bar"><label for="k-s">Zoom</label><input id="k-s" type="range" min="8" max="21" value="20"><strong id="k-t"></strong></div>
+<figure><div class="scroll" id="k-hops"></div><figcaption>One pixel at the edge of a view near −0.7436 + 0.1318i. At first dz is tiny and long blocks fit. As it grows, only shorter blocks fit. Where the reference orbit passes near 0, dz shrinks, and long blocks fit again. Near the end, dz² matters and every iteration counts. <span id="k-c"></span></figcaption></figure>
+<div class="why"><div><h3>Why does it help more in deep places?</h3><p>The deeper the view, the smaller dz is at the start, and the longer it stays below the limits. In shallow views dz² matters almost at once, so blocks hardly help, but those views need few iterations anyway.</p></div><div><h3>What does it cost?</h3><p>The CPU makes the blocks once while it follows the reference orbit, with about one join per iteration. Each takes 40 bytes, and all pixels share them. Since the limit R is at the GPU’s own rounding error, the picture stays about as exact as without them.</p></div></div></section>
 <section id="math"><h2>The mathematics behind it</h2><div class="in"><p>Formulas are for z² + c. The code handles higher powers too.</p></div><div class="math">
 <article><h3>Perturbation</h3><p class="fx">dz<sub>n+1</sub> = 2·Z<sub>n</sub>·dz<sub>n</sub> + dz<sub>n</sub>² + dc</p><p>One orbit Z in 62 digits on the CPU. Each pixel follows only its small difference dz, which fits in a float32 on the GPU.</p><p class="new">Was there. The orbit now grows 3 to 14 times faster.</p><p class="by"><b>Source</b> K.I. Martin, <a href="https://web.archive.org/web/20160408070057/http://superfractalthing.co.nf/sft_maths.pdf">SuperFractalThing Maths</a>, 2013. It is equation 1 there.</p></article>
 <article><h3>Rebasing</h3><p class="fx">if |Z + dz| &lt; |dz|: dz ← Z + dz, n ← 0</p><p>When a pixel is nearer to 0 than to the reference, it starts over at the beginning of the reference orbit. One reference is then enough, without glitches.</p><p class="new">Was there.</p><p class="by"><b>Source</b> Zhuoran, <a href="https://fractalforums.org/fractal-mathematics-and-new-theories/28/another-solution-to-perturbation-glitches/4360/msg29835#msg29835">Another solution to perturbation glitches</a>, August 3, 2021 (<a href="https://web.archive.org/web/20230125202711/https://fractalforums.org/fractal-mathematics-and-new-theories/28/another-solution-to-perturbation-glitches/4360">copy</a>). Before that, Pauldelbrot found <a href="https://web.archive.org/web/20150910140804/http://www.fractalforums.com/announcements-and-news/pertubation-theory-glitches-improvement/">how to detect glitches</a> in 2014.</p></article>
@@ -678,5 +690,47 @@ function layers(){const LW=288,LH=Math.round(LW*776/1280),PX=.0025/LW,C=[-.7436,
   g.setLineDash([]);const k=zoom/16;g.strokeStyle='#ffe600';g.lineWidth=7;g.strokeRect(W/2-W*k/2,H/2-H*k/2,W*k,H*k)}
  $('l-s').oninput=draw;draw()}
 
-fill()
+// Skip blocks. Follows SkipTable and find_skip(), for z^2 + c
+function skipping(){const C=[-.743643887037151,.13182590420533],Z=[[0,0]],sq=Math.SQRT2;
+ {let r=0,i=0;while(r*r+i*i<=4){[r,i]=[r*r-i*i+C[0],2*r*i+C[1]];Z.push([r,i])}}
+ const END=Z.length-2,size=v=>Math.hypot(...v),add=(a,b)=>[a[0]+b[0],a[1]+b[1]];
+ const svg=(w,h,label,b)=>`<svg viewBox="0 0 ${w} ${h}" style="min-width:900px" role="img" aria-label="${label}">${b}</svg>`;
+ const text=(x,y,t,c='bl',a='start')=>`<text x="${x}" y="${y}" class="${c}" text-anchor="${a}" fill="var(--ink)">${t}</text>`;
+ function table(dc){let row=[];const at=new Map();for(let n=1;n<=END;n++)row.push({s:n,n:1,A:[2*Z[n][0],2*Z[n][1]],B:[1,0],R:Math.max(0,Math.min(2**-23*size(Z[n]),2-size(Z[n])))});
+  for(let len=2;row.length>1;len*=2){const next=[];for(let k=0;k+1<row.length;k+=2){const x=row[k],y=row[k+1];next.push({s:x.s,n:len,A:mul(...y.A,...x.A),B:add(mul(...y.A,...x.B),y.B),R:Math.max(0,Math.min(x.R,(y.R-size(x.B)*dc)/size(x.A)))||0})}row=next;if(len>=8)for(const b of row)at.set(b.s+','+len,b)}return at}
+ // checks: stop at the checkpoints of the cycle check too, as the shader does
+ function run(at,dc,checks){let d=[dc,0],ref=1,n=1,f=[1,1],base=0;const hops=[];
+  while(ref<=END){const z=add(Z[ref],d),s=size(z);if(s>2)break;let from=Z[ref];if(checks&&n===f[1]){f=[f[1],f[0]+f[1]];base=n}
+   if(s<size(d)){d=z;ref=0;from=[0,0]}
+   const room=!checks?1e9:n-base<64?0:f[1]-n,l=sq*Math.max(Math.abs(d[0]),Math.abs(d[1]));let b=null;
+   if(at&&ref)for(let k=8;k<=room&&(ref-1)%k===0;k*=2){const q=at.get(ref+','+k);if(!q||l>=q.R)break;b=q}
+   const len=b?b.n:1;hops.push({n,len,l,ref});d=b?add(mul(...b.A,...d),mul(...b.B,dc,0)):add(mul(...d,...add(z,from)),[dc,0]);n+=len;ref+=len}
+  return{n,hops}}
+ {const at=table(1e-18),b=at.get('641,8'),D=[[1,0]];for(let n=1;n<b.s+8;n++)D.push(add(mul(2*Z[n][0],2*Z[n][1],...D[n-1]),[1,0]));
+  const ds=D.slice(b.s-1),k=44/Math.max(...ds.map(size)),turn=v=>{const a=Math.round(Math.atan2(v[1],v[0])*180/Math.PI);return`${Math.abs(a)}° ${a<0?'right':'left'}`};let o='';
+  ds.forEach((v,i)=>{const X=66+i*133.5,Y=92;if(i<8){const q=[2*Z[b.s+i][0],2*Z[b.s+i][1]];o+=`<line x1="${X+52}" y1="176" x2="${X+80}" y2="176" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>`+text(X+66.700,200,'× '+size(q).toFixed(2),'bt','middle')+text(X+66.700,218,turn(q),'bl','middle')}
+   o+=text(X,180,i?'+'+i:'start','bl','middle');const c=(x,y)=>{const[p,q]=mul(...v,x,y);return[X+p*k,Y-q*k]};o+=`<path d="M${[[-1,-1],[1,-1],[1,1],[-1,1]].map(p=>c(...p).map(t=>t.toFixed(1))).join('L')}Z" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>`;
+   for(let y=-2;y<=2;y++)for(let x=-2;x<=2;x++){const[p,q]=c(x*.4,y*.4),hot=x===2&&y===2;o+=`<circle cx="${p.toFixed(1)}" cy="${q.toFixed(1)}" r="${hot?5:1.8}" fill="${hot?'#ffe600':'var(--ink)'}" ${hot?'stroke="var(--ink)" stroke-width="1.5"':''}/>`}});
+  o+=`<path d="M66 232V284H1134V238" fill="none" stroke="var(--ink)" stroke-width="2.500" marker-end="url(#ar)"/><rect x="390" y="262" width="420" height="44" fill="#ffe600" stroke="var(--ink)" stroke-width="1.5"/><text x="600" y="289" class="bt" text-anchor="middle" fill="#111">one skip block: A is × ${size(b.A).toFixed(2)} and ${turn(b.A)}</text>`;
+  $('k-turn').innerHTML=svg(1200,316,'Nine squares of 25 pixels, each turned and stretched from the one before, and one arrow from the first to the last',o)}
+ function draw(){const e=+$('k-s').value,dc=10**-e,at=table(dc),a=run(at,dc),real=run(at,dc,true),all=run(null,dc),N=a.n,X=n=>120+(n-1)*1060/(N-1),L=Math.log10;let o='';
+  $('k-t').textContent=`10${[...String(e)].map(c=>'⁰¹²³⁴⁵⁶⁷⁸⁹'[c]).join('')}: ${fmt(N-1)} iterations in ${fmt(a.hops.length)} steps`;
+  $('k-c').textContent=`The program also stops now and then to check for cycles, which is left out here. With those stops, this pixel takes ${fmt(real.hops.length)} steps.`;
+  // the way of the pixel
+  o+=text(20,24,'Steps of the pixel','bt');const Y=170,most=Math.max(...a.hops.map(h=>h.len),8);let ticks='';
+  for(const h of a.hops){const x=X(h.n),w=X(h.n+h.len)-x;if(h.len===1)ticks+=`M${x.toFixed(1)} ${Y}V${Y-9}`;else{const H=Math.max(14,125*Math.sqrt(h.len/Math.max(most,256)));o+=`<path d="M${x.toFixed(1)} ${Y}C${x.toFixed(1)} ${(Y-H*1.33).toFixed(1)} ${(x+w).toFixed(1)} ${(Y-H*1.33).toFixed(1)} ${(x+w).toFixed(1)} ${Y}Z" fill="#ffe600" stroke="var(--ink)" stroke-width="1.200"/>`;if(w>44)o+=`<text x="${x+w/2}" y="${Y-8}" class="bt" text-anchor="middle" fill="#111">${h.len}</text>`}}
+  o+=`<path d="${ticks}" stroke="var(--ink)" stroke-width=".9" fill="none"/><line x1="120" x2="1180" y1="${Y}" y2="${Y}" stroke="var(--ink)" stroke-width="1.5"/>`;
+  // the blocks
+  o+=text(20,212,'Blocks','bt');const byRef=new Map(all.hops.map(h=>[h.n,h])),used=new Set(a.hops.filter(h=>h.len>1).map(h=>h.n+','+h.len));let rows=0;
+  for(let len=8;len<N-1;len*=2)rows++;
+  for(let r=0;r<rows;r++){const len=8<<r,y=204+(rows-1-r)*19;o+=text(108,y+12,len,'bl','end');for(let n=1;n+len<=N;n+=len){const b=at.get(n+','+len),h=byRef.get(n);if(!b||!h||h.ref!==n)continue;const w=X(n+len)-X(n),on=used.has(n+','+len),fits=h.l<b.R;o+=`<rect x="${X(n).toFixed(1)}" y="${y}" width="${Math.max(.8,w-(w>4?1.5:.5)).toFixed(1)}" height="15" fill="${on?'#ffe600':fits?'var(--cpu)':'none'}" stroke="${on?'var(--ink)':'var(--cpu)'}" stroke-width="${on?1.2:w>6?1:.4}"/>`}}
+  const top=204+rows*19+34,h=120,V=v=>top+h*-Math.max(-e,Math.min(0.3,L(v)))/e;
+  o+=text(20,top+4,'Size of dz','bt');for(const[q,t]of[[0,'1'],[-e/2,''],[-e,$('k-t').textContent.split(':')[0].replace('10','10⁻')]]){const y=top-h*q/e;o+=`<line x1="120" x2="1180" y1="${y}" y2="${y}" stroke="var(--cpu)"/>`+(q?text(108,y+4,t,'bl','end'):text(108,y+4,t,'bl','end'))}
+  o+=`<path d="M${all.hops.map(p=>X(p.n).toFixed(1)+' '+V(p.l).toFixed(1)).join('L')}" fill="none" stroke="var(--ink)" stroke-width="1.5"/>`;
+  const B=top+h+26;for(let q=0;q<=4;q++){const n=1+(N-1)*q/4;o+=text(X(n),B,q?fmt(n-1):'0',q?'bl':'bl',q===4?'end':q?'middle':'start')}o+=text(20,B,'Iterations','bt');
+  o+=`<rect x="120" y="${B+18}" width="26" height="13" fill="#ffe600" stroke="var(--ink)"/>`+text(154,B+29,'used')+`<rect x="220" y="${B+18}" width="26" height="13" fill="var(--cpu)"/>`+text(254,B+29,'dz is small enough')+`<rect x="410" y="${B+18}" width="26" height="13" fill="none" stroke="var(--cpu)"/>`+text(444,B+29,'dz is too large')+`<path d="M580 ${B+31}v-9m4 9v-9m4 9v-9m4 9v-9" stroke="var(--ink)"/>`+text(604,B+29,'single iterations');
+  $('k-hops').innerHTML=svg(1200,B+40,'Steps of one pixel: long skip blocks first, then shorter ones, then single iterations, while dz grows',o)}
+ $('k-s').oninput=draw;draw()}
+
+skipping();fill()
 }</script></body></html>
