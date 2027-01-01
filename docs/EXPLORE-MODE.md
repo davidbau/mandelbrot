@@ -57,6 +57,8 @@ The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)):
 
 An orbit near the boundary of the set can come back to its checkpoint thousands of times without being caught in a cycle. Once the period is known, the shader skips from one return to the next, and gets the derivatives for the certificate from the blocks of the `SkipTable`.
 
+In a tiny copy of the set, the orbit comes very near 0 once per period. No skip can contain that point, and the aligned blocks of the `SkipTable` need about 16 steps for the rest of the period. `AnchorTable` has blocks that fit exactly between these points, so a period takes two steps. In a copy at 1e20 this made the deepest pictures about five times as fast.
+
 At a new place, a coarse picture with 1/36 of the pixels comes first. In deep places the full one can take many seconds.
 
 The GPU gets one batch at a time. A batch is a number of *steps* for each pixel, and skipping counts as one step, however many iterations it covers. So pixels get ahead of each other, and wait at the end of the reference orbit until it is longer.

@@ -7529,13 +7529,7 @@ class SkipTable {
 
   // Add the next point of the reference orbit.
   addPoint(re, im) {
-    const { exponent } = this;
-    let cr = exponent * (exponent - 1), ci = 0;
-    for (let k = 2; k < exponent; k++) [cr, ci] = [cr * re - ci * im, cr * im + ci * re];
-    const ar = (cr * re - ci * im) / (exponent - 1), ai = (cr * im + ci * re) / (exponent - 1);
-    const size = Math.hypot(re, im);
-    const radius = Math.min(SkipTable.PRECISION * 2 * size / (exponent - 1), 2 - size);
-    const step = { ar, ai, br: 1, bi: 0, cr, ci, radius: Math.max(0, radius) };
+    const step = this.step(re, im);
     this.group = this.group ? this.join(this.group, step) : step;
 
     this.points++;
@@ -7550,6 +7544,17 @@ class SkipTable {
       this.store(block);
     }
     this.waiting[level] = block;
+  }
+
+  // One iteration from this point
+  step(re, im) {
+    const { exponent } = this;
+    let cr = exponent * (exponent - 1), ci = 0;
+    for (let k = 2; k < exponent; k++) [cr, ci] = [cr * re - ci * im, cr * im + ci * re];
+    const ar = (cr * re - ci * im) / (exponent - 1), ai = (cr * im + ci * re) / (exponent - 1);
+    const size = Math.hypot(re, im);
+    const radius = Math.min(SkipTable.PRECISION * 2 * size / (exponent - 1), 2 - size);
+    return { ar, ai, br: 1, bi: 0, cr, ci, radius: Math.max(0, radius) };
   }
 
   // First x, then y
@@ -7599,6 +7604,39 @@ class SkipTable {
     this.data[at + 7] = cExponent;
     this.data[at + 8] = cr * cScale;
     this.data[at + 9] = ci * cScale;
+  }
+}
+
+// Blocks that fit exactly between the points where the reference orbit comes near 0.
+//
+// No block can contain such a point when the view is deep, because dz^2 matters there. In a
+// tiny copy of the set the orbit comes near 0 once per period, and with aligned blocks each
+// period takes about 16 steps. With these it takes two: the point near 0, and the rest.
+class AnchorTable extends SkipTable {
+  static NEAR_ZERO = 1e-3;
+
+  constructor(exponent, dcMax) {
+    super(exponent, dcMax);
+    this.start = 1;       // Of the block that is not complete yet
+    this.starts = [];     // Per block, its first point, and how many iterations it has
+    this.lengths = [];
+  }
+
+  addPoint(re, im) {
+    this.points++;
+    if (Math.hypot(re, im) >= AnchorTable.NEAR_ZERO) {
+      const step = this.step(re, im);
+      this.group = this.group ? this.join(this.group, step) : step;
+      return;
+    }
+    const length = this.points - this.start;
+    if (length > 8) {
+      this.store(this.group);
+      this.starts.push(this.start);
+      this.lengths.push(length);
+    }
+    this.group = null;
+    this.start = this.points + 1;
   }
 }
 
@@ -16391,9 +16429,16 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
   @group(0) @binding(1) var<storage, read_write> pixels: array<Pixel>;
   @group(0) @binding(2) var<storage, read_write> values: array<f32>;
   @group(0) @binding(3) var<storage, read_write> progress: Progress;
-  @group(0) @binding(4) var<storage, read> orbit: array<vec2<f32>>;
+  @group(0) @binding(4) var<storage, read> orbit: array<ReferencePoint>;
   // Binding 5 is skip_blocks
   @group(0) @binding(6) var<storage, read> list: PixelList;
+  @group(0) @binding(7) var<storage, read> anchor_blocks: array<SkipBlock>;
+
+  struct ReferencePoint {
+    z: vec2<f32>,
+    anchor_block: u32,        // The block of an AnchorTable that starts here...
+    anchor_length: u32,       // ...and its iterations, or 0 if there is none
+  }
 
   struct PixelList {
     count: u32,
@@ -16459,7 +16504,8 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
       let at_end = p.ref_iter == params.orbit_end;
       if (at_end && params.orbit_escaped == 0u) { break; }
 
-      let z_ref = orbit[p.ref_iter];
+      let reference = orbit[p.ref_iter];
+      let z_ref = reference.z;
       let z = z_ref + p.dz;
       let size2 = dot(z, z);
       if (!(size2 <= BAILOUT)) {
@@ -16513,26 +16559,34 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
         room = 0u;
       }
       let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-38)) + 0.5;
-      // A block ends at the point after those it contains, which must exist too
-      var skip = find_skip(p.ref_iter, room, log2_dz, params.orbit_end - 1u);
+      var length = 0u;
+      var block: SkipBlock;
+      if (p.ref_iter > 0u && reference.anchor_length > 0u && reference.anchor_length <= room) {
+        block = anchor_blocks[reference.anchor_block];
+        if (log2_dz < block.log2_radius) { length = reference.anchor_length; }
+      }
+      if (length == 0u) {
+        // A block ends at the point after those it contains, which must exist too
+        let skip = find_skip(p.ref_iter, room, log2_dz, params.orbit_end - 1u);
+        length = skip.length;
+        block = skip_blocks[skip.block];
+      }
       if (tracking != NOT_TRACKING) {
-        let block = skip_blocks[skip.block];
         // float32 cannot hold larger derivatives
-        if (max(block.a_exponent, block.a2_exponent) > 100.0) { skip.length = 0u; }
-        if (skip.length > 0u) {
+        if (max(block.a_exponent, block.a2_exponent) > 100.0) { length = 0u; }
+        if (length > 0u) {
           attraction = skip_attraction(attraction, block);
         } else {
           attraction = advance_attraction(attraction, z, params.exponent, 1.0);
         }
       }
-      if (skip.length > 0u) {
-        let block = skip_blocks[skip.block];
+      if (length > 0u) {
         p.dz = ldexp(complex_multiply(block.a, p.dz), vec2<i32>(i32(block.a_exponent))) +
           ldexp(complex_multiply(block.b, dc), vec2<i32>(i32(block.b_exponent)));
       } else {
         p.dz = step_difference(p.dz, z, from_ref) + dc;
+        length = 1u;
       }
-      let length = max(skip.length, 1u);
       p.iter += length;
       p.ref_iter += length;
     }
@@ -16842,8 +16896,9 @@ class ExploreRenderer {
       start: create(32, UNIFORM | COPY_DST),
       listSize: create(16, UNIFORM | COPY_DST),
       scene: create(112, UNIFORM | COPY_DST),
-      orbit: create(points * 8, STORAGE | COPY_DST),
+      orbit: create(points * 16, STORAGE | COPY_DST),
       skipBlocks: create(points / 4 * SkipTable.FIELDS * 4, STORAGE | COPY_DST),
+      anchorBlocks: create(Math.ceil(points / 9) * SkipTable.FIELDS * 4, STORAGE | COPY_DST),
       progress: create(8, STORAGE | COPY_DST | COPY_SRC),
       progressRead: create(8, MAP_READ | COPY_DST),
       counts: create(ExploreRenderer.COLOR_COUNT * 4, STORAGE | COPY_DST | COPY_SRC),
@@ -17085,34 +17140,48 @@ class ExploreRenderer {
     const needed = radius + Math.min(distance, 3 * radius);
     if (!this.skipTable || needed > this.skipTable.dcMax || needed < this.skipTable.dcMax / 16) {
       this.skipTable = new SkipTable(this.exponent, 2 * needed);
+      this.anchorTable = new AnchorTable(this.exponent, 2 * needed);
       this.uploadedBlocks = 0;
+      this.uploadedAnchors = 0;
     }
   }
 
   extendReference(iterations) {
-    const { orbit, skipTable, device } = this;
+    const { orbit, skipTable, anchorTable, device, buffers } = this;
     orbit.extend(Math.min(iterations, ExploreRenderer.MAX_ITERATIONS),
       performance.now() + this.batchSizer.targetMs);
     const end = orbit.refIterations;
     while (skipTable.points < end) {
       const z = orbit.getRefOrbit(skipTable.points + 1);
-      skipTable.addPoint(orbit.getRefReal(z), orbit.getRefImag(z));
+      const re = orbit.getRefReal(z), im = orbit.getRefImag(z);
+      skipTable.addPoint(re, im);
+      anchorTable.addPoint(re, im);
     }
     if (this.uploadedPoints <= end) {
-      const points = new Float32Array((end + 1 - this.uploadedPoints) * 2);
-      for (let i = this.uploadedPoints, at = 0; i <= end; i++) {
+      const points = new Float32Array((end + 1 - this.uploadedPoints) * 4);
+      for (let i = this.uploadedPoints, at = 0; i <= end; i++, at += 4) {
         const z = orbit.getRefOrbit(i);
-        points[at++] = orbit.getRefReal(z);
-        points[at++] = orbit.getRefImag(z);
+        points[at] = orbit.getRefReal(z);
+        points[at + 1] = orbit.getRefImag(z);
       }
-      device.queue.writeBuffer(this.buffers.orbit, this.uploadedPoints * 8, points);
+      device.queue.writeBuffer(buffers.orbit, this.uploadedPoints * 16, points);
       this.uploadedPoints = end + 1;
     }
-    if (this.uploadedBlocks < skipTable.blocks) {
-      const start = this.uploadedBlocks * SkipTable.FIELDS;
-      const length = skipTable.blocks * SkipTable.FIELDS - start;
-      device.queue.writeBuffer(this.buffers.skipBlocks, start * 4, skipTable.data, start, length);
-      this.uploadedBlocks = skipTable.blocks;
+    this.uploadBlocks(skipTable, buffers.skipBlocks, this.uploadedBlocks);
+    this.uploadedBlocks = skipTable.blocks;
+    this.uploadBlocks(anchorTable, buffers.anchorBlocks, this.uploadedAnchors);
+    for (; this.uploadedAnchors < anchorTable.blocks; this.uploadedAnchors++) {
+      const block = this.uploadedAnchors;
+      device.queue.writeBuffer(buffers.orbit, anchorTable.starts[block] * 16 + 8,
+        new Uint32Array([block, anchorTable.lengths[block]]));
+    }
+  }
+
+  // Blocks before the first one are on the GPU already
+  uploadBlocks(table, buffer, first) {
+    const start = first * SkipTable.FIELDS, length = table.blocks * SkipTable.FIELDS - start;
+    if (length > 0) {
+      this.device.queue.writeBuffer(buffer, start * 4, table.data, start, length);
     }
   }
 
@@ -17166,7 +17235,8 @@ class ExploreRenderer {
     encoder.clearBuffer(buffers.progress);
     const groups = Math.ceil(work.listed / 64);
     this.dispatch(encoder, this.computePipeline, [buffers.params, buffers.pixels, work.buffer,
-      buffers.progress, buffers.orbit, buffers.skipBlocks, buffers.list],
+      buffers.progress, buffers.orbit, buffers.skipBlocks, buffers.list,
+      buffers.anchorBlocks],
       Math.min(groups, EXPLORE_GROUPS_PER_ROW), Math.ceil(groups / EXPLORE_GROUPS_PER_ROW));
     encoder.copyBufferToBuffer(buffers.progress, 0, buffers.progressRead, 0, 8);
     const startTime = performance.now(), orbitEnd = orbit.refIterations;

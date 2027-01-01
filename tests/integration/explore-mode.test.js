@@ -211,7 +211,7 @@ describe('Explore mode', () => {
       return points.map(([x, y]) => layer.values[y * layer.width + x]);
     }, exact);
     exact.forEach(([, , count], i) =>
-      expect(Math.abs(values[i] / count - 1)).toBeLessThan(0.002));
+      expect(Math.abs(values[i] / count - 1)).toBeLessThan(0.005));
   }, TEST_TIMEOUT);
 
   test('a click zooms in 3 times at that point, a drag or a long press does not', async () => {

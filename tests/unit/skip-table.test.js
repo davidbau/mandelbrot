@@ -7,7 +7,9 @@ const path = require('path');
 
 const source = fs.readFileSync(path.join(__dirname, '../../index.html'), 'utf8');
 const [classCode] = source.match(/^class SkipTable \{[\s\S]*?^\}/m);
-const SkipTable = new Function(`${classCode}; return SkipTable;`)();
+const [anchorCode] = source.match(/^class AnchorTable [\s\S]*?^\}/m);
+const { SkipTable, AnchorTable } = new Function(
+  `${classCode}; ${anchorCode}; return { SkipTable, AnchorTable };`)();
 
 const power = ([r, i], n) => {
   let p = [1, 0];
@@ -118,5 +120,32 @@ describe('SkipTable', () => {
     const block = blocksOf(table).find(b => b.length === 128);
     expect(Math.hypot(...block.a) / 3.8 ** 128).toBeCloseTo(1, 5);
     expect(block.radius).toBeGreaterThan(0);
+  });
+});
+
+test('AnchorTable: blocks reach from one point near 0 to the next, and agree with iteration', () => {
+  // In a tiny copy of the set, where the orbit comes near 0 every 238 iterations
+  const points = referenceOrbit([-0.5535239138955289, 0.5527672900484531], 2, 2400);
+  const dcMax = 1e-20;
+  const table = new AnchorTable(2, dcMax);
+  for (const [re, im] of points.slice(1)) table.addPoint(re, im);
+  expect(table.blocks).toBeGreaterThan(5);
+  expect(table.starts.length).toBe(table.blocks);
+
+  const dc = [dcMax * 0.6, -dcMax * 0.7];
+  table.starts.forEach((start, block) => {
+    const length = table.lengths[block];
+    expect(Math.hypot(...points[start + length])).toBeLessThan(AnchorTable.NEAR_ZERO);
+    if (block > 0) expect(length).toBe(237);
+    const [ar, ai, br, bi, ae, be, logR] =
+      table.data.slice(block * SkipTable.FIELDS, (block + 1) * SkipTable.FIELDS);
+    const first = [2 ** logR * 0.7, 2 ** logR * 0.7];
+    let dz = first;
+    for (let i = start; i < start + length; i++) dz = exactStep(points[i], dz, dc, 2);
+    const skipped = [
+      (ar * first[0] - ai * first[1]) * 2 ** ae + (br * dc[0] - bi * dc[1]) * 2 ** be,
+      (ar * first[1] + ai * first[0]) * 2 ** ae + (br * dc[1] + bi * dc[0]) * 2 ** be];
+    const error = Math.hypot(skipped[0] - dz[0], skipped[1] - dz[1]);
+    expect(error / Math.hypot(...dz)).toBeLessThan(length * 2 ** -23);
   });
 });

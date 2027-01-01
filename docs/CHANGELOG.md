@@ -183,7 +183,7 @@ causes were guesses, made when reusing results of a coarser view and when detect
   visible region changes. Press Alt-Enter (Cmd-Enter on a Mac) or click the full-screen icon. It starts at the
   most zoomed-in view. When you leave, the grid shows a path of views to where you ended.
 - **Zoom-out movie.** In explore mode, **M** zooms out smoothly to the whole set, and back.
-- **Deep places with long orbits.** Explore mode shows a coarse picture within seconds where the screen stayed black, and skips more iterations.
+- **Deep places with long orbits.** Explore mode shows a coarse picture within seconds where the screen stayed black, and needs far fewer steps in tiny copies of the set.
 - **Faster explore mode in grainy places.** The GPU computes only a list of the pixels that are left, instead of waiting for slow pixels all over the picture.
 - **Long paths of large views.** They are computed a few at a time, the most zoomed-in first,
   because each can need 900 MB on the GPU. That memory is released as soon as a view is done.
