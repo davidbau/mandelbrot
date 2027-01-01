@@ -1138,6 +1138,57 @@ function getCommitHistory() {
 }
 
 
+// Most of a graph is the same as in the version before, so store only what changed.
+// Every different node and edge is one row in a table. A snapshot lists its rows, where
+// [start, length] stands for a run of the list before. Lines are counted from the previous
+// node, so that an inserted line changes only one row. callgraph.html decodes this.
+function encodeTimeline(timeline) {
+  function table() {
+    const indexes = new Map(), rows = [];
+    return { rows, index(row) {
+      const key = JSON.stringify(row);
+      if (!indexes.has(key)) indexes.set(key, rows.push(row) - 1);
+      return indexes.get(key);
+    } };
+  }
+  const names = table(), nodeTypes = table(), edgeTypes = table();
+  const nodeRows = table(), edgeRows = table();
+
+  function changes(list, before) {
+    const places = new Map(before.map((row, i) => [row, i]));
+    const parts = [];
+    for (let i = 0; i < list.length;) {
+      const start = places.get(list[i]);
+      let length = 1;
+      while (start !== undefined && i + length < list.length &&
+        list[i + length] === before[start + length]) length++;
+      parts.push(start === undefined ? list[i] : [start, length]);
+      i += length;
+    }
+    return parts;
+  }
+
+  let nodesBefore = [], edgesBefore = [];
+  const snapshots = timeline.map(({ nodes, edges, nodeCount, edgeCount, ...info }) => {
+    let lineBefore = 0;
+    const nodeList = nodes.map(({ id, type, script, line, endLine }) => {
+      const gap = line - lineBefore;
+      lineBefore = line;
+      return nodeRows.index(
+        [names.index(id), nodeTypes.index(type), script, gap, endLine - line]);
+    });
+    const edgeList = edges.map(({ source, target, type }) => edgeRows.index(
+      [names.index(source), names.index(target), edgeTypes.index(type)]));
+    const snapshot = { ...info,
+      nodes: changes(nodeList, nodesBefore), edges: changes(edgeList, edgesBefore) };
+    nodesBefore = nodeList;
+    edgesBefore = edgeList;
+    return snapshot;
+  });
+  return { names: names.rows, nodeTypes: nodeTypes.rows, edgeTypes: edgeTypes.rows,
+    nodeRows: nodeRows.rows, edgeRows: edgeRows.rows, snapshots };
+}
+
 async function main() {
   console.log('Extracting call graph history...');
 
@@ -1214,51 +1265,9 @@ async function main() {
   const htmlDest = path.join(coverageDir, 'callgraph.html');
   fs.copyFileSync(htmlSource, htmlDest);
 
-  // Split timeline into chunks targeting ~25MB per file (to stay well under 50MB GitHub limit)
-  const TARGET_CHUNK_SIZE = 25 * 1024 * 1024; // 25MB target
-  const chunks = [];
-  let currentChunk = [];
-  let currentSize = 0;
-
-  for (const snapshot of timeline) {
-    const snapshotJson = JSON.stringify(snapshot);
-    const snapshotSize = snapshotJson.length;
-
-    // Start a new chunk if this one would exceed target size
-    if (currentSize + snapshotSize > TARGET_CHUNK_SIZE && currentChunk.length > 0) {
-      chunks.push(currentChunk);
-      currentChunk = [];
-      currentSize = 0;
-    }
-
-    currentChunk.push(snapshot);
-    currentSize += snapshotSize;
-  }
-
-  // Don't forget the last chunk
-  if (currentChunk.length > 0) {
-    chunks.push(currentChunk);
-  }
-
-  // Write each chunk as a separate JSONP file
-  const chunkFiles = [];
-  for (let i = 0; i < chunks.length; i++) {
-    const filename = `callgraph-data-${i}.js`;
-    const outputPath = path.join(coverageDir, filename);
-    const jsonp = `loadCallgraphChunk(${i}, ${JSON.stringify(chunks[i])});`;
-    fs.writeFileSync(outputPath, jsonp);
-    const sizeMB = (Buffer.byteLength(jsonp) / (1024 * 1024)).toFixed(2);
-    console.log(`Written ${filename}: ${chunks[i].length} snapshots, ${sizeMB}MB`);
-    chunkFiles.push(filename);
-  }
-
-  // Write manifest file that tells the HTML how many chunks to load
-  const manifest = { chunkCount: chunks.length, files: chunkFiles };
-  const manifestPath = path.join(coverageDir, 'callgraph-manifest.js');
-  const manifestJsonp = `loadCallgraphManifest(${JSON.stringify(manifest)});`;
-  fs.writeFileSync(manifestPath, manifestJsonp);
-
-  console.log(`\nTotal: ${chunks.length} chunk files`);
+  const data = `loadCallgraphData(${JSON.stringify(encodeTimeline(timeline))});`;
+  fs.writeFileSync(path.join(coverageDir, 'callgraph-data.js'), data);
+  console.log(`Written callgraph-data.js: ${(data.length / 1e6).toFixed(2)} MB`);
   console.log(`Timeline: ${timeline.length} snapshots`);
   console.log(`Final graph: ${timeline[timeline.length - 1]?.nodeCount} nodes, ${timeline[timeline.length - 1]?.edgeCount} edges`);
 }
