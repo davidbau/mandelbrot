@@ -4938,8 +4938,8 @@ class ExploreColors {
 class ExploreTour {
   static PREPARE_MS = 30000;  // Compute frames for at most this long before it starts
   static SAMPLE = 10;         // Frames that show how long the others will take
-  static FASTEST = 0.4;       // Doublings per second
-  static SLOWEST = 0.15;
+  static FASTEST = 0.25;      // Doublings per second. Slow, to have time to look around
+  static SLOWEST = 0.1;
   static EASE_MS = 600;       // Time in which the speed adapts
 
   // start and end are positions of the camera. region is what to return to.
@@ -16671,7 +16671,7 @@ class ExploreRenderer {
   static LEAST_WORK_MOVING = 16;  // ...and while the user moves the camera
   static TOUR_STRIDE = 1.5;   // Of the frames of a tour
   static FADE = 0.2;          // Part of the height of a frame that fades into the next
-  static FRAME_MS = 4000;     // Longest time to compute one...
+  static FRAME_MS = 6000;     // Longest time to compute one...
   static EMPTY_FRAME_MS = 10000;  // ...while hardly any of its pixels are known
 
   static async create(canvas, exponent, send) {
