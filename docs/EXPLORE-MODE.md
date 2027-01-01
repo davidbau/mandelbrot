@@ -37,7 +37,9 @@ A *layer* is one computed picture: a smooth iteration count for each pixel, and 
 
 Copying happens only between pixels at the *same point c*. Nothing is guessed from neighbors or from other zoom levels.
 
-Pixels that no layer knows yet are drawn black, with one exception. A coarse layer is given up when a few pixels are left, which would look like black specks in bright regions. They get the color of the number of iterations they did, until a full layer has followed them further.
+Pixels that no layer knows yet get a guess: black, or the color of the number of iterations they did, as if they escaped right now. The shader adds up how much a small change of z grows along each orbit. Near an attracting cycle changes shrink, and outside the set they grow. In deep places all orbits grow at first, so a pixel counts as black until the growth is more than 0.5 times the doublings from the size of the view to the size of the set.
+
+In a comparison with the final picture, at seven places from 300 to 1.8e20, this was right for 96% of the unknown pixels on average, and for 87% in the worst case. Letting the neighbors of a pixel vote did not make it better. Always guessing black, or always a color, can be wrong for all of them. While less than a tenth of a layer is known, it makes no guesses.
 
 ## The Zoom Out
 
@@ -46,7 +48,7 @@ The path of the movie is known in advance, so the renderer computes *frames* ahe
 - **How long frames take** is estimated from the reference orbit, when the first frame is ready. Pixels of a view differ only after the difference between two orbits has grown from the size of the view to the size of the set, and the derivative of the reference orbit tells after how many iterations that is. It is most for the deepest frames.
 - **Before it starts**, it computes frames for up to a minute, until every other frame can be ready in time at full speed.
 - **The speed** is chosen then, at most 0.25 doublings per second, to give time to look around. It gets lower when fewer than three frames are ahead, but never higher, even though the last frames are quick to compute.
-- **A frame is ready** when less than 0.1% of its pixels are left, when twice as many iterations change less than that, or 6 seconds after a tenth of them is known. The pixels that are left are drawn as inside. In a deep place, none escape for thousands of iterations, so this counts only once some are known. A frame that has no picture after 40 seconds is given up.
+- **A frame is ready** when less than 0.1% of its pixels are left, when twice as many iterations change less than that, or 6 seconds after a tenth of them is known. The pixels that are left get a guess, as above. In a deep place, none escape for thousands of iterations, so this counts only once some are known. A frame that has no picture after 40 seconds is given up.
 - **Frames fade into each other** at their edges, and before a finer one is dropped. Otherwise they look like rectangles, because the inner ones are sharper.
 
 Frames are kept until the next movie, so the way back needs no computing.

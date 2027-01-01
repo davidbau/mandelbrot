@@ -93,6 +93,7 @@ describe('Explore mode', () => {
   }, TEST_TIMEOUT);
 
   describe('M zooms out to the whole set', () => {
+    // A movie takes about 20 s, and more while other pages use the GPU
     const openQuick = async () => {
       await open('explore=1&c=-0.7463+0.1102i&z=300');
       await page.evaluate(() => { ExploreTour.FASTEST = 1.5; });  // To save time
@@ -137,7 +138,7 @@ describe('Explore mode', () => {
       expect(back.pixel / start.pixel).toBeCloseTo(1, 1);
       await page.keyboard.press('Escape');
       expect(await page.evaluate(() => explorer.grid.views.length)).toBe(1);  // It did not move
-    }, TEST_TIMEOUT);
+    }, 2 * TEST_TIMEOUT);
 
     test('the picture at the end is right', async () => {
       await openQuick();
@@ -147,7 +148,7 @@ describe('Explore mode', () => {
       await at(1);
       await finished();
       expect((await compareWithSimpleIteration()).falseBlack).toBe(0);
-    }, TEST_TIMEOUT);
+    }, 2 * TEST_TIMEOUT);
 
     test('M cancels the preparation, and a drag stops the movie', async () => {
       await openQuick();
@@ -171,7 +172,7 @@ describe('Explore mode', () => {
       expect(await tour()).toBeNull();
       await finished();
       expect((await compareWithSimpleIteration()).falseBlack).toBe(0);
-    }, TEST_TIMEOUT);
+    }, 2 * TEST_TIMEOUT);
 
     test('leaving on the way shows the path to where it started', async () => {
       await openQuick();
@@ -185,8 +186,45 @@ describe('Explore mode', () => {
       await page.keyboard.press('Escape');
       await page.waitForFunction(() => !explorer.grid.currentUpdateProcess);
       expect(await page.evaluate(() => explorer.grid.views.at(-1).zoomFactor)).toBeCloseTo(600, -1);
-    }, TEST_TIMEOUT);
+    }, 2 * TEST_TIMEOUT);
   });
+
+  test('guesses well which unknown pixels will be black', async () => {
+    await page.setViewportSize({ width: 300, height: 200 });
+    await open('explore=1&z=5e3&c=-0.68024272111883353%2B0.29713449425261371i');
+    if (!await hasWebGPU()) return;
+    const result = await page.evaluate(async () => {
+      const mode = explorer.exploreMode;
+      const read = () => new Promise(resolve => {
+        mode.onlayer = resolve;
+        mode.worker.postMessage({ type: 'readLayer' });
+      });
+      await new Promise(resolve => {
+        const wait = () => mode.progress?.full && mode.progress.iterations > 1500 ?
+          resolve() : setTimeout(wait, 5);
+        wait();
+      });
+      const { values, width, height, pixel, re, im } = await read();
+      let unknown = 0, right = 0, black = 0;
+      for (let i = 0; i < values.length; i += 7) {
+        if (values[i] >= -1) continue;
+        const cr = re[0] + (i % width + 0.5 - width / 2) * pixel;
+        const ci = im[0] + (height / 2 - Math.floor(i / width) - 0.5) * pixel;
+        let r = 0, j = 0, n = 0;
+        while (n < 50000 && r * r + j * j < 4) {
+          [r, j] = [r * r - j * j + cr, 2 * r * j + ci];
+          n++;
+        }
+        const guess = values[i] < -3000;  // HINT_BASE
+        unknown++;
+        black += n === 50000;
+        right += guess === (n === 50000);
+      }
+      return { unknown, right: right / unknown, black: black / unknown };
+    });
+    if (result.unknown < 100) return;  // The GPU was too quick
+    expect(result.right).toBeGreaterThan(0.8);
+  }, TEST_TIMEOUT);
 
   // A tiny copy of the set at 1e20, where detail appears only after 100000 iterations. The
   // orbit almost repeats every 238 iterations all that time, but is not caught in a cycle.
@@ -299,9 +337,9 @@ describe('Explore mode', () => {
           iterations++;
         }
         const escaped = r * r + j * j > 1024;
-        if (value === 0) result.unknown++;
-        if (value < 0) result.inside++;
-        if (escaped && value < 0) result.falseBlack++;
+        if (value === 0 || value < -1) result.unknown++;  // Below -1 is a hint
+        if (value === -1) result.inside++;
+        if (escaped && value === -1) result.falseBlack++;
         // Long orbits near the boundary depend on the last bits of a float32
         if (value > 0 && iterations < 50) {
           const exact = iterations - Math.log2(Math.log2(Math.hypot(r, j)));

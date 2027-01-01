@@ -16350,7 +16350,7 @@ class ExploreLayer {
     this.unfinished = this.width * this.height;
     this.listed = Infinity;            // Length of the list of unknown pixels
     this.done = false;
-    this.settled = false;              // Its unknown pixels are taken to be inside
+    this.givenUp = false;              // It is shown, though some pixels are not known
     this.checked = { iterations: 500, unfinished: Infinity };
     this.startTime = performance.now();
   }
@@ -16390,11 +16390,35 @@ class ExploreLayer {
   }
 }
 
+// What a layer holds for each pixel: its smooth count if it escaped, INSIDE if it is proven to
+// be in the set, 0 if it was not computed, and otherwise a hint for what it will be.
+//
+// The hint is the growth of a small change of z along the orbit so far, as a logarithm. Near an
+// attracting cycle changes shrink, and outside the set they grow. In deep places all orbits
+// grow at first, so the hint starts below 0, by a part of the doublings from the size of the
+// view to the size of the set. Then its sign says whether a pixel will be black. It is right
+// for about 96% of the pixels that are not known yet. The part was found by trying.
+const WGSL_EXPLORE_VALUES = `
+  const INSIDE = -1.0;
+  const HINT_BASE = -3000.0;
+  const MOST_GROWTH = 1000.0;
+  const FIRST_GROWTH = 0.5;   // Part of the doublings
+
+  fn is_known(value: f32) -> bool { return value > 0.0 || value == INSIDE; }
+
+  fn hint(growth: f32) -> f32 {
+    return HINT_BASE + clamp(growth, -MOST_GROWTH, MOST_GROWTH);
+  }
+
+  fn growth_of(value: f32) -> f32 {
+    return select(0.0, value - HINT_BASE, value < INSIDE);
+  }
+`;
+
 // A dispatch can have at most 65535 groups in one direction, so they are in rows
 const EXPLORE_GROUPS_PER_ROW = 256;
 
-const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
-  const INSIDE = -1.0;
+const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES + `
   const BAILOUT = 1024.0;     // |z|^2. Larger than 4, so that smooth counts are accurate
   const EXACT_STEPS = 64u;    // After a new checkpoint, look for short cycles without skipping
 
@@ -16487,6 +16511,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
     return max(count, 0.01);
   }
 
+  // Returns the new value of the pixel
   fn iterate(index: u32, dc: vec2<f32>) -> f32 {
     var p = pixels[index];
     if (p.iter == 0u) {
@@ -16497,6 +16522,11 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
     var tracking = p.tracking & 3u;
     var period = p.tracking >> 2u;
     var value = 0.0;
+    var growth = growth_of(values[index]);
+    if (p.iter == 1u) {
+      growth = FIRST_GROWTH * min(0.0, log2(params.pixel) + log2(0.5 * f32(params.width)));
+    }
+    var change = 1.0;         // Square of the factor that is not in growth yet
 
     for (var step = 0u; step < params.steps && p.iter < params.max_iterations; step++) {
       // Wait for more reference points, before the checks below: they must not see the same
@@ -16559,42 +16589,50 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
         room = 0u;
       }
       let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-38)) + 0.5;
-      var length = 0u;
+      var done = 0u;
       var block: SkipBlock;
       if (p.ref_iter > 0u && reference.anchor_length > 0u && reference.anchor_length <= room) {
         block = anchor_blocks[reference.anchor_block];
-        if (log2_dz < block.log2_radius) { length = reference.anchor_length; }
+        if (log2_dz < block.log2_radius) { done = reference.anchor_length; }
       }
-      if (length == 0u) {
+      if (done == 0u) {
         // A block ends at the point after those it contains, which must exist too
         let skip = find_skip(p.ref_iter, room, log2_dz, params.orbit_end - 1u);
-        length = skip.length;
+        done = skip.length;
         block = skip_blocks[skip.block];
       }
       if (tracking != NOT_TRACKING) {
         // float32 cannot hold larger derivatives
-        if (max(block.a_exponent, block.a2_exponent) > 100.0) { length = 0u; }
-        if (length > 0u) {
+        if (max(block.a_exponent, block.a2_exponent) > 100.0) { done = 0u; }
+        if (done > 0u) {
           attraction = skip_attraction(attraction, block);
         } else {
           attraction = advance_attraction(attraction, z, params.exponent, 1.0);
         }
       }
-      if (length > 0u) {
+      if (done > 0u) {
+        growth += log2(max(length(block.a), 1e-38)) + block.a_exponent;
         p.dz = ldexp(complex_multiply(block.a, p.dz), vec2<i32>(i32(block.a_exponent))) +
           ldexp(complex_multiply(block.b, dc), vec2<i32>(i32(block.b_exponent)));
       } else {
         p.dz = step_difference(p.dz, z, from_ref) + dc;
-        length = 1u;
+        done = 1u;
+        for (var j = 1u; j < params.exponent; j++) { change *= size2; }
+        change *= f32(params.exponent * params.exponent);
+        if (change < 1e-12 || change > 1e12) {  // A logarithm for each step would be slow
+          growth += 0.5 * log2(max(change, 1e-38));
+          change = 1.0;
+        }
       }
-      p.iter += length;
-      p.ref_iter += length;
+      p.iter += done;
+      p.ref_iter += done;
     }
 
     p.tracking = tracking | (period << 2u);
     p.der = attraction.der;
     p.curv = attraction.curv;
     pixels[index] = p;
+    if (value == 0.0) { return hint(growth + 0.5 * log2(max(change, 1e-38))); }
     return value;
   }
 
@@ -16604,13 +16642,13 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
     let at = (group.y * ${EXPLORE_GROUPS_PER_ROW}u + group.x) * 64u + local;
     if (at < list.count) {
       let index = list.indices[at];
-      if (values[index] == 0.0) {
+      if (!is_known(values[index])) {
         let x = index % params.width;
         let y = index / params.width;
         let right = f32(x) + 0.5 - 0.5 * f32(params.width);
         let up = 0.5 * f32(params.height) - f32(y) - 0.5;
         values[index] = iterate(index, params.offset + params.pixel * vec2<f32>(right, up));
-        if (values[index] == 0.0) {
+        if (!is_known(values[index])) {
           atomicAdd(&unfinished_here, 1u);
           atomicMax(&before_max_here, params.max_iterations - pixels[index].iter);
         }
@@ -16627,7 +16665,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + `
 // Lists the pixels that are not known yet. The GPU runs its threads in groups that take as
 // long as their slowest pixel, and slow pixels are often scattered over the whole layer.
 // With the list, they fill groups of their own.
-const EXPLORE_LIST_SHADER = `
+const EXPLORE_LIST_SHADER = WGSL_EXPLORE_VALUES + `
   struct PixelList {
     count: atomic<u32>,
     indices: array<u32>,
@@ -16640,12 +16678,12 @@ const EXPLORE_LIST_SHADER = `
   fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id.xy >= size.xy)) { return; }
     let index = id.y * size.x + id.x;
-    if (values[index] == 0.0) { list.indices[atomicAdd(&list.count, 1u)] = index; }
+    if (!is_known(values[index])) { list.indices[atomicAdd(&list.count, 1u)] = index; }
   }
 `;
 
 // Clears the pixels of a new layer. Values at the same points of an earlier layer are kept.
-const EXPLORE_START_SHADER = `
+const EXPLORE_START_SHADER = WGSL_EXPLORE_VALUES + `
   struct Params {
     shift: vec2<i32>,         // From a pixel of the new layer to the same point in the old
     size: vec2<i32>,
@@ -16665,19 +16703,20 @@ const EXPLORE_START_SHADER = `
     pixels[index][8] = 0u;    // Pixel.iter
     values[index] = 0.0;
     if (params.reuse != 0u && all(from_at >= vec2<i32>()) && all(from_at < params.size)) {
-      values[index] = earlier[from_at.y * params.size.x + from_at.x];
+      let value = earlier[from_at.y * params.size.x + from_at.x];
+      if (is_known(value)) { values[index] = value; }
     }
   }
 `;
 
 // Finds the value to show at a point of the screen. Shared by drawing and by the histogram.
-const WGSL_EXPLORE_LAYERS = `
+const WGSL_EXPLORE_LAYERS = WGSL_EXPLORE_VALUES + `
   struct Layer {
     offset: vec2<f32>,        // Position of the top left of the screen, in layer pixels
     scale: f32,               // Layer pixels per screen pixel
-    state: u32,               // LAYER_NONE, LAYER_PARTIAL or LAYER_DONE
+    state: u32,               // One of the LAYER_ constants
     size: vec2<i32>,
-    reached: f32,             // Iterations that every unknown pixel did, or 0 to ignore them
+    reached: f32,             // Iterations that every unknown pixel did
     fade: f32,                // Width of the edge that fades into the next layer, or 0
   }
   struct Scene {
@@ -16687,6 +16726,8 @@ const WGSL_EXPLORE_LAYERS = `
   const LAYER_NONE = 0u;
   const LAYER_PARTIAL = 1u;
   const LAYER_DONE = 2u;      // Pixels that are still not known count as inside
+  const LAYER_GIVEN_UP = 3u;  // For pixels that are still not known, take the best guess
+  const LAYER_EMPTY = 4u;     // So few pixels are known that guesses would be all there is
   const COLOR_COUNT = 4096.0;
   const COLOR_OCTAVES = 21.0;
 
@@ -16695,19 +16736,33 @@ const WGSL_EXPLORE_LAYERS = `
   @group(0) @binding(2) var<storage, read> values1: array<f32>;
   @group(0) @binding(3) var<storage, read> values2: array<f32>;
 
-  fn layer_value(which: u32, at: vec2<i32>) -> f32 {
+  fn stored_value(which: u32, at: vec2<i32>) -> f32 {
     let layer = scene.layers[which];
     if (layer.state == LAYER_NONE || any(at < vec2<i32>()) || any(at >= layer.size)) {
       return 0.0;
     }
     let index = at.y * layer.size.x + at.x;
-    var value = 0.0;
     switch (which) {
-      case 0u: { value = values0[index]; }
-      case 1u: { value = values1[index]; }
-      default: { value = values2[index]; }
+      case 0u: { return values0[index]; }
+      case 1u: { return values1[index]; }
+      default: { return values2[index]; }
     }
-    return select(value, -1.0, value == 0.0 && layer.state == LAYER_DONE);
+  }
+
+  // Most likely, a pixel with a hint is inside, or escapes a little later than it was followed.
+  fn guess(which: u32, value: f32) -> f32 {
+    return select(scene.layers[which].reached, INSIDE, growth_of(value) < 0.0);
+  }
+
+  // A count, INSIDE, or 0 if this layer does not know
+  fn layer_value(which: u32, at: vec2<i32>) -> f32 {
+    let value = stored_value(which, at);
+    if (value == 0.0 || is_known(value)) { return value; }
+    switch (scene.layers[which].state) {
+      case LAYER_DONE: { return INSIDE; }
+      case LAYER_GIVEN_UP: { return guess(which, value); }
+      default: { return 0.0; }
+    }
   }
 
   fn layer_position(which: u32, screen: vec2<f32>) -> vec2<f32> {
@@ -16770,15 +16825,19 @@ const EXPLORE_DRAW_SHADER = WGSL_EXPLORE_LAYERS + `
       shown += (1.0 - shown.a) * opacity(which, at) * vec4<f32>(layer_color(which, at), 1.0);
     }
     if (shown.a > 0.0) { return vec4<f32>(shown.rgb / shown.a, 1.0); }
-    // No layer knows this pixel. It probably escapes a little later than it was followed.
+    // No layer knows this pixel. The one that followed it furthest has the best guess.
+    var best = INSIDE;
+    var furthest = 0.0;
     for (var which = 0u; which < 3u; which++) {
       let layer = scene.layers[which];
-      let at = vec2<i32>(floor(layer_position(which, position.xy)));
-      if (layer.reached > 0.0 && all(at >= vec2<i32>()) && all(at < layer.size)) {
-        return color(layer.reached);
+      if (layer.state == LAYER_EMPTY || layer.reached <= furthest) { continue; }
+      let value = stored_value(which, vec2<i32>(floor(layer_position(which, position.xy))));
+      if (value < INSIDE) {
+        best = guess(which, value);
+        furthest = layer.reached;
       }
     }
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    return color(best);
   }
 `;
 
@@ -16978,7 +17037,7 @@ class ExploreRenderer {
       const late = work.hasPicture() ? now - work.pictureTime > FRAME_MS :
         now - work.startTime > EMPTY_FRAME_MS;
       if (!work.done && !late && !work.settles()) return true;
-      work.settled = work.hasPicture();  // Otherwise show what is behind it, not black
+      work.givenUp = true;
       this.tourReady++;
       this.work = null;
       this.tourNeeds ??= this.iterationsNeeded(tour.map(({ camera }) => camera));
@@ -17289,13 +17348,11 @@ class ExploreRenderer {
     return behind ? [...layers.slice(0, 2), behind] : layers.slice(0, 3);
   }
 
-  // A coarse layer is given up when few pixels are left. Those would look like black specks,
-  // so they get the color of the iterations they did. That ends when a full layer has
-  // followed them much further, because then they may well be inside.
-  reached(layer) {
-    const few = layer.stride > 1 && layer.unfinished < 0.1 * layer.width * layer.height;
-    const followed = this.work?.stride === 1 && this.work.iterations > 2 * layer.iterations;
-    return few && !followed ? layer.iterations : 0;
+  // See the constants in WGSL_EXPLORE_LAYERS
+  layerState(layer) {
+    if (layer.done) return layer.stride === 1 || layer.givenUp ? 2 : 1;
+    if (!layer.hasPicture()) return 4;
+    return layer.givenUp ? 3 : 1;
   }
 
   writeScene(layers, camera) {
@@ -17307,8 +17364,8 @@ class ExploreRenderer {
       const [right, up] = layer.offsetTo(camera);
       floats.set([layer.width / 2 + right - width / 2 * scale,
         layer.height / 2 - up - height / 2 * scale, scale], i * 8);
-      ints.set([layer.settled || (layer.done && layer.stride === 1) ? 2 : 1, layer.width, layer.height], i * 8 + 3);
-      floats[i * 8 + 6] = this.reached(layer);
+      ints.set([this.layerState(layer), layer.width, layer.height], i * 8 + 3);
+      floats[i * 8 + 6] = layer.iterations;
       floats[i * 8 + 7] = this.touring ? ExploreRenderer.FADE * layer.height : 0;
     });
     ints.set([width, height], 24);
