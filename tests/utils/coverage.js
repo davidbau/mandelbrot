@@ -1,392 +1,262 @@
 /**
- * Coverage collection utilities for Puppeteer integration tests
- * Uses V8 coverage and converts to Istanbul format via monocart-coverage-reports
- * for accurate line number mapping (avoiding v8-to-istanbul issues).
- * Supports both main thread and Web Worker coverage.
+ * Measures which parts of the scripts in index.html the tests run.
+ *
+ * V8 counts how often each range of a script runs. The counts come from three places:
+ * - the page, through Playwright
+ * - its workers, through the DevTools protocol, because Playwright does not count there
+ * - unit tests, because Node writes its counts to the directory NODE_V8_COVERAGE
+ *
+ * The code of a worker or a unit test can consist of several scripts of index.html.
+ * splitIntoScripts() takes it apart, so that all counts of a script can be added up.
  */
 
-const CoverageReport = require('monocart-coverage-reports');
 const fs = require('fs');
 const path = require('path');
+const acorn = require('acorn');
+const walk = require('acorn-walk');
 
-const COVERAGE_DIR = path.join(__dirname, '../../.nyc_output');
-const RAW_COVERAGE_FILE = path.join(COVERAGE_DIR, 'raw-coverage.json');
-const WORKER_COVERAGE_FILE = path.join(COVERAGE_DIR, 'worker-coverage.json');
-
-// Track active worker CDP sessions for coverage
-const workerSessions = new Map();
-// Track test names for pages
-const pageTestNames = new Map();
-
-/**
- * Start collecting coverage on a page and its workers
- */
-async function startCoverage(page, testName = 'unknown') {
-  pageTestNames.set(page, testName);
-
-  // Start main thread coverage
-  await page.coverage.startJSCoverage({
-    resetOnNavigation: false,
-    includeRawScriptCoverage: true,
-    reportAnonymousScripts: true
-  });
-
-  // Handle workers created on this page
-  page.on('workercreated', async (worker) => {
-    try {
-      await startWorkerCoverage(worker);
-    } catch (e) {
-      // Worker may have terminated before we could attach
-    }
-  });
-
-  page.on('workerdestroyed', async (worker) => {
-    try {
-      await stopWorkerCoverage(worker);
-    } catch (e) {
-      // Worker already gone
-    }
-  });
-}
-
-/**
- * Start coverage collection on a worker
- */
-async function startWorkerCoverage(worker) {
-  const client = await worker.client;
-
-  // Enable profiler and start precise coverage
-  await client.send('Profiler.enable');
-  await client.send('Profiler.startPreciseCoverage', {
-    callCount: true,
-    detailed: true
-  });
-
-  workerSessions.set(worker, client);
-}
-
-/**
- * Stop coverage collection on a worker and save data
- */
-async function stopWorkerCoverage(worker) {
-  const client = workerSessions.get(worker);
-  if (!client) return;
-
-  try {
-    const { result } = await client.send('Profiler.takePreciseCoverage');
-    await client.send('Profiler.stopPreciseCoverage');
-    await client.send('Profiler.disable');
-
-    // Save worker coverage
-    if (result && result.length > 0) {
-      saveWorkerCoverage(result, worker.url());
-    }
-  } catch (e) {
-    // Worker may have terminated
-  } finally {
-    workerSessions.delete(worker);
-  }
-}
-
-/**
- * Save worker coverage data to file
- */
-function saveWorkerCoverage(coverageResult, workerUrl) {
-  if (!fs.existsSync(COVERAGE_DIR)) {
-    fs.mkdirSync(COVERAGE_DIR, { recursive: true });
-  }
-
-  let allWorkerCoverage = [];
-  if (fs.existsSync(WORKER_COVERAGE_FILE)) {
-    try {
-      allWorkerCoverage = JSON.parse(fs.readFileSync(WORKER_COVERAGE_FILE, 'utf8'));
-    } catch (e) {
-      allWorkerCoverage = [];
-    }
-  }
-
-  // Add source URL info for later processing
-  for (const script of coverageResult) {
-    script.workerUrl = workerUrl;
-  }
-
-  allWorkerCoverage.push(...coverageResult);
-  fs.writeFileSync(WORKER_COVERAGE_FILE, JSON.stringify(allWorkerCoverage));
-}
-
-/**
- * Stop coverage collection and append data to file
- */
-async function stopCoverage(page) {
-  // Stop coverage on any remaining workers
-  for (const [worker] of workerSessions) {
-    try {
-      await stopWorkerCoverage(worker);
-    } catch (e) {
-      // Worker may be gone
-    }
-  }
-
-  const coverage = await page.coverage.stopJSCoverage();
-  const testName = pageTestNames.get(page) || 'unknown';
-  pageTestNames.delete(page);
-
-  // Create output directory
-  if (!fs.existsSync(COVERAGE_DIR)) {
-    fs.mkdirSync(COVERAGE_DIR, { recursive: true });
-  }
-
-  // Load existing data or start fresh
-  let allCoverage = [];
-  if (fs.existsSync(RAW_COVERAGE_FILE)) {
-    try {
-      allCoverage = JSON.parse(fs.readFileSync(RAW_COVERAGE_FILE, 'utf8'));
-    } catch (e) {
-      allCoverage = [];
-    }
-  }
-
-  // Append new coverage with test name
-  allCoverage.push({
-    testName,
-    coverage
-  });
-  
-  fs.writeFileSync(RAW_COVERAGE_FILE, JSON.stringify(allCoverage));
-}
-
-/**
- * Clear any existing raw coverage data (call at start of test run)
- */
-function clearCoverage() {
-  if (fs.existsSync(RAW_COVERAGE_FILE)) {
-    fs.unlinkSync(RAW_COVERAGE_FILE);
-  }
-  if (fs.existsSync(WORKER_COVERAGE_FILE)) {
-    fs.unlinkSync(WORKER_COVERAGE_FILE);
-  }
-  workerSessions.clear();
-  pageTestNames.clear();
-}
-
-// Directory to store extracted scripts for coverage reporting
-const SCRIPTS_DIR = path.join(COVERAGE_DIR, 'scripts');
+const OUTPUT = path.join(__dirname, '../../.nyc_output');
+const PAGES_DIR = path.join(OUTPUT, 'pages');   // One file per page of an integration test
+const UNIT_DIR = path.join(OUTPUT, 'unit');     // One file per Node process
 const HTML_PATH = path.join(__dirname, '../../index.html');
+const REPORTED = ['mainCode', 'mathCode', 'workerCode', 'exploreWorkerCode', 'workerStart',
+  'i18nCode', 'mp4Muxer', 'startApp'];
 
-// Scripts to track for main thread coverage
-// Note: workerCode is excluded (type="text/webworker", only used in worker blob)
-// mathCode is included because it's used in both main thread AND worker blob
-const MAIN_THREAD_SCRIPTS = ['mainCode', 'mathCode', 'i18nCode', 'mp4Muxer', 'startApp', 'analytics'];
+const isCoverageEnabled = () => process.env.COLLECT_COVERAGE === '1';
 
-/**
- * Parse index.html to find script block line numbers dynamically.
- * Returns a map of line number -> script name.
- */
-function getScriptLineNumbers() {
-  const html = fs.readFileSync(HTML_PATH, 'utf8');
-  const lines = html.split('\n');
-  const scriptLines = {};
+// ---------------------------------------------------------------------------
+// Workers
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    // Match <script id="scriptName"> but exclude type="text/webworker"
-    const match = line.match(/<script\s+id="([^"]+)"(?:\s+[^>]*)?>/)
-    if (match) {
-      const scriptId = match[1];
-      // Skip workerCode (it's type="text/webworker", only used in worker blob)
-      if (scriptId === 'workerCode') continue;
-      // Only track scripts we care about
-      if (MAIN_THREAD_SCRIPTS.includes(scriptId)) {
-        scriptLines[i + 1] = scriptId;  // 1-based line number
-      }
-    }
+/** Counts in all workers of a page, from when they start. */
+class WorkerCoverage {
+  static async start(page) {
+    const coverage = new WorkerCoverage();
+    const session = coverage.session = await page.context().newCDPSession(page);
+    session.on('Target.attachedToTarget', ({ sessionId, targetInfo }) => {
+      if (targetInfo.type === 'worker') coverage.attach(sessionId);
+    });
+    session.on('Target.detachedFromTarget', ({ sessionId }) => coverage.detach(sessionId));
+    session.on('Target.receivedMessageFromTarget', ({ message }) => coverage.receive(message));
+    await session.send('Target.setAutoAttach',
+      { autoAttach: true, waitForDebuggerOnStart: true, flatten: false });
+    return coverage;
   }
 
-  return scriptLines;
-}
-
-// Cache the script line numbers (parsed once per process)
-let cachedScriptNames = null;
-
-/**
- * Get a descriptive name for a script based on its line number
- */
-function getScriptName(lineNum) {
-  // Parse script line numbers from HTML on first call
-  if (cachedScriptNames === null) {
-    cachedScriptNames = getScriptLineNumbers();
+  constructor() {
+    this.workers = new Set();   // Session ids
+    this.replies = new Map();   // Message id -> { sessionId, resolve, reject }
+    this.lastId = 0;
   }
 
-  // Find the closest matching line number
-  const lines = Object.keys(cachedScriptNames).map(Number).sort((a, b) => a - b);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (lineNum >= lines[i]) {
-      return cachedScriptNames[lines[i]];
-    }
-  }
-  return 'unknown';
-}
-
-/**
- * Convert raw V8 coverage to Istanbul format for reporting using monocart.
- * Call this once at the end of all tests.
- */
-async function writeCoverageReport() {
-  if (!fs.existsSync(RAW_COVERAGE_FILE)) {
-    console.log('No coverage data collected');
-    return;
-  }
-
-  const rawData = JSON.parse(fs.readFileSync(RAW_COVERAGE_FILE, 'utf8'));
-  if (rawData.length === 0) {
-    console.log('No coverage data collected');
-    return;
-  }
-  
-  // Flatten coverage for standard reporting (ignore test names for now)
-  // Check if data is already in new format (with testName) or old format (direct array)
-  // New format: [{ testName, coverage: [] }, ...]
-  // Old format: [{ url, ... }, ...]
-  let flatCoverage = [];
-  if (rawData[0] && rawData[0].coverage) {
-    flatCoverage = rawData.flatMap(item => item.coverage);
-  } else {
-    flatCoverage = rawData;
-  }
-
-  // Prepare V8 coverage data for monocart
-  const v8CoverageList = [];
-
-  // Create scripts directory
-  if (!fs.existsSync(SCRIPTS_DIR)) {
-    fs.mkdirSync(SCRIPTS_DIR, { recursive: true });
-  }
-
-  // Process main thread scripts from index.html
-  for (const entry of flatCoverage) {
-    // Only collect coverage for index.html (main thread scripts)
-    if (!entry.url.includes('index.html')) continue;
-
-    // Skip entries without valid coverage data
-    if (!entry.rawScriptCoverage || !entry.rawScriptCoverage.functions) continue;
-
+  async attach(sessionId) {
+    this.workers.add(sessionId);
     try {
-      // Extract file path from URL and strip query params
-      let filePath = entry.url.replace('file://', '');
-      const queryIndex = filePath.indexOf('?');
-      if (queryIndex !== -1) {
-        filePath = filePath.substring(0, queryIndex);
-      }
-
-      // For HTML files, find where the script content starts
-      const fileContent = fs.readFileSync(filePath, 'utf8');
-      const scriptStart = fileContent.indexOf(entry.text);
-      if (scriptStart < 0) continue;
-
-      const lineNum = fileContent.substring(0, scriptStart).split('\n').length;
-      const scriptName = getScriptName(lineNum);
-      const scriptPath = path.join(SCRIPTS_DIR, `${scriptName}.js`);
-
-      // Write the script content
-      fs.writeFileSync(scriptPath, entry.text);
-
-      // Add to V8 coverage list for monocart
-      v8CoverageList.push({
-        url: scriptPath,
-        scriptId: entry.rawScriptCoverage.scriptId,
-        source: entry.text,
-        functions: entry.rawScriptCoverage.functions
-      });
-    } catch (err) {
-      console.warn(`Warning: Could not process coverage for ${entry.url}:`, err.message);
+      await this.send(sessionId, 'Profiler.enable');
+      await this.send(sessionId, 'Profiler.startPreciseCoverage',
+        { callCount: true, detailed: true });
+      await this.send(sessionId, 'Runtime.runIfWaitingForDebugger');
+    } catch (e) {
+      this.detach(sessionId);   // The worker ended already
     }
   }
 
-  // Process worker coverage if available
-  if (fs.existsSync(WORKER_COVERAGE_FILE)) {
-    const workerCoverageData = JSON.parse(fs.readFileSync(WORKER_COVERAGE_FILE, 'utf8'));
-    console.log(`Processing ${workerCoverageData.length} worker coverage entries`);
-
-    // Use extract-scripts to get/regenerate workerBlob.js
-    const { getWorkerBlobSource } = require('./extract-scripts');
-    const combinedSource = getWorkerBlobSource();
-    const workerBlobPath = path.join(SCRIPTS_DIR, 'workerBlob.js');
-
-    if (combinedSource) {
-      // Process each worker coverage entry
-      for (const entry of workerCoverageData) {
-        if (!entry.functions || entry.functions.length === 0) continue;
-
-        // Add to V8 coverage list for monocart
-        v8CoverageList.push({
-          url: workerBlobPath,
-          scriptId: entry.scriptId,
-          source: combinedSource,
-          functions: entry.functions
-        });
-      }
-    } else {
-      console.log('Worker coverage skipped: extracted scripts not found');
+  detach(sessionId) {
+    this.workers.delete(sessionId);
+    for (const [id, reply] of this.replies) {
+      if (reply.sessionId !== sessionId) continue;
+      this.replies.delete(id);
+      reply.reject(new Error('The worker ended'));
     }
-
-    fs.unlinkSync(WORKER_COVERAGE_FILE);
   }
 
-  // Use monocart to convert V8 coverage to Istanbul format
-  // Use a separate temp directory so monocart doesn't clean up our scripts
-  const monocartDir = path.join(COVERAGE_DIR, '.monocart-temp');
-  const mcr = CoverageReport({
-    name: 'Integration Coverage',
-    outputDir: monocartDir,
-    reports: ['json'],  // Generate Istanbul JSON
-    cleanCache: true,
-    logging: 'error'  // Suppress info logging
+  send(sessionId, method, params = {}) {
+    const id = ++this.lastId;
+    return new Promise((resolve, reject) => {
+      this.replies.set(id, { sessionId, resolve, reject });
+      this.session.send('Target.sendMessageToTarget',
+        { sessionId, message: JSON.stringify({ id, method, params }) }).catch(reject);
+    });
+  }
+
+  receive(message) {
+    const { id, result, error } = JSON.parse(message);
+    const reply = this.replies.get(id);
+    if (!reply) return;         // An event
+    this.replies.delete(id);
+    if (error) reply.reject(new Error(error.message)); else reply.resolve(result);
+  }
+
+  /** Returns [{ source, functions }]. Workers that ended earlier are not in it. */
+  async stop() {
+    const scripts = [];
+    for (const sessionId of [...this.workers]) {
+      try {
+        const { result } = await this.send(sessionId, 'Profiler.takePreciseCoverage');
+        await this.send(sessionId, 'Debugger.enable');
+        for (const { scriptId, functions } of result) {
+          const { scriptSource } =
+            await this.send(sessionId, 'Debugger.getScriptSource', { scriptId });
+          scripts.push({ source: scriptSource, functions });
+        }
+      } catch (e) {
+        if (this.workers.has(sessionId)) throw e;
+      }
+    }
+    return scripts;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+
+const workerCoverage = new Map();   // page -> WorkerCoverage
+
+async function startCoverage(page) {
+  await page.coverage.startJSCoverage({ resetOnNavigation: false });
+  workerCoverage.set(page, await WorkerCoverage.start(page));
+}
+
+/** Call this before the workers of the page are terminated. */
+async function stopCoverage(page) {
+  if (!workerCoverage.has(page)) return;  // A page that the test opened in its own way
+  const workers = await workerCoverage.get(page).stop();
+  workerCoverage.delete(page);
+  const scripts = [...await page.coverage.stopJSCoverage(), ...workers]
+    .filter(({ source }) => source)   // Playwright gives no source if it is empty
+    .flatMap(({ source, functions }) => splitIntoScripts(source, functions))
+    .map(({ id, functions }) => ({ id, functions }));
+  fs.mkdirSync(PAGES_DIR, { recursive: true });
+  const name = `${process.pid}-${fs.readdirSync(PAGES_DIR).length}.json`;
+  fs.writeFileSync(path.join(PAGES_DIR, name), JSON.stringify(scripts));
+}
+
+// ---------------------------------------------------------------------------
+// Scripts
+
+let scripts = null;
+
+/** Returns Map of id -> { source, functions: the range of every function in it }. */
+function readScripts() {
+  if (scripts) return scripts;
+  const html = fs.readFileSync(HTML_PATH, 'utf8');
+  scripts = new Map();
+  for (const [, id, source] of html.matchAll(/^<script id="(\w+)"[^>]*>([\s\S]*?)<\/script>/gm)) {
+    if (REPORTED.includes(id)) scripts.set(id, { source, functions: findFunctions(source) });
+  }
+  const missing = REPORTED.filter(id => !scripts.has(id));
+  if (missing.length > 0) throw new Error(`Not found in index.html: ${missing}`);
+  return scripts;
+}
+
+/** Returns [[start, end]], with the same positions that V8 uses. */
+function findFunctions(source) {
+  const functions = [];
+  const add = ({ start, end }) => functions.push([start, end]);
+  walk.ancestor(acorn.parse(source, { ecmaVersion: 'latest' }), {
+    Function(node, _, ancestors) {
+      const parent = ancestors.at(-2);
+      const isMethod = parent.value === node &&
+        (parent.type === 'MethodDefinition' || parent.method || parent.kind === 'get' ||
+         parent.kind === 'set');
+      add(isMethod ? { start: methodStart(source, parent), end: node.end } : node);
+    }
   });
+  return functions;
+}
 
-  // Add all V8 coverage data
-  await mcr.add(v8CoverageList);
-
-  // Generate report (creates coverage-final.json)
-  await mcr.generate();
-
-  // Read the generated Istanbul coverage and rewrite with clean keys
-  const istanbulPath = path.join(monocartDir, 'coverage-final.json');
-  if (fs.existsSync(istanbulPath)) {
-    const istanbulData = JSON.parse(fs.readFileSync(istanbulPath, 'utf8'));
-    const cleanedData = {};
-
-    for (const [filePath, coverage] of Object.entries(istanbulData)) {
-      // Use just the filename as key for clean reports
-      const fileName = path.basename(filePath);
-      cleanedData[fileName] = coverage;
-    }
-
-    // Write to coverage.json (the file that run-coverage.js expects)
-    fs.writeFileSync(
-      path.join(COVERAGE_DIR, 'coverage.json'),
-      JSON.stringify(cleanedData, null, 2)
-    );
-
-    // Clean up monocart's temp directory
-    fs.rmSync(monocartDir, { recursive: true, force: true });
-  }
-
-  // if (fs.existsSync(RAW_COVERAGE_FILE)) {
-  //   fs.unlinkSync(RAW_COVERAGE_FILE);
-  // }
+/** For V8, a method starts at its name, or before that at async, get, set or *. */
+function methodStart(source, method) {
+  return method.static ? method.start + /^static\s+/.exec(source.slice(method.start))[0].length :
+    method.start;
 }
 
 /**
- * Check if coverage collection is enabled
+ * Finds the scripts of index.html in code, and returns [{ id, source, functions }] with
+ * positions in each script.
  */
-function isCoverageEnabled() {
-  return process.env.COLLECT_COVERAGE === '1';
+function splitIntoScripts(code, functions) {
+  const parts = [];
+  for (const [id, script] of readScripts()) {
+    const start = code.indexOf(script.source);
+    if (start < 0) continue;
+    const end = start + script.source.length;
+    const inside = functions
+      .filter(({ ranges: [r] }) => r.startOffset >= start && r.endOffset <= end)
+      .map(f => ({ ...f, ranges: f.ranges.map(r => ({
+        ...r, startOffset: r.startOffset - start, endOffset: r.endOffset - start })) }));
+    parts.push({ id, source: script.source, functions: addMissing(inside, script) });
+  }
+  return parts;
+}
+
+/**
+ * V8 leaves out functions that never ran if it began to count after the script itself ran,
+ * as it does in workers. Adds them with a count of 0, and the script with a count of 1.
+ */
+function addMissing(functions, { source, functions: all }) {
+  const range = (startOffset, endOffset, count) => ({
+    functionName: '', isBlockCoverage: true, ranges: [{ startOffset, endOffset, count }]
+  });
+  const has = (start, end) => known.has(`${start}-${end}`);
+  const known = new Set(functions.map(({ ranges: [r] }) => `${r.startOffset}-${r.endOffset}`));
+  return [
+    ...has(0, source.length) ? [] : [range(0, source.length, 1)],
+    ...functions,
+    ...all.filter(([start, end]) => !has(start, end)).map(([start, end]) => range(start, end, 0))
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Report
+
+function clearCoverage() {
+  fs.rmSync(PAGES_DIR, { recursive: true, force: true });
+  fs.rmSync(UNIT_DIR, { recursive: true, force: true });
+}
+
+/** The counts of unit tests. Jest puts the code of a file in a function. */
+function readUnitCoverage() {
+  if (!fs.existsSync(UNIT_DIR)) return [];
+  const JEST_END = '\n}});';
+  return fs.readdirSync(UNIT_DIR).flatMap(name => {
+    const { result } = JSON.parse(fs.readFileSync(path.join(UNIT_DIR, name), 'utf8'));
+    return result.filter(({ url }) => url.includes('/.nyc_output/scripts/'))
+      .flatMap(({ url, functions }) => {
+        const code = fs.readFileSync(new URL(url), 'utf8');
+        const jestStart = functions[0].ranges[0].endOffset - JEST_END.length - code.length;
+        return splitIntoScripts(' '.repeat(jestStart) + code, functions);
+      });
+  });
+}
+
+function readPageCoverage() {
+  if (!fs.existsSync(PAGES_DIR)) return [];
+  return fs.readdirSync(PAGES_DIR).flatMap(name =>
+    JSON.parse(fs.readFileSync(path.join(PAGES_DIR, name), 'utf8'))
+      .map(part => ({ ...part, source: readScripts().get(part.id).source })));
+}
+
+/** Writes an HTML report to directory, and keeps the other files that are there. */
+async function writeCoverageReport(directory) {
+  const CoverageReport = require('monocart-coverage-reports');
+  const report = new CoverageReport({
+    outputDir: directory,
+    clean: false,
+    reports: ['html', 'text'],
+    logging: 'error'
+  });
+  for (const { id, source, functions } of [...readUnitCoverage(), ...readPageCoverage()]) {
+    await report.add([{ url: `${id}.js`, source, functions }]);
+  }
+  await report.generate();
 }
 
 module.exports = {
+  UNIT_DIR,
+  isCoverageEnabled,
   startCoverage,
   stopCoverage,
   clearCoverage,
-  writeCoverageReport,
-  isCoverageEnabled
+  splitIntoScripts,
+  writeCoverageReport
 };

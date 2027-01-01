@@ -16,10 +16,10 @@ npm install
 
 This installs development dependencies, including:
 - `jest`: The test framework.
-- `puppeteer`: For headless browser-based integration tests.
+- `playwright`: For headless browser-based integration tests.
 - `esbuild`: Bundles the `mp4-muxer` library.
 - `mp4-muxer`: The video encoding library.
-- `nyc` & `v8-to-istanbul`: For code coverage reporting.
+- `monocart-coverage-reports` & `acorn`: For code coverage reporting.
 
 ## The Build Process
 
@@ -68,11 +68,14 @@ The benchmark results inform the `effort` values used by the scheduler for load 
 
 ## Code Coverage
 
-Run `npm run test:coverage` to generate a coverage report. This command runs the integration test suite while using Puppeteer's V8 coverage tools to track which code paths are exercised.
+Run `npm run test:coverage` to run all tests and see which parts of the scripts in `index.html` they use. It takes longer than the tests alone, because the browser tests run one at a time.
 
-The report is written to the `coverage/` directory. Open `coverage/index.html` in a browser to see an interactive report showing covered and uncovered lines for each script section within `index.html`.
+The report is written to `coverage/`. Open `coverage/index.html` in a browser to see covered and uncovered lines for each script. The current one is at https://mandelbrot.page/coverage/.
 
-**Note on Worker Coverage:** Worker code is executed in a context (a `blob:` URL) that is separate from the main page. Because of this, standard coverage tools cannot fully track its execution. The coverage report for worker code may only reflect the main thread's initial parsing of the script, not the actual computation performed within the worker.
+The counts come from V8: from the page, from its workers and from unit tests (see `tests/utils/coverage.js`). Some code that runs is not counted:
+- Workers that end before the page closes, such as the one of explore mode when a test leaves it
+- Unit tests that evaluate a piece of `index.html` on its own. Only those that use `loadScript()` or `loadWorkerBlob()` count
+- Shaders, which run on the GPU. They are strings for V8
 
 ## Call Graph Visualization
 

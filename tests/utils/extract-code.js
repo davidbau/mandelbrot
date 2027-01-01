@@ -3,8 +3,7 @@
  * This allows tests to remain synchronized with the main codebase.
  *
  * Note: For coverage collection, use extract-scripts.js instead,
- * which works with V8 coverage (c8) for proper merging with
- * integration test coverage.
+ * which V8 can count (see coverage.js).
  */
 
 const fs = require('fs');

@@ -1103,11 +1103,11 @@ function getCommitHistory() {
   // Get the oldest commit hash from main branch to check if we need original branch
   const oldestMainHash = mainCommits[mainCommits.length - 1]?.hash;
 
-  // Try to get commits from "original" branch that aren't in main
+  // Try to get commits from the "original" branch on GitHub that aren't in main
   let originalCommits = [];
   try {
     const originalLog = execSync(
-      'git log original --format="%H|%ad|%s" --date=short -- index.html',
+      'git log origin/original --format="%H|%ad|%s" --date=short -- index.html',
       { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 }
     );
 
@@ -1121,7 +1121,7 @@ function getCommitHistory() {
     originalCommits = allOriginalCommits.filter(c => !mainHashes.has(c.hash.slice(0, 7)));
   } catch (e) {
     // Original branch doesn't exist or is inaccessible
-    console.log('Note: "original" branch not found, using only main branch history');
+    console.log('Note: "origin/original" branch not found, using only main branch history');
   }
 
   // Combine: original commits first (reversed to oldest-first), then main commits (reversed)

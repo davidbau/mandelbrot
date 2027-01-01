@@ -1,7 +1,6 @@
 /**
  * Extract script blocks from index.html to separate .js files.
- * This enables V8-based coverage collection that's compatible with
- * both integration tests (Puppeteer) and unit tests (c8).
+ * V8 can then count what unit tests run in them (see coverage.js).
  */
 
 const fs = require('fs');
@@ -123,8 +122,7 @@ function extractExportNames(code) {
 /**
  * Load an extracted script and return all exports.
  * Auto-detects function and class names to export.
- * Appends module.exports to the base .js file so both unit tests (c8) and
- * integration tests (Puppeteer) use the exact same file, enabling coverage merge.
+ * Appends module.exports to the file.
  *
  * @param {string} scriptId - The script ID to load
  * @returns {Object} Object with all detected exports
@@ -138,10 +136,7 @@ function loadScript(scriptId) {
   // Auto-detect exports
   const exportNames = extractExportNames(code);
 
-  // Append module.exports to the base file (not a separate .module.js)
-  // This ensures both unit and integration tests use identical file content,
-  // allowing coverage data to be properly merged.
-  // The module.exports line is harmless in browser context.
+  // The browser ignores this line
   const exportLine = `\nif (typeof module !== 'undefined') module.exports = { ${exportNames.join(', ')} };`;
   if (!code.includes('module.exports')) {
     fs.writeFileSync(scriptPath, code + exportLine);
@@ -156,7 +151,7 @@ function loadScript(scriptId) {
 /**
  * Get the combined worker blob source (workerCode + mathCode) without loading.
  * Matches the exact format created by assembleWorkerCode() in index.html
- * when running under Puppeteer (no line padding, for coverage alignment).
+ * when navigator.webdriver is set (no line padding).
  *
  * @returns {string} The combined source code
  */
@@ -169,7 +164,7 @@ function getWorkerBlobSource() {
   const workerCode = fs.readFileSync(workerCodePath, 'utf-8');
   const mathCode = fs.readFileSync(mathCodePath, 'utf-8');
 
-  // Build worker blob matching browser's assembleWorkerCode() format under Puppeteer
+  // Build worker blob matching browser's assembleWorkerCode() format in tests
   // (no line padding - navigator.webdriver sets lastScriptLineNumber to 0)
   const combinedCode = '// Linefeeds to align line numbers with HTML.\n' +
                        '// <script id="workerCode">' +

@@ -8,7 +8,7 @@
 const { chromium } = require('playwright');
 const path = require('path');
 const os = require('os');
-const { startCoverage, stopCoverage, clearCoverage, isCoverageEnabled } = require('../utils/coverage');
+const { startCoverage, stopCoverage, isCoverageEnabled } = require('../utils/coverage');
 
 // Cloud provider mode detection
 const browserStackUtils = process.env.BROWSERSTACK === '1' ? require('./browserstack-utils') : null;
@@ -96,19 +96,13 @@ async function setupPage(browser, options = {}) {
   // Add waitForTimeout helper for compatibility
   page.waitForTimeout = (ms) => page.evaluate(ms => new Promise(r => setTimeout(r, ms)), ms);
 
-  // Start coverage collection if enabled
-  if (isCoverageEnabled()) {
-    let testName = 'unknown';
-    try {
-       // Only available inside test/it blocks or if running via Jest
-       testName = expect.getState().currentTestName || 'unknown';
-    } catch(e) {}
-    await startCoverage(page, testName);
-  }
+  if (isCoverageEnabled()) await startCoverage(page);
 
   // Store original close for cleanup
   const originalClose = page.close.bind(page);
   page.close = async function() {
+    if (isCoverageEnabled()) await stopCoverage(page);
+
     // Terminate workers before closing to prevent hanging
     try {
       await page.evaluate(() => {
@@ -117,10 +111,6 @@ async function setupPage(browser, options = {}) {
         }
       });
     } catch (e) { /* page may already be navigated away */ }
-
-    if (isCoverageEnabled()) {
-      await stopCoverage(page);
-    }
 
     // Close context (which closes the page)
     try {
@@ -277,6 +267,12 @@ async function closeBrowser(browser, timeout = 10000) {
     return lambdaTestUtils.closeLambdaTest(browser);
   }
 
+  if (isCoverageEnabled()) {
+    for (const page of browser.contexts().flatMap(context => context.pages())) {
+      await stopCoverage(page);
+    }
+  }
+
   try {
     // Close all contexts/pages first to terminate workers
     const contexts = browser.contexts();
@@ -322,8 +318,6 @@ module.exports = {
   navigateToUrl,
   getAppUrl,
   closeBrowser,
-  clearCoverage,
-  isCoverageEnabled,
   useCpuOnly,
   appendCpuDebugFlags,
   isBrowserStack,
