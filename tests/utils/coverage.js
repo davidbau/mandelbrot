@@ -33,7 +33,8 @@ class WorkerCoverage {
     const coverage = new WorkerCoverage();
     const session = coverage.session = await page.context().newCDPSession(page);
     session.on('Target.attachedToTarget', ({ sessionId, targetInfo }) => {
-      if (targetInfo.type === 'worker') coverage.attach(sessionId);
+      if (targetInfo.type !== 'worker') return;
+      coverage.workers.set(sessionId, coverage.startCounting(sessionId));
     });
     session.on('Target.detachedFromTarget', ({ sessionId }) => coverage.detach(sessionId));
     session.on('Target.receivedMessageFromTarget', ({ message }) => coverage.receive(message));
@@ -43,13 +44,12 @@ class WorkerCoverage {
   }
 
   constructor() {
-    this.workers = new Set();   // Session ids
+    this.workers = new Map();   // Session id -> promise that it counts
     this.replies = new Map();   // Message id -> { sessionId, resolve, reject }
     this.lastId = 0;
   }
 
-  async attach(sessionId) {
-    this.workers.add(sessionId);
+  async startCounting(sessionId) {
     try {
       await this.send(sessionId, 'Profiler.enable');
       await this.send(sessionId, 'Profiler.startPreciseCoverage',
@@ -89,8 +89,9 @@ class WorkerCoverage {
   /** Returns [{ source, functions }]. Workers that ended earlier are not in it. */
   async stop() {
     const scripts = [];
-    for (const sessionId of [...this.workers]) {
+    for (const [sessionId, counting] of [...this.workers]) {
       try {
+        await counting;           // A page can be closed right after it starts a worker
         const { result } = await this.send(sessionId, 'Profiler.takePreciseCoverage');
         await this.send(sessionId, 'Debugger.enable');
         for (const { scriptId, functions } of result) {
