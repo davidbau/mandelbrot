@@ -261,7 +261,7 @@ The key insight: even though `c` requires 30+ digits of precision, the *differen
 
 Perturbation theory has a flaw: when the reference orbit passes near zero, small errors in `δz` get amplified catastrophically, causing visual "glitches"—blobs of wrong color.
 
-The "Zhuoran method" (named after Zhuoran, who refined the technique from earlier work by Pauldelbrot, Imagina, and others) solves this with **rebasing**: when `z` gets close to zero, we reset `δz` to hold the absolute position and restart following the reference from iteration 0.
+The "Zhuoran method" (named after Zhuoran, who proposed it in 2021 and is the author of the Imagina explorer; Pauldelbrot had found a way to detect glitches in 2014) solves this with **rebasing**: when `z` gets close to zero, we reset `δz` to hold the absolute position and restart following the reference from iteration 0.
 
 A simple diagram of rebasing:
 ```
