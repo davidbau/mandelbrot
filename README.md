@@ -39,6 +39,7 @@ infinite number of iterations to render crisp fractals over time.
 
 ## Documentation
 
+- [Design](https://mandelbrot.page/design/) - Diagrams of the threads, GPU pipelines, data and mathematics
 - [Architecture](docs/ARCHITECTURE.md) - How the code is organized
 - [Algorithms](docs/ALGORITHMS.md) - Perturbation theory, cycle detection, double-double (DD) precision
 - [Math](docs/MATH.md) - Deep dive into the double-double (DD) arithmetic

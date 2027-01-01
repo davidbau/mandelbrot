@@ -5,12 +5,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 git fetch -q origin main
-git archive origin/main index.html coverage | ssh mandelbrot.page 'set -e
+git archive origin/main index.html coverage design | ssh mandelbrot.page 'set -e
   site=/srv/www/mandelbrot.page
   new=$(mktemp -d)
   tar -x -C "$new"
   cp "$site/index.html" ~/mandelbrot-previous.html
-  sudo -n cp -R "$new/index.html" "$new/coverage" "$site/"
+  sudo -n cp -R "$new/index.html" "$new/coverage" "$new/design" "$site/"
   rm -r "$new"'
 
 if curl -sf https://mandelbrot.page/ | cmp - <(git show origin/main:index.html); then

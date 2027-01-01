@@ -1,0 +1,510 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mandelbrot engine design</title>
+<meta name="description" content="Diagrams of how the Mandelbrot explorer works: threads, GPU pipelines, data and mathematics.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1a1a19);--ink:light-dark(#111,#f1f1ec);--lane:light-dark(#f1f1ee,#242423);--page:light-dark(#fff,#1a1a19);--cpu:light-dark(#d8d8d4,#4a4a47);--gpu:light-dark(#111,#f1f1ec);--gpuink:light-dark(#fff,#111);--hot:#ffe600;--soft:light-dark(#55554f,#b9b9b1)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+header,section{padding:clamp(28px,4vw,60px) max(4vw,16px)}header>*,section>*{max-width:1240px;margin-inline:auto}
+section:nth-of-type(even){background:var(--lane)}section:nth-of-type(even) svg{--lane:var(--bg)}
+h1{font-size:clamp(32px,4vw,46px);line-height:1.05;font-weight:500;margin:0 auto 14px}h2{font-size:clamp(25px,3vw,34px);line-height:1.1;font-weight:500;margin:0 auto 12px}h3{font-size:19px;font-weight:600;margin:0}
+.in{max-width:1240px}.in p,figcaption{max-width:70ch}p{margin:0 0 12px}
+nav{display:flex;gap:22px;padding:12px max(4vw,16px);background:var(--bg);border-block:1.5px solid var(--ink)}nav a{color:inherit;text-decoration:none;padding:8px 0;font-weight:500}nav a:hover{text-decoration:underline;text-underline-offset:5px}
+@media(min-width:900px){nav{position:sticky;top:0;z-index:2}}
+.scroll{overflow-x:auto}.scroll a{flex:none}figure{margin:22px auto 0}figcaption{font-size:15px;color:var(--soft);margin-top:12px}
+svg{display:block;width:100%;height:auto;font-family:inherit}
+.ln,.al,.sm{fill:var(--ink)}
+.ln{font-size:16px;font-weight:600}.bt{font-size:15px;font-weight:600}.bl{font-size:13.5px}.al{font-size:13px;font-weight:500}.sm{font-size:13px}
+.math{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:34px 40px;margin-top:34px}
+.fx{font-size:18px;font-weight:500;background:var(--cpu);padding:10px 14px;margin:10px 0 12px}.new{font-size:15px;color:var(--soft)}.math article p{max-width:60ch}
+.look{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:36px;align-items:center;margin-top:26px}.look canvas,#cards canvas{image-rendering:pixelated}.look label{display:block;font-weight:500}.look input{width:100%;height:44px;accent-color:var(--ink);margin:0}.look button{font:600 16px/1 inherit;font-family:inherit;min-height:44px;min-width:110px;background:#ffe600;color:#111;border:1.5px solid var(--ink);cursor:pointer}.big{font-size:20px}.big strong{font-size:44px;font-weight:500}
+#cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,270px),1fr));gap:36px 28px;margin-top:40px}#cards canvas{border:1.5px solid var(--ink);margin-bottom:10px}#cards article{border-top:1.5px solid var(--ink);padding-top:12px}.via{font-size:14px;margin:4px 0 12px}.via i{font-style:normal;font-weight:600;border:1.5px solid var(--ink);padding:0 7px;margin-right:6px}.via i+span,.via span{display:block;color:var(--soft);margin-top:4px}i.page{background:var(--page)}i.cpu{background:var(--cpu)}i.gpu{background:var(--gpu);color:var(--gpuink)}#cards .d{font-size:15px;line-height:1.45;margin:0}
+.bytes{display:flex;border:1.5px solid var(--ink);margin-bottom:10px;background:var(--page)}.bytes b{font-size:13px;font-weight:600;line-height:1.25;padding:6px 7px;border-left:1.5px solid var(--ink)}.bytes b:first-child{border:0}.bytes small{display:block;font-size:13px;font-weight:400}.bytes.two b{flex:1}.bytes.two+.bytes{margin-top:-11.5px}.num{font-size:14px;font-weight:600;overflow-wrap:anywhere}@media(max-width:700px){.look{grid-template-columns:minmax(0,1fr)}}
+.in a{color:inherit;font-weight:500;text-underline-offset:4px}canvas{display:block;width:100%;height:auto;background:#111}.pic{position:relative;margin-top:22px}.pic div{position:absolute;border:2px solid #ffe600}.pic span{position:absolute;left:0;bottom:100%;background:#ffe600;color:#111;font-size:13px;font-weight:600;padding:1px 7px;white-space:nowrap}.pic div.w span{bottom:auto;top:0}
+table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:start;vertical-align:top;padding:12px 18px 12px 0;border-top:1.5px solid var(--ink)}td:first-child{font-weight:600}
+.row{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr) 72px;gap:16px;align-items:center;padding:7px 0}.row b{height:24px}.row i{display:block;height:100%;background:var(--ink)}.row em{font-style:normal;font-weight:600;text-align:end}
+.cmps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:30px 40px;margin-top:26px}.cmp p{margin:0 0 6px;font-weight:500}.cmp div{display:flex;align-items:center;gap:10px;margin-bottom:5px}.cmp span{display:block;height:30px}.o{background:var(--cpu);padding:2px 10px}.n{background:#ffe600;flex:none}.cmp strong{font-size:22px;font-weight:600}
+@media(max-width:600px){.row{grid-template-columns:minmax(0,1fr) 64px}.row span{grid-column:1/-1}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-top:1.5px solid var(--ink)}.stack td{border:0;padding:3px 0}}
+</style></head><body>
+<header><h1>How the Mandelbrot explorer works now</h1><div class="in"><p>The CPU follows one point exactly, and the GPU follows millions of others by how little they differ from it. Everything else decides what to compute first, so that the screen always has something good to show. This describes the code as of December 31, 2026. “New” marks what was added that month.</p><p><a href="../">Open the explorer</a> &nbsp; <a href="https://github.com/davidbau/mandelbrot">Source code</a> &nbsp; <a href="../coverage/callgraph.html#play">Call graph</a> &nbsp; <a href="../coverage/">Test coverage</a></p></div>
+<figure><div class="scroll">
+<svg viewBox="0 0 1200 900" style="min-width:1000px" role="img" aria-label="Map of explore mode: input goes to the page, the camera goes to a worker, the worker feeds the GPU, and the GPU draws the screen and reports back">
+<rect x="0" y="0" width="1200" height="104" fill="var(--lane)"/>
+<text x="16" y="22" class="ln">You</text>
+<text x="272" y="22" class="sm"></text>
+<rect x="0" y="124" width="1200" height="170" fill="var(--lane)"/>
+<text x="16" y="146" class="ln">Page, main thread</text>
+<text x="272" y="146" class="sm">never waits for computing</text>
+<rect x="0" y="354" width="1200" height="170" fill="var(--lane)"/>
+<text x="16" y="376" class="ln">Explore worker, CPU</text>
+<text x="272" y="376" class="sm">float64 and quad-double</text>
+<rect x="0" y="584" width="1200" height="300" fill="var(--lane)"/>
+<text x="16" y="606" class="ln">GPU</text>
+<text x="272" y="606" class="sm">float32, one batch in flight</text>
+<rect x="20" y="34" width="452" height="52" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="56" fill="#111" class="bt">Hands</text>
+<text x="32" y="76" fill="#111" class="bl">drag, scroll, pinch, click, M for the movie, T for colors</text>
+<rect x="728" y="34" width="216" height="52" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="740" y="56" fill="#111" class="bt">Picture</text>
+<text x="740" y="76" fill="#111" class="bl">60 times per second</text>
+<rect x="964" y="34" width="216" height="52" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="976" y="56" fill="#111" class="bt">Corner panel</text>
+<text x="976" y="76" fill="#111" class="bl">iterations, finished</text>
+<rect x="20" y="164" width="216" height="108" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="198" fill="var(--ink)" class="bt">ExploreMode</text>
+<text x="32" y="216" fill="var(--ink)" class="bl">turns events into</text>
+<text x="32" y="234" fill="var(--ink)" class="bl">camera moves, ticks</text>
+<text x="32" y="250" fill="var(--ink)" class="bl">once per screen frame</text>
+<rect x="256" y="164" width="216" height="108" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="268" y="198" fill="var(--ink)" class="bt">ExploreCamera</text>
+<text x="268" y="216" fill="var(--ink)" class="bl">center in quad-double,</text>
+<text x="268" y="234" fill="var(--ink)" class="bl">speed, and where it</text>
+<text x="268" y="250" fill="var(--ink)" class="bl">will be in 100 ms</text>
+<rect x="492" y="164" width="216" height="108" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="504" y="198" fill="var(--ink)" class="bt">ExploreTour</text>
+<text x="504" y="216" fill="var(--ink)" class="bl">path and speed of the</text>
+<text x="504" y="234" fill="var(--ink)" class="bl">movie, at most 0.25</text>
+<text x="504" y="250" fill="var(--ink)" class="bl">doublings per second</text>
+<rect x="728" y="164" width="216" height="108" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="740" y="198" fill="var(--ink)" class="bt">ExploreColors</text>
+<text x="740" y="216" fill="var(--ink)" class="bl">histogram to 4096</text>
+<text x="740" y="234" fill="var(--ink)" class="bl">colors, eased over</text>
+<text x="740" y="250" fill="var(--ink)" class="bl">a quarter second</text>
+<rect x="964" y="164" width="216" height="108" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="976" y="206" fill="var(--ink)" class="bt">ExploreInfo</text>
+<text x="976" y="225" fill="var(--ink)" class="bl">center, link, how far</text>
+<text x="976" y="242" fill="var(--ink)" class="bl">the picture is</text>
+<rect x="20" y="394" width="216" height="108" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="428" fill="var(--ink)" class="bt">Choose work</text>
+<text x="32" y="446" fill="var(--ink)" class="bl">coarse layer, picture,</text>
+<text x="32" y="464" fill="var(--ink)" class="bl">margin, or the next</text>
+<text x="32" y="480" fill="var(--ink)" class="bl">movie frame</text>
+<rect x="256" y="394" width="216" height="108" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="268" y="428" fill="var(--ink)" class="bt">ExploreOrbit</text>
+<text x="268" y="446" fill="var(--ink)" class="bl">one reference orbit</text>
+<text x="268" y="464" fill="var(--ink)" class="bl">in quad-double,</text>
+<text x="268" y="480" fill="var(--ink)" class="bl">62 digits</text>
+<rect x="492" y="394" width="216" height="108" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="504" y="436" fill="var(--ink)" class="bt">Skip and anchor tables</text>
+<text x="504" y="455" fill="var(--ink)" class="bl">blocks of iterations</text>
+<text x="504" y="472" fill="var(--ink)" class="bl">as one linear step</text>
+<rect x="728" y="394" width="216" height="108" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="740" y="436" fill="var(--ink)" class="bt">Draw</text>
+<text x="740" y="455" fill="var(--ink)" class="bl">the 3 of 6 layers that</text>
+<text x="740" y="472" fill="var(--ink)" class="bl">suit the camera best</text>
+<rect x="964" y="394" width="216" height="108" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="976" y="428" fill="var(--ink)" class="bt">BatchSizer</text>
+<text x="976" y="446" fill="var(--ink)" class="bl">next batch from the</text>
+<text x="976" y="464" fill="var(--ink)" class="bl">measured time of</text>
+<text x="976" y="480" fill="var(--ink)" class="bl">the last one</text>
+<rect x="20" y="624" width="216" height="92" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="658" fill="var(--gpuink)" class="bt">Start</text>
+<text x="32" y="677" fill="var(--gpuink)" class="bl">clear, copy pixels at</text>
+<text x="32" y="694" fill="var(--gpuink)" class="bl">the same point c</text>
+<rect x="256" y="624" width="216" height="92" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="268" y="658" fill="var(--gpuink)" class="bt">List</text>
+<text x="268" y="677" fill="var(--gpuink)" class="bl">gather pixels that are</text>
+<text x="268" y="694" fill="var(--gpuink)" class="bl">not known yet</text>
+<rect x="492" y="624" width="216" height="92" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="504" y="658" fill="var(--gpuink)" class="bt">Compute</text>
+<text x="504" y="677" fill="var(--gpuink)" class="bl">some steps for each</text>
+<text x="504" y="694" fill="var(--gpuink)" class="bl">listed pixel</text>
+<rect x="728" y="624" width="216" height="92" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="740" y="658" fill="var(--gpuink)" class="bt">Histogram, draw</text>
+<text x="740" y="677" fill="var(--gpuink)" class="bl">count colors,</text>
+<text x="740" y="694" fill="var(--gpuink)" class="bl">blend layers</text>
+<rect x="964" y="624" width="216" height="92" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="976" y="658" fill="var(--gpuink)" class="bt">Progress</text>
+<text x="976" y="677" fill="var(--gpuink)" class="bl">unfinished, slowest,</text>
+<text x="976" y="694" fill="var(--gpuink)" class="bl">deepest</text>
+<rect x="20" y="788" width="688" height="76" fill="none" stroke="var(--ink)" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="32" y="814" fill="var(--ink)" class="bt">GPU memory</text>
+<text x="32" y="833" fill="var(--ink)" class="bl">6 layers of one float32 per pixel: a smooth count, inside, or a hint.</text>
+<text x="32" y="850" fill="var(--ink)" class="bl">Pixel state (48 bytes), reference orbit, skip blocks, list of unknown pixels</text>
+<polyline points="206,86 206,162" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="214" y="118" text-anchor="start" class="al">events</text>
+<polyline points="236,218 254,218" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="492,218 474,218" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="206,272 206,392" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="214" y="322" text-anchor="start" class="al">camera now and soon,</text>
+<text x="214" y="337" text-anchor="start" class="al">once per frame</text>
+<polyline points="236,448 254,448" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="472,448 490,448" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="796,392 796,274" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="790" y="338" text-anchor="end" class="al">counts</text>
+<polyline points="856,272 856,392" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="862" y="338" text-anchor="start" class="al">colors</text>
+<polyline points="1072,392 1072,274" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="1080" y="338" text-anchor="start" class="al">progress</text>
+<polyline points="1072,162 1072,88" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="206,502 206,622" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="214" y="556" text-anchor="start" class="al">new layer</text>
+<polyline points="364,502 364,548 570,548 570,622" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="372" y="543" text-anchor="start" class="al">orbit</text>
+<polyline points="600,502 600,622" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="608" y="568" text-anchor="start" class="al">blocks</text>
+<polyline points="836,502 836,622" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="830" y="568" text-anchor="end" class="al">where each layer is</text>
+<polyline points="1072,622 1072,504" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="1080" y="568" text-anchor="start" class="al">read back</text>
+<polyline points="128,716 128,786" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="136" y="746" text-anchor="start" class="al">writes</text>
+<polyline points="364,716 364,786" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="372" y="746" text-anchor="start" class="al">reads values,</text>
+<text x="372" y="761" text-anchor="start" class="al">writes list</text>
+<polyline points="600,716 600,786" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="608" y="746" text-anchor="start" class="al">reads and writes</text>
+<polyline points="708,826 836,826 836,718" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="844" y="770" text-anchor="start" class="al">reads</text>
+<polyline points="708,690 718,690 718,736 1072,736 1072,718" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="944,670 954,670 954,60 946,60" fill="none" stroke="var(--ink)" stroke-width="2.5" marker-end="url(#ar)"/></svg></div>
+<figcaption>Explore mode. The thick line is the only path to the screen: the GPU draws straight to the canvas, so pixels never pass through JavaScript. White boxes run on the page, grey ones in the worker, and black ones on the GPU.</figcaption></figure></header>
+<nav class="scroll" aria-label="Sections"><a href="#data">Data</a><a href="#loops">Loops</a><a href="#you">What you do</a><a href="#layers">Layers</a><a href="#pixel">One pixel</a><a href="#math">Mathematics</a><a href="#memory">Memory</a><a href="#grid">Click-to-zoom</a><a href="#results">Results</a></nav>
+<section id="data"><h2>What flows through it</h2><div class="in"><p>This is a small view, computed in your browser with the same rules, but in JavaScript. Move the slider to see each piece of data change as the iterations go on.</p></div>
+<div class="look"><div class="pic" style="margin:0"><canvas id="c-pic" role="img" aria-label="The picture so far"></canvas><div id="mark"></div></div><div><h3>The picture so far</h3><p>Everything that escapes within <strong id="v-t">…</strong> iterations has its color. Pixels that are not known yet show the best guess.</p><p class="big"><strong id="v-d">…</strong> finished</p><label for="v-s">Iterations so far</label><input id="v-s" type="range" min="0" max="25" value="13"><button id="v-p">Play</button></div></div><div id="cards"></div></section>
+<section id="loops"><h2>Drawing never waits for computing</h2><div class="in"><p>One loop runs with the screen, the other with the GPU. They meet only in the layers: batches fill them in, and frames show them.</p></div>
+<figure><div class="scroll">
+<svg viewBox="0 0 1200 290" style="min-width:900px" role="img" aria-label="Time line of display frames and GPU batches while moving and at rest">
+<text x="0" y="20" text-anchor="start" class="bt" fill="var(--ink)">Screen frames</text>
+<text x="0" y="90" text-anchor="start" class="bt" fill="var(--ink)">GPU batches</text>
+<text x="0" y="144" text-anchor="start" class="bt" fill="var(--ink)">Priority</text>
+<line x1="170" x2="170" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="212" x2="212" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="254" x2="254" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="296" x2="296" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="338" x2="338" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="380" x2="380" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="422" x2="422" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="464" x2="464" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="506" x2="506" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="548" x2="548" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="590" x2="590" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="632" x2="632" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="674" x2="674" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="716" x2="716" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="758" x2="758" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="800" x2="800" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="842" x2="842" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="884" x2="884" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="926" x2="926" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="968" x2="968" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="1010" x2="1010" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="1052" x2="1052" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="1094" x2="1094" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="1136" x2="1136" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<line x1="1178" x2="1178" y1="8" y2="34" stroke="var(--ink)" stroke-width="1.5"/>
+<rect x="170" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="212" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="254" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="296" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="338" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="380" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="422" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="464" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="506" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="548" y="70" width="20" height="30" fill="var(--gpu)"/>
+<rect x="590" y="70" width="76" height="30" fill="var(--gpu)"/>
+<rect x="674" y="70" width="76" height="30" fill="var(--gpu)"/>
+<rect x="758" y="70" width="76" height="30" fill="var(--gpu)"/>
+<rect x="842" y="70" width="76" height="30" fill="var(--gpu)"/>
+<rect x="926" y="70" width="248" height="30" fill="var(--gpu)"/>
+<line x1="170" x2="580" y1="122" y2="122" stroke="var(--ink)"/>
+<text x="170" y="144" text-anchor="start" class="bt" fill="var(--ink)">The camera moves</text>
+<text x="170" y="164" text-anchor="start" class="bl" fill="var(--ink)">8 ms batches</text>
+<text x="170" y="184" text-anchor="start" class="bl" fill="var(--ink)">coarse layers, aimed ahead</text>
+<line x1="590" x2="916" y1="122" y2="122" stroke="var(--ink)"/>
+<text x="590" y="144" text-anchor="start" class="bt" fill="var(--ink)">It rests</text>
+<text x="590" y="164" text-anchor="start" class="bl" fill="var(--ink)">30 ms batches</text>
+<text x="590" y="184" text-anchor="start" class="bl" fill="var(--ink)">picture, and margins in turn</text>
+<line x1="926" x2="1178" y1="122" y2="122" stroke="var(--ink)"/>
+<text x="926" y="144" text-anchor="start" class="bt" fill="var(--ink)">After a second</text>
+<text x="926" y="164" text-anchor="start" class="bl" fill="var(--ink)">up to 150 ms</text>
+<text x="926" y="184" text-anchor="start" class="bl" fill="var(--ink)">get more done per batch</text>
+<rect x="170" y="214" width="1008" height="60" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="182" y="240" fill="var(--ink)" class="bt">After each batch: read 12 bytes back, measure the time, choose the next size, check again what is most useful</text>
+<text x="182" y="260" fill="var(--ink)" class="bl">A batch also has a least number of steps, because each one has a fixed cost that grows when other pages use the GPU</text></svg></div>
+<figcaption>The two loops are independent. A frame redraws the layers it has, moved to where the camera is now. A batch is never longer than the user would notice, and the GPU never has a second one waiting. That queue is what used to crash the GPU. Lengths are to scale only roughly.</figcaption></figure></section>
+<section id="you"><h2>What each gesture sets in motion</h2><div class="scroll"><table class="stack"><thead>
+<tr><th>You</th><th>The page</th><th>The worker computes</th><th>What makes it smooth</th></tr></thead><tbody>
+<tr><td>Drag</td><td>pans, then glides</td><td>coarse layers for 100 ms ahead</td><td>Copies what both pictures share at the same points, computes only the new edge</td></tr>
+<tr><td>Scroll or pinch</td><td>zooms around the pointer, measures the speed</td><td>coarse layers, wider the faster you zoom out</td><td>Keeps the sharpest layer that fills the screen, so the edge is never empty</td></tr>
+<tr><td>Click or tap</td><td>zooms in 3 times at that point</td><td>preview first if nothing fits</td><td>Replaces the reference orbit only if the old one is too far away</td></tr>
+<tr><td>M</td><td>asks for a path, shows the preparation</td><td>one frame per doubling, all on one orbit</td><td>Frames lie inside each other and fade, the speed only ever goes down</td></tr>
+<tr><td>T</td><td>builds a new color table</td><td>nothing</td><td>Recolors at once, because layers hold counts and not colors</td></tr>
+<tr><td>Point at the zoom</td><td>opens the panel</td><td>nothing</td><td>Shows progress that arrives after each batch</td></tr></tbody></table></div></section>
+<section id="layers"><h2>Layers reach far beyond the screen</h2><div class="in"><p>A layer is a picture of counts that knows where it lies in the plane. Drawing moves and scales it to the camera, so a layer stays useful after you have moved on.</p></div>
+<div class="pic"><canvas id="set" width="1240" height="620" role="img" aria-label="Part of the Mandelbrot set with nested frames: the screen, a margin 4 times as wide, and one 16 times as wide"></canvas><div class="w" style="inset:0"><span>Margin, 16 times as wide</span></div><div style="left:37.5%;top:37.5%;width:25%;height:25%"><span>Margin, 4 times as wide</span></div><div style="left:46.875%;top:46.875%;width:6.25%;height:6.25%"><span>Screen</span></div></div>
+<figure style="margin-top:0">
+<figcaption>To scale, and computed in your browser just now. The screen is the small frame in the middle. When you zoom out, the margins are already there.</figcaption></figure>
+<figure><div class="scroll">
+<svg viewBox="0 0 1200 330" style="min-width:900px" role="img" aria-label="Order of work when the camera comes to rest at a new place">
+<rect x="20" y="20" width="270" height="112" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="64" fill="#111" class="bt">Preview</text>
+<text x="32" y="83" fill="#111" class="bl">1/36 of the pixels</text>
+<text x="32" y="100" fill="#111" class="bl">so that there is something to see</text>
+<polyline points="290,76 314,76" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<rect x="316" y="20" width="270" height="112" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="328" y="64" fill="var(--ink)" class="bt">Coarse margins</text>
+<text x="328" y="83" fill="var(--ink)" class="bl">4 and 16 times as wide</text>
+<text x="328" y="100" fill="var(--ink)" class="bl">0.3 s, or 5% of the time</text>
+<polyline points="586,76 610,76" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<rect x="612" y="20" width="270" height="112" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="624" y="64" fill="var(--gpuink)" class="bt">Picture</text>
+<text x="624" y="83" fill="var(--gpuink)" class="bl">every pixel</text>
+<text x="624" y="100" fill="var(--gpuink)" class="bl">nearly all of the time</text>
+<polyline points="882,76 906,76" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<rect x="908" y="20" width="270" height="112" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="920" y="64" fill="var(--ink)" class="bt">Finer margins</text>
+<text x="920" y="83" fill="var(--ink)" class="bl">16 times as many pixels</text>
+<text x="920" y="100" fill="var(--ink)" class="bl">when the picture is done</text>
+<text x="20" y="176" text-anchor="start" class="bt" fill="var(--ink)">Two workspaces, so that taking turns loses nothing</text>
+<rect x="20" y="192" width="566" height="112" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="236" fill="var(--gpuink)" class="bt">Picture workspace</text>
+<text x="32" y="255" fill="var(--gpuink)" class="bl">state of each pixel, list, skip tables for the view,</text>
+<text x="32" y="272" fill="var(--gpuink)" class="bl">batch size. Also used by coarse layers and movie frames</text>
+<rect x="612" y="192" width="566" height="112" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="624" y="236" fill="var(--ink)" class="bt">Margin workspace</text>
+<text x="624" y="255" fill="var(--ink)" class="bl">the same for 1/9 as many pixels, with skip tables</text>
+<text x="624" y="272" fill="var(--ink)" class="bl">for a wider area. Both share one reference orbit</text></svg></div>
+<figcaption>What is computed first when you stop at a new place. As soon as you move, all of this gives way to coarse layers.</figcaption></figure></section>
+<section id="pixel"><h2>Each step of a pixel goes as far as it safely can</h2><div class="in"><p>The same small program runs for every pixel that is not known yet. It first checks whether the pixel is finished, and then takes the longest step that cannot change the result.</p></div>
+<figure><div class="scroll">
+<svg viewBox="0 0 1200 560" style="min-width:1000px" role="img" aria-label="Flow chart of one step of one pixel: escape, cycle check, rebase, anchor, skip block or a single iteration">
+<rect x="20" y="30" width="210" height="86" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="61" fill="var(--ink)" class="bt">z = Z + dz</text>
+<text x="32" y="80" fill="var(--ink)" class="bl">reference orbit plus</text>
+<text x="32" y="97" fill="var(--ink)" class="bl">a small difference</text>
+<rect x="290" y="30" width="250" height="86" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="302" y="70" fill="var(--gpuink)" class="bt">Did it escape?</text>
+<text x="302" y="88" fill="var(--gpuink)" class="bl">|z| &gt; 32</text>
+<rect x="600" y="30" width="270" height="86" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="612" y="70" fill="var(--gpuink)" class="bt">Is it back at its checkpoint?</text>
+<text x="612" y="88" fill="var(--gpuink)" class="bl">checkpoints at 1, 2, 3, 5, 8, 13 …</text>
+<rect x="930" y="30" width="250" height="86" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="942" y="70" fill="var(--gpuink)" class="bt">Is the cycle attracting?</text>
+<text x="942" y="88" fill="var(--gpuink)" class="bl">proof with two derivatives</text>
+<rect x="290" y="186" width="250" height="70" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="302" y="218" fill="#111" class="bt">Color</text>
+<text x="302" y="236" fill="#111" class="bl">smooth count</text>
+<rect x="930" y="186" width="250" height="70" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="942" y="218" fill="#111" class="bt">Black</text>
+<text x="942" y="236" fill="#111" class="bl">proven to be inside</text>
+<rect x="600" y="186" width="270" height="86" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="612" y="226" fill="var(--gpuink)" class="bt">Is z nearer to 0 than to Z?</text>
+<text x="612" y="244" fill="var(--gpuink)" class="bl">then rebase: dz = z, start of orbit</text>
+<polyline points="230,73 288,73" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="540,73 598,73" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="560" y="66" text-anchor="start" class="al">no</text>
+<polyline points="870,73 928,73" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="886" y="66" text-anchor="start" class="al">yes</text>
+<polyline points="415,116 415,184" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="423" y="154" text-anchor="start" class="al">yes</text>
+<polyline points="1055,116 1055,184" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="1063" y="154" text-anchor="start" class="al">yes, twice</text>
+<polyline points="735,116 735,184" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="743" y="154" text-anchor="start" class="al">no</text>
+<polyline points="930,104 900,104 900,216 872,216" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="906" y="150" text-anchor="start" class="al">not yet</text>
+<polyline points="735,272 735,318 165,318 165,352" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="440" y="312" text-anchor="middle" class="al">then take the longest step that is allowed</text>
+<polyline points="475,318 475,352" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="735,318 785,318 785,352" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<rect x="20" y="354" width="290" height="96" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="390" fill="var(--gpuink)" class="bt">Anchor block</text>
+<text x="32" y="409" fill="var(--gpuink)" class="bl">from one near-0 point to the next:</text>
+<text x="32" y="426" fill="var(--gpuink)" class="bl">a whole period, such as 237</text>
+<rect x="330" y="354" width="290" height="96" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="342" y="390" fill="var(--gpuink)" class="bt">Skip block</text>
+<text x="342" y="409" fill="var(--gpuink)" class="bl">8, 16, 32 … iterations,</text>
+<text x="342" y="426" fill="var(--gpuink)" class="bl">the longest with |dz| &lt; R</text>
+<rect x="640" y="354" width="290" height="96" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="652" y="390" fill="var(--gpuink)" class="bt">One iteration</text>
+<text x="652" y="409" fill="var(--gpuink)" class="bl">dz = 2·Z·dz + dz² + dc,</text>
+<text x="652" y="426" fill="var(--gpuink)" class="bl">always right</text>
+<text x="950" y="384" text-anchor="start" class="bl" fill="var(--ink)">1st choice: anchor</text>
+<text x="950" y="404" text-anchor="start" class="bl" fill="var(--ink)">2nd choice: skip block</text>
+<text x="950" y="424" text-anchor="start" class="bl" fill="var(--ink)">otherwise: one iteration</text>
+<polyline points="165,450 165,512 8,512 8,73 18,73" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="475,450 475,512 165,512" fill="none" stroke="var(--ink)" stroke-width="1.5"/>
+<polyline points="785,450 785,512 475,512" fill="none" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="490" y="534" text-anchor="start" class="bl" fill="var(--ink)">next step, until the batch ends or the reference orbit has to get longer</text></svg></div>
+<figcaption>One step of one pixel in the compute shader. A batch is counted in steps, and an anchor or skip block is one step however many iterations it covers. So pixels get ahead of each other, and the color order still comes out right because each keeps its own count.</figcaption></figure>
+<figure><div class="scroll">
+<svg viewBox="0 0 1200 300" style="min-width:900px" role="img" aria-label="A period of 238 iterations covered by aligned blocks and by one anchor block">
+<text x="0" y="40" text-anchor="start" class="bl" fill="var(--ink)">|Z| along the</text>
+<text x="0" y="57" text-anchor="start" class="bl" fill="var(--ink)">reference orbit</text>
+<polyline points="170.0,94.4 172.1,30.3 174.2,25.6 176.4,40.9 178.5,62.8 180.6,73.8 182.7,67.4 184.9,51.7 187.0,40.8 189.1,41.4 191.2,48.9 193.3,53.8 195.5,52.3 197.6,49.5 199.7,52.2 201.8,60.3 203.9,65.2 206.1,58.6 208.2,42.8 210.3,30.4 212.4,34.0 214.6,53.3 216.7,73.9 218.8,78.6 220.9,62.7 223.0,38.4 225.2,25.1 227.3,32.7 229.4,53.7 231.5,70.6 233.7,71.4 235.8,58.5 237.9,44.6 240.0,40.6 242.1,46.1 244.3,52.4 246.4,52.8 248.5,49.4 250.6,49.8 252.8,57.1 254.9,65.0 257.0,63.6 259.1,50.1 261.2,33.9 263.4,29.6 265.5,43.5 267.6,66.2 269.7,79.4 271.8,71.7 274.0,48.7 276.1,28.7 278.2,27.2 280.3,44.1 282.5,64.5 284.6,72.6 286.7,64.6 288.8,50.0 290.9,41.7 293.1,43.9 295.2,50.5 297.3,52.8 299.4,49.9 301.6,48.1 303.7,53.4 305.8,62.9 307.9,66.6 310.0,57.3 312.2,39.9 314.3,28.7 316.4,35.2 318.5,56.4 320.7,76.1 322.8,77.8 324.9,59.5 327.0,35.9 329.1,25.5 331.3,35.5 333.4,56.3 335.5,70.7 337.6,69.0 339.7,56.0 341.9,44.5 344.0,42.8 346.1,48.3 348.2,52.4 350.4,50.6 352.5,47.3 354.6,49.9 356.7,59.4 358.8,67.2 361.0,63.4 363.1,47.5 365.2,31.3 367.3,29.6 369.5,46.2 371.6,69.1 373.7,79.9 375.8,69.3 377.9,45.6 380.1,27.8 382.2,29.3 384.3,47.2 386.4,65.8 388.6,71.0 390.7,61.8 392.8,48.7 394.9,43.1 397.0,46.4 399.2,51.5 401.3,51.4 403.4,47.5 405.5,47.2 407.6,55.1 409.8,65.5 411.9,67.5 414.0,55.5 416.1,36.9 418.3,27.4 420.4,36.9 422.5,59.7 424.6,77.8 426.7,76.4 428.9,56.3 431.0,33.8 433.1,26.4 435.2,38.5 437.4,58.5 439.5,70.2 441.6,66.4 443.7,53.9 445.8,44.9 448.0,45.1 450.1,50.2 452.2,51.9 454.3,48.3 456.4,45.6 458.6,50.7 460.7,62.0 462.8,69.1 464.9,62.6 467.1,44.6 469.2,29.0 471.3,30.1 473.4,49.2 475.5,71.8 477.7,79.8 479.8,66.4 481.9,42.6 484.0,27.4 486.2,31.7 488.3,50.0 490.4,66.4 492.5,69.0 494.6,59.2 496.8,48.1 498.9,44.9 501.0,48.8 503.1,52.0 505.3,49.5 507.4,45.2 509.5,46.9 511.6,57.2 513.7,68.0 515.9,67.9 518.0,53.2 520.1,34.0 522.2,26.7 524.3,39.2 526.5,62.9 528.6,79.0 530.7,74.4 532.8,53.0 535.0,32.2 537.1,27.9 539.2,41.6 541.3,60.3 543.4,69.1 545.6,63.7 547.7,52.2 549.8,45.8 551.9,47.6 554.1,51.6 556.2,50.8 558.3,45.8 560.4,44.3 562.5,51.9 564.7,64.7 566.8,70.6 568.9,61.3 571.0,41.6 573.2,27.2 575.3,31.3 577.4,52.3 579.5,74.1 581.6,79.1 583.8,63.4 585.9,40.1 588.0,27.6 590.1,34.4 592.2,52.6 594.4,66.5 596.5,66.7 598.6,56.8 600.7,48.0 602.9,47.0 605.0,50.9 607.1,51.9 609.2,47.3 611.3,43.1 613.5,47.1 615.6,59.6 617.7,70.3 619.8,67.7 622.0,50.5 624.1,31.3 626.2,26.6 628.3,41.8 630.4,65.9 632.6,79.6 634.7,72.1 636.8,49.9 638.9,31.1 641.1,29.8 643.2,44.5 645.3,61.5 647.4,67.6 649.5,61.0 651.7,51.1 653.8,47.2 655.9,50.0 658.0,52.5 660.1,49.3 662.3,43.4 664.4,43.5 666.5,53.7 668.6,67.4 670.8,71.5 672.9,59.4 675.0,94.4 677.1,30.3 679.2,25.6 681.4,40.9 683.5,62.8 685.6,73.8 687.7,67.4 689.9,51.7 692.0,40.8 694.1,41.4 696.2,48.9 698.3,53.8 700.5,52.3 702.6,49.5 704.7,52.2 706.8,60.3 708.9,65.2 711.1,58.6 713.2,42.8 715.3,30.4 717.4,34.0 719.6,53.3 721.7,73.9 723.8,78.6 725.9,62.7 728.0,38.4 730.2,25.1 732.3,32.7 734.4,53.7 736.5,70.6 738.7,71.4 740.8,58.5 742.9,44.6 745.0,40.6 747.1,46.1 749.3,52.4 751.4,52.8 753.5,49.4 755.6,49.8 757.8,57.1 759.9,65.0 762.0,63.6 764.1,50.1 766.2,33.9 768.4,29.6 770.5,43.5 772.6,66.2 774.7,79.4 776.8,71.7 779.0,48.7 781.1,28.7 783.2,27.2 785.3,44.1 787.5,64.5 789.6,72.6 791.7,64.6 793.8,50.0 795.9,41.7 798.1,43.9 800.2,50.5 802.3,52.8 804.4,49.9 806.6,48.1 808.7,53.4 810.8,62.9 812.9,66.6 815.0,57.3 817.2,39.9 819.3,28.7 821.4,35.2 823.5,56.4 825.7,76.1 827.8,77.8 829.9,59.5 832.0,35.9 834.1,25.5 836.3,35.5 838.4,56.3 840.5,70.7 842.6,69.0 844.7,56.0 846.9,44.5 849.0,42.8 851.1,48.3 853.2,52.4 855.4,50.6 857.5,47.3 859.6,49.9 861.7,59.4 863.8,67.2 866.0,63.4 868.1,47.5 870.2,31.3 872.3,29.6 874.5,46.2 876.6,69.1 878.7,79.9 880.8,69.3 882.9,45.6 885.1,27.8 887.2,29.3 889.3,47.2 891.4,65.8 893.6,71.0 895.7,61.8 897.8,48.7 899.9,43.1 902.0,46.4 904.2,51.5 906.3,51.4 908.4,47.5 910.5,47.2 912.6,55.1 914.8,65.5 916.9,67.5 919.0,55.5 921.1,36.9 923.3,27.4 925.4,36.9 927.5,59.7 929.6,77.8 931.7,76.4 933.9,56.3 936.0,33.8 938.1,26.4 940.2,38.5 942.4,58.5 944.5,70.2 946.6,66.4 948.7,53.9 950.8,44.9 953.0,45.1 955.1,50.2 957.2,51.9 959.3,48.3 961.4,45.6 963.6,50.7 965.7,62.0 967.8,69.1 969.9,62.6 972.1,44.6 974.2,29.0 976.3,30.1 978.4,49.2 980.5,71.8 982.7,79.8 984.8,66.4 986.9,42.6 989.0,27.4 991.2,31.7 993.3,50.0 995.4,66.4 997.5,69.0 999.6,59.2 1001.8,48.1 1003.9,44.9 1006.0,48.8 1008.1,52.0 1010.3,49.5 1012.4,45.2 1014.5,46.9 1016.6,57.2 1018.7,68.0 1020.9,67.9 1023.0,53.2 1025.1,34.0 1027.2,26.7 1029.3,39.2 1031.5,62.9 1033.6,79.0 1035.7,74.4 1037.8,53.0 1040.0,32.2 1042.1,27.9 1044.2,41.6 1046.3,60.3 1048.4,69.1 1050.6,63.7 1052.7,52.2 1054.8,45.8 1056.9,47.6 1059.1,51.6 1061.2,50.8 1063.3,45.8 1065.4,44.3 1067.5,51.9 1069.7,64.7 1071.8,70.6 1073.9,61.3 1076.0,41.6 1078.2,27.2 1080.3,31.3 1082.4,52.3 1084.5,74.1 1086.6,79.1 1088.8,63.4 1090.9,40.1 1093.0,27.6 1095.1,34.4 1097.2,52.6 1099.4,66.5 1101.5,66.7 1103.6,56.8 1105.7,48.0 1107.9,47.0 1110.0,50.9 1112.1,51.9 1114.2,47.3 1116.3,43.1 1118.5,47.1 1120.6,59.6 1122.7,70.3 1124.8,67.7 1127.0,50.5 1129.1,31.3 1131.2,26.6 1133.3,41.8 1135.4,65.9 1137.6,79.6 1139.7,72.1 1141.8,49.9 1143.9,31.1 1146.1,29.8 1148.2,44.5 1150.3,61.5 1152.4,67.6 1154.5,61.0 1156.7,51.1 1158.8,47.2 1160.9,50.0 1163.0,52.5 1165.1,49.3 1167.3,43.4 1169.4,43.5 1171.5,53.7 1173.6,67.4 1175.8,71.5 1177.9,59.4 1180.0,94.4" fill="none" stroke="var(--ink)" stroke-width="1"/>
+<circle cx="170.0" cy="95" r="6" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<circle cx="675.0" cy="95" r="6" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<circle cx="1180.0" cy="95" r="6" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="675.0" y="122" text-anchor="middle" class="bl" fill="var(--ink)">within 1e-8 of 0, every 238 iterations</text>
+<text x="0" y="168" text-anchor="start" class="bt" fill="var(--ink)">Aligned blocks</text>
+<text x="0" y="232" text-anchor="start" class="bt" fill="var(--ink)">Anchor blocks</text>
+<rect x="172.6" y="150" width="270.1" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="444.2" y="150" width="134.3" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="580.0" y="150" width="66.4" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="647.9" y="150" width="15.5" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="664.9" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="667.0" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="669.1" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="671.3" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="673.4" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="677.6" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="679.7" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="681.9" y="150" width="32.4" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="715.8" y="150" width="270.1" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="987.4" y="150" width="134.3" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="1123.2" y="150" width="32.4" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="1157.2" y="150" width="15.5" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="1174.1" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="1176.3" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="1178.4" y="150" width="1.2" height="28" fill="var(--cpu)" stroke="var(--ink)" stroke-width=".8"/>
+<rect x="175.1" y="214" width="494.9" height="28" fill="var(--gpu)"/>
+<text x="422.5" y="233" text-anchor="middle" class="bt" fill="var(--gpuink)">237 iterations, one step</text>
+<rect x="680.1" y="214" width="494.9" height="28" fill="var(--gpu)"/>
+<text x="927.5" y="233" text-anchor="middle" class="bt" fill="var(--gpuink)">237 iterations, one step</text>
+<text x="170" y="272" text-anchor="start" class="bl" fill="var(--ink)">No block can contain a near-0 point, because there dz² is not small next to 2·Z·dz. Anchors are cut exactly at those points.</text></svg></div>
+<figcaption>Why tiny copies of the set became fast. At a place at 1.8 × 10²⁰ the orbit almost repeats every 238 iterations, so a pixel needs about 2,300 steps instead of 12,600. The curve is schematic. The blocks follow the real alignment rule, but which of them a pixel can use also depends on its |dz|.</figcaption></figure></section>
+<section id="math"><h2>The mathematics behind it</h2><div class="in"><p>Formulas are for z² + c. The code handles higher powers too.</p></div><div class="math">
+<article><h3>Perturbation</h3><p class="fx">dz<sub>n+1</sub> = 2·Z<sub>n</sub>·dz<sub>n</sub> + dz<sub>n</sub>² + dc</p><p>One orbit Z in 62 digits on the CPU. Each pixel follows only its small difference dz, which fits in a float32 on the GPU.</p><p class="new">Was there. The orbit now grows 3 to 14 times faster.</p></article>
+<article><h3>Rebasing</h3><p class="fx">if |Z + dz| &lt; |dz|: dz ← Z + dz, n ← 0</p><p>When a pixel is nearer to 0 than to the reference, it starts over at the beginning of the reference orbit. One reference is then enough, without glitches.</p><p class="new">Was there.</p></article>
+<article><h3>Skipping</h3><p class="fx">dz<sub>n+L</sub> = A·dz<sub>n</sub> + B·dc, while |dz<sub>n</sub>| &lt; R</p><p>While dz² is below the rounding error, L iterations are one linear step. Two blocks join into one twice as long: A = A₂A₁, B = A₂B₁ + B₂.</p><p class="new">New. At 1e30, 0.6 s instead of 2.1 s.</p></article>
+<article><h3>Anchors</h3><p class="fx">one block from |Z| &lt; 0.001 to the next</p><p>Blocks that end exactly where the reference orbit comes near 0, once per period of a tiny copy.</p><p class="new">New. Five times fewer steps at 1.8 × 10²⁰.</p></article>
+<article><h3>Proof of black</h3><p class="fx">|F′| + 4·|F(z) − z|·|F″| / |1 − F′| &lt; 1</p><p>F is once around the cycle. If this holds at two checkpoints, an attracting cycle exists, so c is inside. Nothing turns black for good without it, or at the limit of a million iterations.</p><p class="new">New. 64 wrong black pixels before, 0 after, in 330,000.</p></article>
+<article><h3>Best guess</h3><p class="fx">g = log₂|dz<sub>n</sub>′| − ½·log₂(set / view) &lt; 0 → black</p><p>Until a pixel is known, the growth of a small change tells which way it leans. In deep places all orbits grow at first, so half of the doublings are taken off.</p><p class="new">New. Right for 96% of the unknown pixels, 87% at worst.</p></article>
+<article><h3>Spreading black</h3><p class="fx">Newton: z ← z − (F(z) − z) / (F′ − 1)</p><p>Next to a proven pixel the cycle has hardly moved. A few Newton steps find it, and if it attracts, that pixel is proven too, without following its orbit. Only in the grid.</p><p class="new">New.</p></article>
+<article><h3>Quad-double</h3><p class="fx">x = x₀ + x₁ + x₂ + x₃, each below the rounding of the one before</p><p>Four float64 numbers hold about 62 digits. The camera and the reference orbit use them, and nothing else has to.</p><p class="new">Was there.</p></article>
+<article><h3>Smooth count</h3><p class="fx">n − log₂(log₂|z|)</p><p>Followed until |z| &gt; 32, this gives a fraction of an iteration, so colors have no bands.</p><p class="new">New. The table of colors flows as the view changes.</p></article></div></section>
+<section id="memory"><h2>About 510 MB on the GPU for a full Retina screen</h2><div class="in"><p>For 2940 × 1912 pixels. The frames of a movie come on top of this. The page itself holds no pixels. Before, each large view of the grid could need 900 MB, which is why long paths of views are now computed a few at a time and give their memory back.</p></div><div><div class="row"><span>State of each pixel, 48 bytes</span><b><i style="width:100.0%"></i></b><em>270 MB</em></div><div class="row"><span>Six layers, 4 bytes per pixel each</span><b><i style="width:50.0%"></i></b><em>135 MB</em></div><div class="row"><span>Margin workspace</span><b><i style="width:12.0%"></i></b><em>32 MB</em></div><div class="row"><span>Lists of unknown pixels</span><b><i style="width:8.3%"></i></b><em>22 MB</em></div><div class="row"><span>Reference orbit, up to a million points</span><b><i style="width:6.2%"></i></b><em>17 MB</em></div><div class="row"><span>Skip and anchor blocks, two sets</span><b><i style="width:11.2%"></i></b><em>30 MB</em></div></div></section>
+<section id="grid"><h2>The click-to-zoom grid shares the same mathematics</h2><div class="in"><p>The original interface keeps a path of views that you can revisit, bookmark and export as a movie. Leaving explore mode adds such a path to where you ended.</p></div>
+<figure><div class="scroll">
+<svg viewBox="0 0 1200 520" style="min-width:1000px" role="img" aria-label="The click-to-zoom grid: page, several workers with boards, and the choice of board by pixel size">
+<rect x="0" y="0" width="1200" height="150" fill="var(--lane)"/>
+<text x="16" y="22" class="ln">Page, main thread</text>
+<text x="272" y="22" class="sm">one canvas per view</text>
+<rect x="0" y="170" width="1200" height="330" fill="var(--lane)"/>
+<text x="16" y="192" class="ln">Workers, ¾ of the CPU cores</text>
+<text x="400" y="192" class="sm">each board belongs to one view</text>
+<rect x="20" y="40" width="216" height="92" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="74" fill="var(--ink)" class="bt">Grid, StateStore</text>
+<text x="32" y="93" fill="var(--ink)" class="bl">a click adds a view,</text>
+<text x="32" y="110" fill="var(--ink)" class="bl">5 times as deep</text>
+<rect x="256" y="40" width="216" height="92" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="268" y="74" fill="var(--ink)" class="bt">Scheduler</text>
+<text x="268" y="93" fill="var(--ink)" class="bl">few boards at a time,</text>
+<text x="268" y="110" fill="var(--ink)" class="bl">deepest view first</text>
+<rect x="492" y="40" width="216" height="92" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="504" y="74" fill="var(--ink)" class="bt">Inheritance</text>
+<text x="504" y="93" fill="var(--ink)" class="bl">black only in disks that</text>
+<text x="504" y="110" fill="var(--ink)" class="bl">are proven inside</text>
+<rect x="728" y="40" width="216" height="92" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="740" y="74" fill="var(--ink)" class="bt">Reveal</text>
+<text x="740" y="93" fill="var(--ink)" class="bl">pixels in the order of</text>
+<text x="740" y="110" fill="var(--ink)" class="bl">their iterations</text>
+<rect x="964" y="40" width="216" height="92" fill="var(--page)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="976" y="74" fill="var(--ink)" class="bt">View</text>
+<text x="976" y="93" fill="var(--ink)" class="bl">canvas, themes,</text>
+<text x="976" y="110" fill="var(--ink)" class="bl">fractional counts</text>
+<polyline points="236,86 254,86" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="472,86 490,86" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="944,86 962,86" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<polyline points="364,132 364,208" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="372" y="164" text-anchor="start" class="al">createBoard</text>
+<polyline points="836,208 836,134" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="844" y="164" text-anchor="start" class="al">typed arrays of results</text>
+<rect x="20" y="210" width="1160" height="60" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="245" fill="var(--ink)" class="bt">FractalWorker: run one batch, collect finished pixels, spread proven black to neighbors (InteriorFlood)</text>
+<rect x="20" y="310" width="278" height="92" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="344" fill="var(--gpuink)" class="bt">GpuBoard</text>
+<text x="32" y="363" fill="var(--gpuink)" class="bl">float32, plain iteration</text>
+<text x="32" y="380" fill="var(--gpuink)" class="bl">pixels wider than 1e-5</text>
+<polyline points="159.0,270 159.0,308" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<rect x="314" y="310" width="278" height="92" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="326" y="344" fill="var(--gpuink)" class="bt">GpuZhuoranBoard</text>
+<text x="326" y="363" fill="var(--gpuink)" class="bl">perturbation, 31-digit orbit</text>
+<text x="326" y="380" fill="var(--gpuink)" class="bl">1e-5 down to 1e-30</text>
+<polyline points="453.0,270 453.0,308" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<rect x="608" y="310" width="278" height="92" fill="var(--gpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="620" y="344" fill="var(--gpuink)" class="bt">GpuAdaptiveBoard</text>
+<text x="620" y="363" fill="var(--gpuink)" class="bl">62-digit orbit, scaled dz</text>
+<text x="620" y="380" fill="var(--gpuink)" class="bl">below 1e-30</text>
+<polyline points="747.0,270 747.0,308" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<rect x="902" y="310" width="278" height="92" fill="var(--cpu)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="914" y="344" fill="var(--ink)" class="bt">WebGL and CPU boards</text>
+<text x="914" y="363" fill="var(--ink)" class="bl">same mathematics, used when</text>
+<text x="914" y="380" fill="var(--ink)" class="bl">there is no WebGPU, or it fails</text>
+<polyline points="1041.0,270 1041.0,308" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#ar)"/>
+<rect x="20" y="430" width="1160" height="50" fill="var(--hot)" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="32" y="460" fill="#111" class="bt">Shared with explore mode: SkipTable, attraction proof, BatchSizer, quad-double arithmetic, color themes</text></svg></div>
+<figcaption>The click-to-zoom grid, which was already there. The skip table, the proof and the batch sizes are new in both, and the grid is now checked against brute-force iteration. Explore mode replaces many boards and canvases by one renderer.</figcaption></figure></section>
+<section id="results"><h2>What the December 2026 work changed</h2><div class="in"><p>Measured on a MacBook Air M4, before and after. The first three are in the grid, and the last three in explore mode, compared with its own first version.</p></div><div class="cmps"><div class="cmp"><p>New view at 1e20, 99.9% computed</p><div><span class="o" style="width:100%">374 ms</span></div><div><span class="n" style="width:39%"></span><strong>147 ms</strong></div></div><div class="cmp"><p>Whole set</p><div><span class="o" style="width:100%">209 ms</span></div><div><span class="n" style="width:42%"></span><strong>87 ms</strong></div></div><div class="cmp"><p>Spirals, 200×</p><div><span class="o" style="width:100%">188 ms</span></div><div><span class="n" style="width:46%"></span><strong>87 ms</strong></div></div><div class="cmp"><p>Tiny copy at 1.8 × 10²⁰, steps per pixel</p><div><span class="o" style="width:100%">12,600</span></div><div><span class="n" style="width:18%"></span><strong>2,300</strong></div></div><div class="cmp"><p>Tiny copy, first frame of the movie</p><div><span class="o" style="width:100%">16 s</span></div><div><span class="n" style="width:19%"></span><strong>3 s</strong></div></div><div class="cmp"><p>Edge of the screen that is empty while zooming out, in a grainy place at 1e9</p><div><span class="o" style="width:100%">about 60%</span></div><div><span class="n" style="width:0.6%"></span><strong>0%</strong></div></div></div>
+<div class="in" style="margin-top:34px"><h3>What is still weak</h3><p style="margin-top:8px">In tiny deep copies of the set, some pixels can reach the limit of a million iterations without a proof, and are then drawn black. Explore mode stops when a pixel is 1e-30 wide, while the grid goes deeper. In the grid, 7% of 330,000 test pixels still have an iteration count that is not exactly right (10% before), because float32 rounds. It has not been tried on a real phone, in Safari, or with a trackpad pinch.</p></div></section>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--ink)"/></marker></defs></svg>
+<script>{
+const cv=document.getElementById('set'),g=cv.getContext('2d'),W=cv.width,H=cv.height,px=.022/W,cx=-.7436,cy=.1318,N=1500;let y=0;
+const part=()=>{const t=performance.now();while(y<H&&performance.now()-t<14){const im=g.createImageData(W,1);for(let x=0;x<W;x++){const a=cx+(x-W/2)*px,b=cy-(y-H/2)*px;let r=0,i=0,n=0,r2=0,i2=0;while(n<N&&r2+i2<1e3){i=2*r*i+b;r=r2-i2+a;r2=r*r;i2=i*i;n++}
+let v=0;if(n<N){const s=n-Math.log2(.5*Math.log2(r2+i2));v=.5-.5*Math.cos(Math.log2(s)*5.2)}const k=n<N?25+215*v:12;im.data.set([k,k,k*.96,255],x*4)}g.putImageData(im,0,y++)}if(y<H)setTimeout(part,0)};
+const DS=[
+['Camera','page','cpu','9 float64, once per frame',`<div class="bytes"><b style="flex:4">center, real part<small>4 × float64</small></b><b style="flex:4">imaginary part<small>4 × float64</small></b><b style="flex:1.4">pixel<small>float64</small></b></div><p class="num" id="n-cam"></p>`,'Where you are. Each part of the center is four numbers that add up to one with 62 digits.'],
+['Reference orbit','cpu','gpu','16 bytes per iteration','<canvas id="c-orb"></canvas><div class="bytes"><b style="flex:2">Z<small>2 × float32</small></b><b style="flex:1">anchor<small>u32</small></b><b style="flex:1">length<small>u32</small></b></div>','The path of the center point in the plane, iteration by iteration, computed in quad-double and rounded at the end.'],
+['Skip blocks','cpu','gpu','40 bytes per block','<canvas id="c-skip"></canvas><div class="bytes"><b style="flex:2">A</b><b style="flex:2">B</b><b style="flex:3">exponents</b><b style="flex:1">R</b><b style="flex:2">A₂</b></div>','Rows are blocks of 8, 16, 32 … iterations. Darker means that |dz| has to be smaller to use one. Shown for a view at 1e20.'],
+['Difference vectors','gpu','gpu','dz, 8 bytes per pixel','<canvas id="c-vec"></canvas>','How far some pixels are from the reference orbit, after at most 60 iterations. This is all that the GPU follows. Length is on a logarithmic scale, and a dot has escaped.'],
+['Pixel state','gpu','gpu','48 bytes per pixel','<div class="bytes two"><b>dz<small>2 × float32</small></b><b>checkpoint<small>2 × float32</small></b></div><div class="bytes two"><b>1st derivative<small>2 × float32</small></b><b>2nd derivative<small>2 × float32</small></b></div><div class="bytes two"><b>iterations<small>u32</small></b><b>place in orbit<small>u32</small></b></div><div class="bytes two"><b>checkpoint at<small>u32</small></b><b>tracking, period<small>u32</small></b></div><p class="num" id="n-pix"></p>','What lets a pixel stop after a batch and go on later. The numbers are of the pixel in the yellow frame.'],
+['Layer','gpu','gpu','1 float32 per pixel','<canvas id="c-val"></canvas>','Grey is a smooth count, black is proven to be inside, yellow is not known yet.'],
+['Mask of unknown pixels','gpu','gpu','made when a tenth is done','<canvas id="c-mask"></canvas>','Threads work in groups of 64 that wait for their slowest pixel. Scattered like this, most of them would idle.'],
+['Packed list','gpu','gpu','4 bytes per unknown pixel','<canvas id="c-list"></canvas>','The same pixels, packed. Their shade is the row they came from. Each group is full, and the work is as small as it can be.'],
+['Hints','gpu','gpu','in the layer, below −1','<canvas id="c-hint"></canvas>','For unknown pixels only: black if small changes shrink along the orbit, yellow if they grow. Grey is known already.'],
+['Progress','gpu','page','12 bytes per batch','<div class="bytes two"><b>unfinished</b><b>slowest</b><b>deepest</b></div><p class="num" id="n-prog"></p>','The only numbers that come back after each batch. They drive the corner panel and the size of the next batch.'],
+['Histogram','gpu','page','4096 counters','<canvas id="c-hist"></canvas>','How many visible pixels have each count, on a logarithmic scale. The line adds them up from left to right.'],
+['Color table','page','gpu','4096 RGBA colors','<canvas id="c-tab"></canvas>','The line from the histogram picks the color. So colors spread over what is visible, at any depth.']];
+document.getElementById('cards').innerHTML=DS.map(([t,a,b,z,h,d])=>`
+<article><h3>${t}</h3><p class="via"><i class="${a}">${{page:'Page',cpu:'Worker',gpu:'GPU'}[a]}</i>${a===b?'stays there':`to <i class="${b}">${{page:'Page',cpu:'Worker',gpu:'GPU'}[b]}</i>`}<span>${z}</span></p>${h}<p class="d">${d}</p></article>`).join('');
+const VW=216,VH=132,VC=[-0.7406588,0.1364364],VP=.012/VW,VN=4000,VL=26,TS=Array.from({length:VL},(_,j)=>Math.round(6*(VN/6)**(j/(VL-1))));
+const cnt=new Float32Array(VW*VH).fill(1e9),ins=new Float32Array(VW*VH).fill(1e9),grow=new Float32Array(VW*VH*VL),first=.5*Math.log2(VP*VW/2);
+const mul=(a,b,c,d)=>[a*c-b*d,a*d+b*c];
+function follow(x,y){const q=y*VW+x,a=VC[0]+(x+.5-VW/2)*VP,b=VC[1]-(y+.5-VH/2)*VP;let r=a,i=b,n=1,g=first,j=0,f0=1,f1=1,cr=0,ci=0,base=0,tr=0,dr=1,di=0,er=0,ei=0;
+ while(n<VN){while(j<VL&&TS[j]<=n)grow[q*VL+j++]=g;const s=r*r+i*i;if(s>1024){cnt[q]=n-Math.log2(.5*Math.log2(s));return}
+  const d=Math.abs(r-cr)+Math.abs(i-ci);let mv=false;
+  if(n===f1){mv=true;[f0,f1]=[f1,f0+f1];if(tr===3)tr=1}
+  else if(d<=10*VP){if(!tr){tr=1;mv=true}else if(Math.hypot(dr,di)+4*d*(Math.abs(er)+Math.abs(ei))/Math.hypot(1-dr,di)<1){if(tr===3){ins[q]=n;return}tr=3;mv=true}}
+  if(mv){cr=r;ci=i;base=n;dr=1;di=er=ei=0}
+  const [u,v]=mul(dr,di,dr,di),[w,z]=mul(2*r,2*i,er,ei);er=2*u+w;ei=2*v+z;[dr,di]=mul(2*r,2*i,dr,di);
+  g+=Math.log2(2*Math.sqrt(s)+1e-30);[r,i]=[r*r-i*i+a,2*r*i+b];n++}
+ while(j<VL)grow[q*VL+j++]=g}
+const orb=[[0,0]];{let r=0,i=0;for(let n=0;n<VN;n++){[r,i]=[r*r-i*i+VC[0],2*r*i+VC[1]];orb.push([r,i])}}
+const blocks=[];{const dc=1e-20,P=2**-24;let row=[];const join=(x,y)=>({s:x.s,n:x.n+y.n,A:mul(y.A[0],y.A[1],x.A[0],x.A[1]),B:mul(y.A[0],y.A[1],x.B[0],x.B[1]).map((v,k)=>v+y.B[k]),R:Math.max(0,Math.min(x.R,(y.R-Math.hypot(...x.B)*dc)/Math.hypot(...x.A)))});
+ for(let n=1;n<=VN;n++){const [r,i]=orb[n],s=Math.hypot(r,i);row.push({s:n,n:1,A:[2*r,2*i],B:[1,0],R:Math.max(0,Math.min(P*2*s,2-s))})}
+ for(let size=1;row.length>1;size*=2){const next=[];for(let k=0;k+1<row.length;k+=2)next.push(join(row[k],row[k+1]));row=next;if(size*2>=8)blocks.push(...row)}}
+const $=id=>document.getElementById(id),yel=[255,230,0];
+const img=(id,w,h,f)=>{const c=$(id);c.width=w;c.height=h;const g=c.getContext('2d'),m=g.createImageData(w,h);for(let q=0;q<w*h;q++){const v=f(q);m.data.set([v[0],v[1],v[2],255],q*4)}g.putImageData(m,0,0)};
+const plot=(id,h=198)=>{const c=$(id);c.width=648;c.height=h*2;const g=c.getContext('2d');g.scale(2,2);g.fillStyle='#fff';g.fillRect(0,0,324,h);return g};
+const grad=[[0,16,110],[36,92,214],[120,84,150],[184,116,24],[240,214,130],[255,255,255]],theme=f=>{const t=Math.min(.9999,Math.max(0,f))*5,k=t|0;return grad[k].map((v,j)=>v+(grad[k+1][j]-v)*(t-k))};
+const pos=n=>Math.log2(1+n)/Math.log2(1+VN),fmt=n=>Math.round(n).toLocaleString('en');
+function show(j){const T=TS[j],N=VW*VH,st=q=>cnt[q]<=T&&cnt[q]<1e9?1:ins[q]<=T?2:0,gr=q=>grow[q*VL+j];
+ $('v-t').textContent=fmt(T);
+ const bins=new Float64Array(108);let esc=0,un=[];for(let q=0;q<N;q++){const k=st(q);if(k===1){bins[Math.min(107,pos(cnt[q])*108|0)]++;esc++}else if(!k)un.push(q)}
+ const cum=[];bins.reduce((a,v,k)=>cum[k]=a+v,0);const frac=n=>{const t=pos(n)*108,k=Math.min(107,t|0);return esc?((k?cum[k-1]:0)+(t-k)*bins[k])/esc:0};
+ const grey=q=>{const v=60+180*(1-pos(cnt[q])**1.5);return[v,v,v*.97]};
+ img('c-pic',VW,VH,q=>{const k=st(q);return k===1?theme(frac(cnt[q])):k===2||gr(q)<0?[0,0,0]:theme(1)});
+ img('c-val',VW,VH,q=>{const k=st(q);return k===1?grey(q):k===2?[0,0,0]:yel});
+ img('c-mask',VW,VH,q=>st(q)?[255,255,255]:[17,17,17]);
+ img('c-list',VW,VH,q=>{if(q>=un.length)return[255,255,255];const v=20+150*(un[q]/N);return[v,v,v]});
+ img('c-hint',VW,VH,q=>st(q)?[200,200,196]:gr(q)<0?[0,0,0]:yel);
+ {const g=plot('c-orb'),xs=orb.map(o=>o[0]),ys=orb.map(o=>o[1]),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys),S=Math.min(290/(x1-x0),170/(y1-y0)),ox=162-(x0+x1)/2*S,oy=99+(y0+y1)/2*S;g.strokeStyle='#bbb';g.lineWidth=.6;g.beginPath();g.moveTo(0,oy);g.lineTo(324,oy);g.moveTo(ox,0);g.lineTo(ox,198);g.stroke();g.strokeStyle='rgba(17,17,17,.25)';g.beginPath();const M=Math.min(T,700);for(let n=0;n<=M;n++)g.lineTo(ox+orb[n][0]*S,oy-orb[n][1]*S);g.stroke();g.fillStyle='#111';for(let n=0;n<=M;n++)g.fillRect(ox+orb[n][0]*S-1,oy-orb[n][1]*S-1,2,2);g.fillStyle='#ffe600';g.strokeStyle='#111';g.lineWidth=1;g.beginPath();g.arc(ox+orb[T][0]*S,oy-orb[T][1]*S,5,0,7);g.fill();g.stroke()}
+ {const g=plot('c-skip'),X=n=>8+(n-1)*308/Math.max(T,64);for(const b of blocks){if(b.s+b.n-1>Math.max(T,64))continue;const row=Math.log2(b.n)-3,w=X(b.s+b.n)-X(b.s);const v=b.R>0?Math.min(1,Math.max(0,(-24-Math.log2(b.R))/42)):1;const c=225-205*v;g.fillStyle=b.R>0?`rgb(${c},${c},${c*.97})`:'#ffe600';g.fillRect(X(b.s),176-row*20,Math.max(.4,w-Math.min(1,w*.2)),16)}}
+ {const g=plot('c-vec'),k=Math.min(T,60),[R,I]=orb[k];g.strokeStyle=g.fillStyle='#111';for(let y=0;y<9;y++)for(let x=0;x<15;x++){const sx=12+x*21.5,sy=14+y*21.5,a=VC[0]+(sx/324-.5)*VW*VP,b=VC[1]-(sy/198-.5)*VH*VP;let r=0,i=0,n=0;while(n<k&&r*r+i*i<4){[r,i]=[r*r-i*i+a,2*r*i+b];n++}if(n<k){g.fillRect(sx-1,sy-1,2,2);continue}const dx=r-R,dy=I-i,l=Math.hypot(dx,dy);if(!l)continue;const L=Math.min(11,Math.max(2,13+1.3*Math.log2(l))),ux=dx/l,uy=dy/l,ex=sx+ux*L,ey=sy+uy*L;g.lineWidth=1.2;g.beginPath();g.moveTo(sx-ux*L*.6,sy-uy*L*.6);g.lineTo(ex,ey);g.lineTo(ex-3.5*ux+2.4*uy,ey-3.5*uy-2.4*ux);g.moveTo(ex,ey);g.lineTo(ex-3.5*ux-2.4*uy,ey-3.5*uy+2.4*ux);g.stroke()}}
+ {const g=plot('c-hist'),mx=Math.max(...bins,1);g.fillStyle='#111';bins.forEach((v,k)=>g.fillRect(k*3,190-v/mx*170,2.4,v/mx*170));g.strokeStyle='#111';g.lineWidth=5;const ln=()=>{g.beginPath();cum.forEach((v,k)=>g.lineTo(k*3+3,190-(esc?v/esc:0)*180));g.stroke()};ln();g.strokeStyle='#ffe600';g.lineWidth=3;ln()}
+ {const g=plot('c-tab',96);for(let x=0;x<324;x++){const c=theme(frac(2**(x/324*Math.log2(1+VN))-1));g.fillStyle=`rgb(${c})`;g.fillRect(x,0,1,96)}}
+ const px=157,py=52,pq=py*VW+px,k=st(pq);let r=0,i=0,n=0;const a=VC[0]+(px+.5-VW/2)*VP,b=VC[1]-(py+.5-VH/2)*VP,end=Math.min(T,cnt[pq],ins[pq]);while(n<end){[r,i]=[r*r-i*i+a,2*r*i+b];n++}
+ $('mark').style.cssText=`left:${100*(px-3)/VW}%;top:${100*(py-3)/VH}%;width:${700/VW}%;height:${700/VH}%`;
+ $('n-pix').textContent=`iterations ${fmt(n)}, |dz| = ${Math.hypot(r-orb[n][0],i-orb[n][1]).toExponential(1)}, ${k===1?'escaped':k===2?'proven inside':'still going'}`;
+ const deep=Math.min(T,Math.max(...[...Array(N).keys()].filter((_,q)=>q%7===0).map(q=>Math.min(T,cnt[q],ins[q]))));
+ $('n-prog').textContent=`${fmt(un.length)} unfinished of ${fmt(N)}, all others within ${fmt(un.length?T:deep)} iterations`;
+ $('n-cam').textContent=`${VC[0]} + ${VC[1]}i, pixel ${VP.toExponential(2)}`;
+ $('v-d').textContent=(100-100*un.length/N).toFixed(1)+'%'}
+const sl=$('v-s');sl.max=VL-1;let timer=0;const stop=()=>{clearInterval(timer);timer=0;$('v-p').textContent='Play'};
+sl.oninput=()=>{stop();show(+sl.value)};$('v-p').onclick=()=>{if(timer)return stop();if(+sl.value>=VL-1)sl.value=0;$('v-p').textContent='Pause';timer=setInterval(()=>{if(+sl.value>=VL-1)return stop();sl.value=+sl.value+1;show(+sl.value)},450)};
+let vy=0;const fill=()=>{const t=performance.now();while(vy<VH&&performance.now()-t<20){for(let x=0;x<VW;x++)follow(x,vy);vy++}if(vy<VH){$('v-t').textContent='computing '+Math.round(100*vy/VH)+'%';setTimeout(fill,0)}else{show(+sl.value);part()}};
+fill()
+}</script></body></html>
