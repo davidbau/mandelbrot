@@ -114,6 +114,41 @@ describe('ExploreColors', () => {
   });
 });
 
+describe('The speed of the zoom-out movie', () => {
+  const ExploreTour = new Function(
+    `${part(/^class ExploreTour[\s\S]*?^\}/m)}\n return ExploreTour;`)();
+
+  // Prepare with frames that take msEach(k) for frame k, and return the tour when it starts
+  const prepare = (needs, msEach) => {
+    const tour = new ExploreTour({ pixel: 1 }, { pixel: 2 ** (needs.length - 1) }, null);
+    tour.needs = needs;
+    let next = msEach(0);
+    for (let time = 0; !tour.prepare(100); time += 100) {
+      for (; time >= next && tour.ready < needs.length; next += msEach(tour.ready)) tour.ready++;
+    }
+    return tour;
+  };
+  const needs = Array.from({ length: 60 }, (_, k) => k < 30 ? 300000 : 1000);
+
+  test('is full, after a short time, when frames are quick', () => {
+    const tour = prepare(needs, () => 300);
+    expect(tour.cruise).toBe(ExploreTour.FASTEST);
+    expect(tour.elapsed).toBeLessThan(5000);
+  });
+
+  test('lets every frame be ready in time when the deep ones are slow', () => {
+    const msEach = k => k < 30 ? 9000 : 100;
+    const tour = prepare(needs, msEach);
+    expect(tour.elapsed).toBeLessThanOrEqual(ExploreTour.PREPARE_MS + 100);
+    expect(tour.cruise).toBeLessThan(ExploreTour.FASTEST);
+    let time = 0;
+    for (let k = tour.ready; k < needs.length; k++) {
+      time += msEach(k) / 1000;
+      if (tour.cruise > ExploreTour.SLOWEST) expect((k - 1) / tour.cruise).toBeGreaterThan(time);
+    }
+  });
+});
+
 describe('A frame of the zoom-out movie', () => {
   const ExploreLayer = new Function(
     `${part(/^class ExploreLayer[\s\S]*?^\}/m)}\n return ExploreLayer;`)();

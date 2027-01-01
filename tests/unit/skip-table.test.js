@@ -42,10 +42,12 @@ function blocksOf(table) {
   for (let end = 1; end * 8 <= table.points; end++) {
     for (let level = 0; level <= trailingZeros(end); level++) {
       const index = 2 * end - popcount(end) - 1 - (trailingZeros(end) - level);
-      const [ar, ai, br, bi, ae, be, logR] = table.data.slice(index * 8, index * 8 + 7);
+      const at = index * SkipTable.FIELDS;
+      const [ar, ai, br, bi, ae, be, logR, a2e, a2r, a2i] = table.data.slice(at, at + 10);
       blocks.push({
         index, start: 1 + (end - 2 ** level) * 8, length: 8 * 2 ** level,
-        a: [ar * 2 ** ae, ai * 2 ** ae], b: [br * 2 ** be, bi * 2 ** be], radius: 2 ** logR
+        a: [ar * 2 ** ae, ai * 2 ** ae], b: [br * 2 ** be, bi * 2 ** be],
+        a2: [a2r * 2 ** a2e, a2i * 2 ** a2e], radius: 2 ** logR
       });
     }
   }
@@ -70,7 +72,7 @@ describe('SkipTable', () => {
     expect(usable.length).toBeGreaterThan(10);
 
     const dc = [dcMax * 0.6, -dcMax * 0.7];
-    for (const { start, length, a, b, radius } of usable) {
+    for (const { start, length, a, b, a2, radius } of usable) {
       const first = [radius * 0.7, radius * 0.7];
       let dz = first, largest = 0;
       for (let i = start; i < start + length; i++) {
@@ -84,6 +86,17 @@ describe('SkipTable', () => {
         a[0] * first[0] - a[1] * first[1] + b[0] * dc[0] - b[1] * dc[1],
         a[0] * first[1] + a[1] * first[0] + b[0] * dc[1] + b[1] * dc[0]];
       // Each term may be off by about one float32 rounding per iteration
+      // The second derivative with respect to dz, for the attraction certificate
+      let der = [1, 0], curv = [0, 0];
+      const times = (p, q) => [p[0] * q[0] - p[1] * q[1], p[0] * q[1] + p[1] * q[0]];
+      for (let i = start; i < start + length; i++) {
+        const f1 = power(points[i], exponent - 1).map(v => v * exponent);
+        const f2 = power(points[i], exponent - 2).map(v => v * exponent * (exponent - 1));
+        const bend = times(f2, times(der, der)), old = times(f1, curv);
+        curv = [bend[0] + old[0], bend[1] + old[1]];
+        der = times(f1, der);
+      }
+      expect(Math.hypot(a2[0] - curv[0], a2[1] - curv[1]) / Math.hypot(...curv)).toBeLessThan(1e-4);
       const scale = Math.hypot(...a) * radius + Math.hypot(...b) * dcMax;
       const error = Math.hypot(skipped[0] - dz[0], skipped[1] - dz[1]);
       expect(error / scale).toBeLessThan(length * 2 ** -23);

@@ -188,6 +188,32 @@ describe('Explore mode', () => {
     }, TEST_TIMEOUT);
   });
 
+  // A tiny copy of the set at 1e20, where detail appears only after 100000 iterations. The
+  // orbit almost repeats every 238 iterations all that time, but is not caught in a cycle.
+  test('shows a deep place with very long orbits, correctly and without staying black', async () => {
+    await page.setViewportSize({ width: 300, height: 200 });
+    await open('explore=1&z=1.83e20&c=-0.5535239138955288977061%2B0.55276729004845306581494i');
+    if (!await hasWebGPU()) return;
+    await page.waitForFunction(() => {
+      const { progress } = explorer.exploreMode;
+      return progress?.full && progress.iterations > 250000;
+    }, null, { timeout: 60000 });
+    // Computed with 45 digits: [x, y, smooth count]
+    const exact = [[70, 165, 176680.3], [256, 48, 158891.2], [27, 14, 125943.5],
+      [54, 28, 126270.2], [10, 76, 115964.9], [81, 42, 185872.1], [151, 8, 122839.7],
+      [64, 105, 199686.6]];
+    const values = await page.evaluate(async points => {
+      const mode = explorer.exploreMode;
+      const layer = await new Promise(resolve => {
+        mode.onlayer = resolve;
+        mode.worker.postMessage({ type: 'readLayer' });
+      });
+      return points.map(([x, y]) => layer.values[y * layer.width + x]);
+    }, exact);
+    exact.forEach(([, , count], i) =>
+      expect(Math.abs(values[i] / count - 1)).toBeLessThan(0.002));
+  }, TEST_TIMEOUT);
+
   test('a click zooms in 3 times at that point, a drag or a long press does not', async () => {
     await open('explore=1&c=-0.7463+0.1102i&z=20');
     if (!await hasWebGPU()) return;

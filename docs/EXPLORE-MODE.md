@@ -43,9 +43,10 @@ Pixels that no layer knows yet are drawn black, with one exception. A coarse lay
 
 The path of the movie is known in advance, so the renderer computes *frames* ahead of the camera: layers with pixels 1.5 times as wide as those of the screen, one for each doubling of the size. They all use the reference orbit of the deepest place. The zoom keeps one point fixed on the screen, so each frame lies inside the next one, and the frames ahead always cover the edges.
 
-- **Before it starts**, it computes frames for up to 30 seconds, until the others can be ready in time at full speed, if they take as long as those before. The deepest frames come first, and usually take longest.
+- **How long frames take** is estimated from the reference orbit, when the first frame is ready. Pixels of a view differ only after the difference between two orbits has grown from the size of the view to the size of the set, and the derivative of the reference orbit tells after how many iterations that is. It is most for the deepest frames.
+- **Before it starts**, it computes frames for up to a minute, until every other frame can be ready in time at full speed.
 - **The speed** is chosen then, at most 0.25 doublings per second, to give time to look around. It gets lower when fewer than three frames are ahead, but never higher, even though the last frames are quick to compute.
-- **A frame is ready** when less than 0.1% of its pixels are left, when twice as many iterations change less than that, or after 6 seconds. The pixels that are left are drawn as inside. In a deep place, none escape for thousands of iterations, so this counts only once some are known.
+- **A frame is ready** when less than 0.1% of its pixels are left, when twice as many iterations change less than that, or 6 seconds after a tenth of them is known. The pixels that are left are drawn as inside. In a deep place, none escape for thousands of iterations, so this counts only once some are known. A frame that has no picture after 40 seconds is given up.
 - **Frames fade into each other** at their edges, and before a finer one is dropped. Otherwise they look like rectangles, because the inner ones are sharper.
 
 Frames are kept until the next movie, so the way back needs no computing.
@@ -54,7 +55,13 @@ Frames are kept until the next movie, so the way back needs no computing.
 
 The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a quad-double reference orbit, rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points, so inside tiny deep copies of the set, black pixels may never be proven. Those are followed for a million iterations. And short cycles are found by not skipping for 64 iterations after each checkpoint.
 
-The GPU gets one batch at a time. `BatchSizer` aims for 8 ms while the camera moves and 30 ms at rest. A batch never has fewer than 64 iterations for a pixel of the screen (16 while you move the camera): every batch has some fixed cost, which is large while other pages use the GPU, and smaller batches would get almost nothing done.
+An orbit near the boundary of the set can come back to its checkpoint thousands of times without being caught in a cycle. Once the period is known, the shader skips from one return to the next, and gets the derivatives for the certificate from the blocks of the `SkipTable`.
+
+At a new place, a coarse picture with 1/36 of the pixels comes first. In deep places the full one can take many seconds.
+
+The GPU gets one batch at a time. A batch is a number of *steps* for each pixel, and skipping counts as one step, however many iterations it covers. So pixels get ahead of each other, and wait at the end of the reference orbit until it is longer.
+
+`BatchSizer` aims for 8 ms while the camera moves, 30 ms at rest, and 150 ms when a picture takes longer than a second or a movie is prepared. Every batch has some fixed cost, which is large while other pages use the GPU, so batches also have a least number of steps. With fewer, they would get almost nothing done.
 
 The GPU runs threads in groups that take as long as their slowest pixel. In grainy places slow pixels are everywhere, so the renderer lists the unknown pixels again each time a tenth of them is done, and computes only that list. This made frames there more than three times as fast.
 
