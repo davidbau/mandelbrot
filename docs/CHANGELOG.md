@@ -249,6 +249,8 @@ of a page with four such views take at most about 0.5 GB, more than 1.2 GB befor
 
 **January 2027: no black screen between the modes.** On entering explore mode, the picture of the last view stays until there is a better one. On leaving, the last view shows the picture from explore mode until its own pixels are computed, which takes 1 to 2 seconds for deep places.
 
+**January 2027: medium depths.** With pixels of about 1e-10 to 1e-12, explore mode finishes 1.5 to 2.6 times as fast (0.59 to 0.22 s in one view, 1.03 to 0.66 s in another). Jumps with polynomials now have 17 terms with powers of both `dz` and `dc`, so they also work where `dc` is not tiny compared with `dz`.
+
 Known limits: explore mode needs WebGPU. It was not tested on real touch screens or in Safari.
 
 ## Technical Milestones

@@ -200,13 +200,14 @@ describe('PolynomialTable', () => {
       table.addPoint(re, im);
     }
     expect(table.blocks).toBe(linear.blocks);
-    let usable = 0, largest = 0, worst = 0;
+    let usable = 0, largest = 0, worst = 0, wide = 0;
     for (const { index, start, length, a, b } of blocksOf(linear, 0)) {
       const row = table.data.slice(
         index * PolynomialTable.FIELDS, (index + 1) * PolynomialTable.FIELDS);
       const reach = 2 ** row[22];
       if (reach < 1e-30) continue;
       usable++;
+      if (row[23] >= -6) wide++;
       largest = Math.max(largest, reach / Math.hypot(...points[start]));
       for (const angle of [0, 1, 2, 3, 4, 5]) {
         const u = [0.99 * Math.cos(angle), 0.99 * Math.sin(angle)];
@@ -227,9 +228,9 @@ describe('PolynomialTable', () => {
         expect(error / Math.hypot(...dz)).toBeLessThan(2 ** -22);
 
         // With the largest dc for which the GPU uses the block, at dz of different sizes
-        for (const part of [1, 2 ** -3, 2 ** -8]) {
+        for (const part of [0.9, 2 ** -3, 2 ** -8]) {
           const start_dz = first.map(x => x * part), v = u.map(x => x * part);
-          const ratio = 2 ** Math.min(-12, row[23] - 2 * Math.log2(part));
+          const ratio = 2 ** Math.min(-4, row[23]);
           const size = ratio * Math.hypot(...times(a, start_dz)) / Math.hypot(...b);
           const dc = [size * Math.cos(angle * 2 + 1), size * Math.sin(angle * 2 + 1)];
           let exact = start_dz;
@@ -241,13 +242,23 @@ describe('PolynomialTable', () => {
             sum = times([sum[0] + row[2 * k - 2], sum[1] + row[2 * k - 1]], v);
           }
           const own = times(times(a, start_dz), [1 + sum[0], sum[1]]);
-          const [x, y] = times([row[24], row[25]], v), shift = times(times(b, dc), [1 + x, y]);
+          const q = times(times(b, dc), [a[0], -a[1]]).map(x => x / Math.hypot(...a) ** 2 / reach);
+          let mixed = [0, 0], at = 24;
+          for (let j = 1, qj = [1, 0]; j <= 3; j++, qj = times(qj, q)) {
+            for (let i = j === 1 ? 1 : 0; i + j <= 7; i++, at += 2) {
+              let term = times([row[at], row[at + 1]], qj);
+              for (let k = 0; k < i; k++) term = times(term, v);
+              mixed = [mixed[0] + term[0], mixed[1] + term[1]];
+            }
+          }
+          const shift = times(times(b, dc), [1 + mixed[0], mixed[1]]);
           const off = Math.hypot(own[0] + shift[0] - exact[0], own[1] + shift[1] - exact[1]);
           worst = Math.max(worst, off / Math.hypot(...exact));
         }
       }
     }
     expect(worst).toBeLessThan(2 ** -21);
+    expect(wide / usable).toBeGreaterThan(0.5);  // dc may be 1/64 of dz in most blocks
     expect(usable).toBeGreaterThan(20);
     expect(largest).toBeGreaterThan(0.01);  // Much more than the 1e-7 of linear blocks
   });
