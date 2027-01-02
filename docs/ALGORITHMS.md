@@ -141,7 +141,7 @@ The beauty of rebasing is that it *avoids* glitches rather than detecting and co
 
 While `dz` is tiny, `dz²` is lost in rounding, and an iteration is linear in both `dz` and `dc`: `dz_next = A·dz + B·dc`, with `A = 2Z` and `B = 1`. Two linear steps in a row make one linear step, so any block of iterations can be replaced by a single one, as long as `|dz|` stays below a radius `R`.
 
-`SkipTable` computes `A`, `B` and `R` for blocks of 8, 16, 32, ... iterations of the reference orbit. It joins pairs of blocks, and grows along with the orbit. The WebGPU perturbation boards look up the longest block that fits. `R` is chosen so that the error stays within float32 rounding, and so that the pixel can neither escape nor need rebasing inside the block.
+`SkipTable` computes `A`, `B` and two radii, for `dz` and for `dc`, for blocks of 8, 16, 32, ... iterations of the reference orbit. It joins pairs of blocks, and grows along with the orbit. The WebGPU perturbation boards look up the longest block that fits. `R` is chosen so that the error stays within float32 rounding, and so that the pixel can neither escape nor need rebasing inside the block.
 
 A skip never passes an iteration where the pixel could be compared with its checkpoint, so cycle detection is unchanged. Once a pixel is being tracked for the attraction certificate, every iteration is computed. The CPU and WebGL boards do not skip, so the CPU boards remain an exact reference for tests.
 

@@ -7925,9 +7925,9 @@ class QDCpuBoard extends Board {
 // While dz is tiny, dz^2 is lost in rounding, and an iteration is linear in dz and dc:
 //   dz' = A * dz + B * dc,  with A = n * Z^(n-1) and B = 1
 // Two linear steps in a row make one linear step, so blocks of 8, 16, 32, ... iterations
-// each need only one A, one B, and the radius R that |dz| must stay below. Below R, the
+// each need only one A, one B, and the radii R and S. Where |dz| / R + |dc| / S < 1, the
 // error is within float32 rounding, z cannot escape, and z is not near 0 (where the pixel
-// would be rebased).
+// would be rebased). So one table serves pixels at any distance from the reference point.
 //
 // For the attraction certificate, each block also has the second derivative A2 of these steps
 // with respect to dz.
@@ -7937,14 +7937,13 @@ class QDCpuBoard extends Board {
 // reference orbit. The block that ends after u groups of 8 is preceded by
 // 2u - popcount(u) - 1 - (number of larger blocks that end there).
 class SkipTable {
-  // A re, A im, B re, B im, exponent of A, exponent of B, log2 R, exponent of A2, A2 re, A2 im
-  static FIELDS = 10;
+  // A re, A im, B re, B im, exponent of A, exponent of B, log2 R, log2 S, A2 re, A2 im,
+  // exponent of A2, unused
+  static FIELDS = 12;
   static PRECISION = 2 ** -24;
 
-  // dcMax is the largest |dc| of any pixel
-  constructor(exponent, dcMax) {
+  constructor(exponent) {
     this.exponent = exponent;
-    this.dcMax = dcMax;
     this.points = 0;      // Reference points added, starting at index 1
     this.blocks = 0;
     this.uploaded = 0;    // How many of them a board has copied to the GPU
@@ -7980,25 +7979,27 @@ class SkipTable {
     const ar = (cr * re - ci * im) / (exponent - 1), ai = (cr * im + ci * re) / (exponent - 1);
     const size = Math.hypot(re, im);
     const radius = Math.min(SkipTable.PRECISION * 2 * size / (exponent - 1), 2 - size);
-    return { ar, ai, br: 1, bi: 0, cr, ci, radius: Math.max(0, radius) };
+    return { ar, ai, br: 1, bi: 0, cr, ci, radius: Math.max(0, radius), dcRadius: Infinity };
   }
 
   // First x, then y
   join(x, y) {
-    const growth = Math.hypot(x.ar, x.ai);
-    const radius = Math.min(x.radius,
-      (y.radius - Math.hypot(x.br, x.bi) * this.dcMax) / growth);
+    // |A dz + B dc| / R + |dc| / S < 1 for y, in terms of dz and dc before x
+    const radius = Math.min(x.radius, y.radius / Math.hypot(x.ar, x.ai));
+    const dcRadius = Math.min(x.dcRadius,
+      1 / (Math.hypot(x.br, x.bi) / y.radius + 1 / y.dcRadius));
     const squareR = x.ar * x.ar - x.ai * x.ai, squareI = 2 * x.ar * x.ai;
     return {
       cr: y.cr * squareR - y.ci * squareI + y.ar * x.cr - y.ai * x.ci,
       ci: y.cr * squareI + y.ci * squareR + y.ar * x.ci + y.ai * x.cr,
       ar: y.ar * x.ar - y.ai * x.ai, ai: y.ar * x.ai + y.ai * x.ar,
       br: y.ar * x.br - y.ai * x.bi + y.br, bi: y.ar * x.bi + y.ai * x.br + y.bi,
-      radius: radius > 0 ? radius : 0  // Also when it is not a number
+      radius: radius > 0 && dcRadius > 0 ? radius : 0,  // Also when one is not a number
+      dcRadius
     };
   }
 
-  store({ ar, ai, br, bi, cr, ci, radius }) {
+  store({ ar, ai, br, bi, cr, ci, radius, dcRadius }) {
     const { FIELDS } = SkipTable;
     const at = this.blocks++ * FIELDS;
     if (at >= this.data.length) {
@@ -8009,8 +8010,9 @@ class SkipTable {
     // Separate exponents, because these can be far beyond the range of a float32
     const aExponent = Math.floor(Math.log2(Math.max(Math.abs(ar), Math.abs(ai))));
     const bExponent = Math.floor(Math.log2(Math.max(Math.abs(br), Math.abs(bi))));
-    if (radius === 0 || !isFinite(aExponent) || !isFinite(bExponent)) {
-      this.data[at + 6] = -1e9;  // Never usable
+    if (!isFinite(aExponent) || !isFinite(bExponent)) {
+      this.data[at + 5] = 1e9;   // Never usable, also not with a polynomial
+      this.data[at + 6] = -1e9;
       return;
     }
     const aScale = 2 ** -aExponent, bScale = 2 ** -bExponent;
@@ -8020,14 +8022,15 @@ class SkipTable {
     this.data[at + 3] = bi * bScale;
     this.data[at + 4] = aExponent;
     this.data[at + 5] = bExponent;
-    this.data[at + 6] = Math.log2(radius);
+    this.data[at + 6] = Math.max(-1e9, Math.log2(radius));  // It can be 0
+    this.data[at + 7] = Math.max(-1e9, Math.min(1e9, Math.log2(dcRadius)));
     const cExponent = Math.floor(Math.log2(Math.max(Math.abs(cr), Math.abs(ci))));
     if (!isFinite(cExponent)) {
-      this.data[at + 7] = 1e9;  // Not usable for the certificate
+      this.data[at + 10] = 1e9;  // Not usable for the certificate
       return;
     }
     const cScale = 2 ** -cExponent;
-    this.data[at + 7] = cExponent;
+    this.data[at + 10] = cExponent;
     this.data[at + 8] = cr * cScale;
     this.data[at + 9] = ci * cScale;
   }
@@ -8041,8 +8044,8 @@ class SkipTable {
 class AnchorTable extends SkipTable {
   static NEAR_ZERO = 1e-3;
 
-  constructor(exponent, dcMax) {
-    super(exponent, dcMax);
+  constructor(exponent) {
+    super(exponent);
     this.start = 1;       // Of the block that is not complete yet
     this.starts = [];     // Per block, its first point, and how many iterations it has
     this.lengths = [];
@@ -8066,6 +8069,256 @@ class AnchorTable extends SkipTable {
   }
 }
 
+// Blocks of every length from the start of the reference orbit, where pixels are after every
+// rebase. So one step covers what takes about ten aligned blocks.
+//
+// Longer blocks have smaller radii. At some length, no pixel is near enough to the reference
+// point to use them, and the table ends. It goes on when there are smaller pixels.
+class PrefixTable extends SkipTable {
+  static MAX_BLOCKS = 1 << 17;
+
+  constructor(exponent) {
+    super(exponent);
+    this.dcLeast = Infinity;  // The smallest |dc| that matters
+  }
+
+  isFull() {
+    return this.blocks >= PrefixTable.MAX_BLOCKS || (this.group !== null &&
+      (this.group.radius === 0 || this.group.dcRadius < this.dcLeast));
+  }
+
+  addPoint(re, im) {
+    const step = this.step(re, im);
+    this.group = this.group ? this.join(this.group, step) : step;
+    this.points++;
+    this.store(this.group);
+  }
+}
+
+// For skipping when dz is not tiny any more.
+//
+// From there on, a pixel needs many more iterations until it escapes or is rebased, and no
+// linear block fits. But a block of iterations is still a polynomial F of dz. So for each block
+// of a SkipTable this has the terms up to dz^12, as
+//   dz' = A * dz * (1 + r2 * u + r3 * u^2 + ... + r12 * u^11) + B * dc,  with u = dz / R
+//
+// The radius R must be safe, or the jump would miss an iteration where the pixel has to be
+// rebased. So there is a larger radius G. While |dz| <= G at the start, |dz| stays below half
+// of |Z| at every iteration of the block, by adding up absolute values. There is also a limit M
+// of |F|. By Cauchy's estimate, the term of dz^k is then at most M (|dz| / G)^k, even for
+// terms that are not computed. For that the terms up to dz^20 are computed.
+//
+// In here, a block is { logG, logM, c }: F(G u) = M * (sum of c[k] u^k), so |c[k]| <= 1.
+class PolynomialTable {
+  static TERMS = 12;          // That the GPU uses
+  static KNOWN = 20;          // That are computed
+  static FIELDS = 24;         // r2 ... r12 as complex numbers, log2 R, limit of log2 |dc / dz|
+  static PRECISION = 2 ** -24;
+  static LARGEST = 30;        // |z| during a block. It must not miss an escape
+
+  constructor(exponent) {
+    this.exponent = exponent;
+    this.points = 0;          // Like in a SkipTable, and blocks have the same order
+    this.blocks = 0;
+    this.uploaded = 0;
+    this.data = new Float32Array(1024 * PolynomialTable.FIELDS);
+    this.group = [];
+    this.waiting = [];
+    this.binomials = [1];     // exponent over k
+    for (let k = 1; k <= exponent; k++) {
+      this.binomials.push(this.binomials[k - 1] * (exponent + 1 - k) / k);
+    }
+    const { KNOWN } = PolynomialTable;
+    this.work = new Float64Array(2 * KNOWN + 2);
+    this.sum = new Float64Array(2 * KNOWN + 2);
+  }
+
+  addPoint(re, im) {
+    this.group.push([re, im]);
+    this.points++;
+    if (this.group.length < 8) return;
+    let block = this.smallest(this.group), length = 8;
+    this.group = [];
+    this.store(block, length);
+    let level = 0;
+    for (; this.waiting[level] !== undefined; level++) {
+      block = this.join(this.waiting[level], block);
+      this.waiting[level] = undefined;
+      length *= 2;
+      this.store(block, length);
+    }
+    this.waiting[level] = block;
+  }
+
+  // The most that |dz| can be after a step, if it is r before
+  grown(size, r) {
+    let sum = 0;
+    for (let k = this.exponent; k > 0; k--) {
+      sum = (sum + this.binomials[k] * size ** (this.exponent - k)) * r;
+    }
+    return sum;
+  }
+
+  // A block of a few steps, or null if there is none
+  smallest(points) {
+    const { KNOWN, LARGEST } = PolynomialTable;
+    const sizes = points.map(([re, im]) => Math.hypot(re, im));
+    const limits = sizes.map(size => Math.min(size / 2, LARGEST - size));
+    if (limits.some(limit => !(limit > 1e-280))) return null;
+    // Returns |dz| after the steps, or Infinity if it gets too large on the way
+    const follow = r => {
+      for (let i = 0; i < sizes.length; i++) {
+        if (r > limits[i]) return Infinity;
+        r = this.grown(sizes[i], r);
+      }
+      return r;
+    };
+    // While dz is tiny, each step makes it larger by A. This is the most that G can be
+    let logA = 0, high = Infinity;
+    sizes.forEach((size, i) => {
+      high = Math.min(high, Math.log2(limits[i]) - logA);
+      logA += Math.log2(this.exponent * size ** (this.exponent - 1));
+    });
+    let low = high - 10;
+    if (follow(2 ** low) === Infinity) return null;
+    for (let i = 0; i < 12; i++) {
+      const middle = (low + high) / 2;
+      if (follow(2 ** middle) < Infinity) low = middle; else high = middle;
+    }
+    const logM = Math.log2(follow(2 ** low));
+    let c = new Float64Array(2 * KNOWN + 2);
+    c[2] = 2 ** low;
+    for (const [re, im] of points) {
+      const step = new Float64Array(2 * KNOWN + 2);
+      let pr = 1, pi = 0;     // Powers of the reference point
+      for (let k = this.exponent; k > 0; k--) {
+        if (k <= KNOWN) {
+          step[2 * k] = this.binomials[k] * pr;
+          step[2 * k + 1] = this.binomials[k] * pi;
+        }
+        [pr, pi] = [pr * re - pi * im, pr * im + pi * re];
+      }
+      c = this.compose(step, c);
+    }
+    return this.scaled(c, low, logM, 2 ** -logM);
+  }
+
+  scaled(c, logG, logM, factor) {
+    for (let i = 0; i < c.length; i++) c[i] *= factor;
+    if (!(Math.hypot(c[2], c[3]) > 0) || !isFinite(logG) || !isFinite(logM)) return null;
+    return { logG, logM, c, sizes: Float64Array.from(
+      { length: PolynomialTable.KNOWN + 1 }, (_, k) => Math.hypot(c[2 * k], c[2 * k + 1])) };
+  }
+
+  // The terms of y(x(u)), by Horner's method
+  compose(y, x) {
+    const { KNOWN } = PolynomialTable;
+    let { work, sum } = this;
+    sum.fill(0);
+    for (let k = KNOWN; k > 0; k--) {
+      sum[0] = y[2 * k];
+      sum[1] = y[2 * k + 1];
+      work.fill(0);
+      // It gets multiplied by x another k - 1 times, so higher terms do not matter any more
+      const top = KNOWN - k + 1;
+      for (let i = 0; i < top; i++) {
+        const re = sum[2 * i], im = sum[2 * i + 1];
+        if (re === 0 && im === 0) continue;
+        for (let j = 1; i + j <= top; j++) {
+          const at = 2 * (i + j);
+          work[at] += re * x[2 * j] - im * x[2 * j + 1];
+          work[at + 1] += re * x[2 * j + 1] + im * x[2 * j];
+        }
+      }
+      [work, sum] = [sum, work];
+    }
+    return sum.slice();
+  }
+
+  // The most that |F| / M can be, when |dz| <= t * G
+  static most(sizes, t) {
+    if (t >= 1) return 1;
+    let sum = 0, power = t;
+    for (let k = 1; k < sizes.length; k++, power *= t) sum += sizes[k] * power;
+    return Math.min(1, sum + power / (1 - t));
+  }
+
+  // The largest exponent in a range for which a condition holds, if it does for low
+  static largest(low, high, holds) {
+    if (holds(high)) return high;
+    for (let i = 0; i < 14; i++) {
+      const middle = (low + high) / 2;
+      if (holds(middle)) low = middle; else high = middle;
+    }
+    return low;
+  }
+
+  // First x, then y
+  join(x, y) {
+    if (!x || !y) return null;
+    const { most, largest, KNOWN } = PolynomialTable;
+    // G gets smaller by 2^log, so that what comes out of x is small enough for y
+    const room = y.logG - x.logM;
+    if (room < -900) return null;
+    const limit = 2 ** room, fits = log => most(x.sizes, 2 ** log) <= limit;
+    const high = Math.min(0, room - Math.log2(x.sizes[1]));
+    const low = [high - 4, high - 64].find(fits);
+    if (low === undefined) return null;
+    const log = largest(low, high, fits);
+    const inner = new Float64Array(2 * KNOWN + 2);
+    let factor = 2 ** -room;
+    for (let k = 1; k <= KNOWN; k++) {
+      factor *= 2 ** log;
+      inner[2 * k] = x.c[2 * k] * factor;
+      inner[2 * k + 1] = x.c[2 * k + 1] * factor;
+    }
+    const most_y = most(y.sizes, most(x.sizes, 2 ** log) / limit);
+    return this.scaled(
+      this.compose(y.c, inner), x.logG + log, y.logM + Math.log2(most_y), 1 / most_y);
+  }
+
+  // The logarithm of R / G: where the first 12 terms are as accurate as a float32, and the
+  // others are together at most half of the first, so that they do not cancel it
+  reach({ sizes }) {
+    const { TERMS, KNOWN, PRECISION, largest } = PolynomialTable;
+    const accurate = log => {
+      const t = 2 ** log;
+      let used = 0, left = 0, power = t;
+      for (let k = 2; k <= KNOWN; k++, power *= t) {
+        if (k <= TERMS) used += sizes[k] * power; else left += sizes[k] * power;
+      }
+      return used <= 0.5 * sizes[1] && left + power / (1 - t) <= PRECISION * sizes[1];
+    };
+    const high = Math.min(-1e-6, Math.log2(PRECISION * sizes[1]) / KNOWN);
+    const low = [high - 6, -60].find(accurate);
+    return low === undefined ? -Infinity : largest(low, high, accurate);
+  }
+
+  store(block, length) {
+    const { FIELDS, TERMS, PRECISION } = PolynomialTable;
+    const at = this.blocks++ * FIELDS;
+    if (at >= this.data.length) {
+      const larger = new Float32Array(this.data.length * 2);
+      larger.set(this.data);
+      this.data = larger;
+    }
+    const log = block ? this.reach(block) : -Infinity;
+    this.data[at + 22] = -1e9;  // Never usable
+    if (log === -Infinity) return;
+    const { c, logG, sizes } = block, size2 = sizes[1] ** 2;
+    let factor = 1 / size2;
+    for (let k = 2; k <= TERMS; k++) {
+      factor *= 2 ** log;
+      this.data[at + 2 * k - 4] = (c[2 * k] * c[2] + c[2 * k + 1] * c[3]) * factor;
+      this.data[at + 2 * k - 3] = (c[2 * k + 1] * c[2] - c[2 * k] * c[3]) * factor;
+    }
+    this.data[at + 22] = logG + log;
+    // B also changes with dz, by less than about its size times the length. So B dc must be
+    // that much smaller than A dz. The GPU adds log2 |A / B|, from the SkipTable
+    this.data[at + 23] = Math.log2(PRECISION / length);
+  }
+}
+
 // WGSL to look up the longest usable block in a SkipTable.
 const WGSL_SKIP = `
   struct SkipBlock {
@@ -8073,9 +8326,10 @@ const WGSL_SKIP = `
     b: vec2<f32>,
     a_exponent: f32,
     b_exponent: f32,
-    log2_radius: f32,
-    a2_exponent: f32,
+    log2_radius: f32,         // Of dz...
+    log2_dc_radius: f32,      // ...and of dc, see block_applies()
     a2: vec2<f32>,
+    a2_exponent: f32,
   }
   struct Skip {
     length: u32,  // 0 if no block can be used
@@ -8084,8 +8338,20 @@ const WGSL_SKIP = `
 
   @group(0) @binding(5) var<storage, read> skip_blocks: array<SkipBlock>;
 
+  // |dz| / R < 1/2 and |dc| / S < 1/2, so that their sum is less than 1
+  fn block_applies(log2_radius: f32, log2_dc_radius: f32, log2_dz: f32, log2_dc: f32) -> bool {
+    return log2_dz + 1.0 < log2_radius && log2_dc + 1.0 < log2_dc_radius;
+  }
+
+  // At most sqrt(2) too large
+  fn log2_norm(v: vec2<f32>) -> f32 { return log2(max(max(abs(v.x), abs(v.y)), 1e-37)) + 0.5; }
+
+  fn skip_block_index(end: u32, level: u32) -> u32 {
+    return 2u * end - countOneBits(end) - 1u - (countTrailingZeros(end) - level);
+  }
+
   // points is the number of reference points in the table, from index 1
-  fn find_skip(ref_iter: u32, max_length: u32, log2_dz: f32, points: u32) -> Skip {
+  fn find_skip(ref_iter: u32, max_length: u32, log2_dz: f32, log2_dc: f32, points: u32) -> Skip {
     var best = Skip(0u, 0u);
     if (ref_iter == 0u || ((ref_iter - 1u) & 7u) != 0u) { return best; }
     let start = (ref_iter - 1u) / 8u;
@@ -8093,8 +8359,9 @@ const WGSL_SKIP = `
       let groups = 1u << level;
       let end = start + groups;
       if ((start & (groups - 1u)) != 0u || groups * 8u > max_length || end * 8u > points) { break; }
-      let block = 2u * end - countOneBits(end) - 1u - (countTrailingZeros(end) - level);
-      if (log2_dz >= skip_blocks[block].log2_radius) { break; }
+      let block = skip_block_index(end, level);
+      if (!block_applies(skip_blocks[block].log2_radius, skip_blocks[block].log2_dc_radius,
+          log2_dz, log2_dc)) { break; }
       best = Skip(groups * 8u, block);
     }
     return best;
@@ -8573,6 +8840,8 @@ const QDReferenceOrbitMixin = (Base) => class extends Base {
 // proven to be inside.
 class OrbitReturns {
   static LEAST = 512;           // Shorter ones would leave little room to skip iterations
+  static APART = -10;           // log2 of the distance from which long skips are impossible
+  static SLOW_GROWTH = 1 / 50;  // Of log2 |dz/dc| per iteration, as in an attracting cycle
   static TINY = -20;            // log2 |z|
 
   // orbit has a BigReferenceOrbitMixin
@@ -8619,10 +8888,16 @@ class OrbitReturns {
     this.follow();
     const { points: last, period, growth } = this;
     if (last % period !== 0) return null;
-    const to = last - Math.ceil(OrbitReturns.LEAST / period) * period;
+    const { LEAST, APART, SLOW_GROWTH } = OrbitReturns;
+    const grown = Math.log2(Math.hypot(growth.re, growth.im)) + growth.exponent;
+    const spread = Math.log2(radius) + grown;
+    // While the orbits of the view are together, pixels can skip thousands of iterations if the
+    // orbit is that long. Later it should be short, to fit in the cache of the GPU.
+    if (period < LEAST && spread < APART && grown > SLOW_GROWTH * last) return null;
+    const lap = Math.ceil(Math.max(LEAST, last / 2) / period) * period;
+    const to = last - (period < LEAST ? lap : period);
     if (to < 0) return null;
     const delta = this.orbit.refDifference(last, to);
-    const spread = Math.log2(radius * Math.hypot(growth.re, growth.im)) + growth.exponent;
     return Math.log2(Math.hypot(...delta)) <= spread ? { to, delta } : null;
   }
 
@@ -14276,7 +14551,7 @@ class GpuZhuoranBaseBoard extends GpuBaseBoard {
 
   // Bring the table for skipping iterations up to the end of the reference orbit.
   uploadSkipTable() {
-    this.skipTable ??= new SkipTable(this.config.exponent, this.radius());
+    this.skipTable ??= new SkipTable(this.config.exponent);
     this.uploadTable(this.skipTable, 'skipBlocks');
   }
 
@@ -14796,6 +15071,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         var checkpoint_bb_i = pixels[index].ckpt_bbi;
         let dcr = pixels[index].dcr;
         let dci = pixels[index].dci;
+        let log2_dc = log2_norm(vec2<f32>(dcr, dci));
         var tracking = pixels[index].tracking;
         var attraction = Attraction(
           vec2<f32>(pixels[index].der_r, pixels[index].der_i),
@@ -14921,9 +15197,8 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             if (params.loop_enabled != 0u) {
               room = stop_at(room, ref_iter, params.loop_threshold);
             }
-            // The norm is at most sqrt(2) times the largest part
-            let log2_dz = log2(max(max(abs(dzr), abs(dzi)), 1e-37)) + 0.5;
-            skip = find_skip(ref_iter, room, log2_dz, params.ref_orbit_length - 1u);
+            skip = find_skip(ref_iter, room, log2_norm(vec2<f32>(dzr, dzi)), log2_dc,
+              params.ref_orbit_length - 1u);
           }
           if (skip.length > 0u) {
             let block = skip_blocks[skip.block];
@@ -15421,7 +15696,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   // Also the blocks between the points near 0. Call this before uploadIters().
   uploadSkipTable() {
     super.uploadSkipTable();
-    this.anchorTable ??= new AnchorTable(this.config.exponent, this.radius());
+    this.anchorTable ??= new AnchorTable(this.config.exponent);
     this.uploadTable(this.anchorTable, 'anchorBlocks');
   }
 
@@ -15784,6 +16059,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         var bb = Scaled(vec2<f32>(pixel.bbr, pixel.bbi), pixel.bb_scale);
         var checkpoint_bb = Scaled(vec2<f32>(pixel.ckpt_bbr, pixel.ckpt_bbi), pixel.ckpt_scale);
         let dc = Scaled(vec2<f32>(pixel.dcr, pixel.dci), params.initial_scale);
+        let log2_dc = log2_norm(dc.v) + f32(dc.scale);
         var tracking = pixel.tracking;
         var attraction = ScaledAttraction(
           Scaled(vec2<f32>(pixel.der_r, pixel.der_i), pixel.der_scale),
@@ -15911,14 +16187,15 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             if (params.loop_enabled != 0u) {
               room = stop_at(room, ref_iter, params.loop_threshold);
             }
-            // The norm is at most sqrt(2) times the largest part
-            let log2_dz = log2(max(max(abs(dz.v.x), abs(dz.v.y)), 1e-37)) + f32(dz.scale) + 0.5;
+            let log2_dz = log2_norm(dz.v) + f32(dz.scale);
             if (ref_iter > 0u && point.anchor_length > 0u && point.anchor_length <= room) {
               block = anchor_blocks[point.anchor_block];
-              if (log2_dz < block.log2_radius) { skip_length = point.anchor_length; }
+              if (block_applies(block.log2_radius, block.log2_dc_radius, log2_dz, log2_dc)) {
+                skip_length = point.anchor_length;
+              }
             }
             if (skip_length == 0u) {
-              let skip = find_skip(ref_iter, room, log2_dz, params.ref_orbit_length - 1u);
+              let skip = find_skip(ref_iter, room, log2_dz, log2_dc, params.ref_orbit_length - 1u);
               skip_length = skip.length;
               block = skip_blocks[skip.block];
             }
@@ -16966,6 +17243,67 @@ class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
   }
 }
 
+// The blocks for skipping iterations, in one GPU buffer: those of a SkipTable, and then of the
+// two other tables. They grow with the reference orbit.
+class ExploreTables {
+  static ANCHORS = (ExploreOrbit.MAX_POINTS + 1) / 4;  // Where the blocks of each table start
+  static PREFIXES = ExploreTables.ANCHORS + Math.ceil(ExploreOrbit.MAX_POINTS / 9);
+
+  constructor(device) {
+    this.device = device;
+    this.buffer = device.createBuffer({
+      size: (ExploreTables.PREFIXES + PrefixTable.MAX_BLOCKS) * SkipTable.FIELDS * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.polynomialBuffer = device.createBuffer({
+      size: ExploreTables.ANCHORS * PolynomialTable.FIELDS * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  }
+
+  reset(exponent) {
+    this.polynomials = new PolynomialTable(exponent);
+    this.skips = new SkipTable(exponent);
+    this.anchors = new AnchorTable(exponent);
+    this.prefixes = new PrefixTable(exponent);
+  }
+
+  // dcLeast is the smallest |dc| that matters. Polynomials take about as long as a deep
+  // reference orbit, and pixels can do without them for a while.
+  extend(orbit, dcLeast, deadline) {
+    const { skips, anchors, prefixes } = this;
+    const point = i => {
+      const z = orbit.getRefOrbit(i);
+      return [orbit.getRefReal(z), orbit.getRefImag(z)];
+    };
+    while (skips.points < orbit.refIterations) {
+      const z = point(skips.points + 1);
+      skips.addPoint(...z);
+      anchors.addPoint(...z);
+    }
+    prefixes.dcLeast = Math.min(prefixes.dcLeast, dcLeast);
+    while (prefixes.points < orbit.refIterations && !prefixes.isFull()) {
+      prefixes.addPoint(...point(prefixes.points + 1));
+    }
+    const { polynomials } = this;
+    while (polynomials.points < orbit.refIterations) {
+      polynomials.addPoint(...point(polynomials.points + 1));
+      if (polynomials.points % 64 === 0 && performance.now() > deadline) break;
+    }
+    this.upload(skips, this.buffer, 0);
+    this.upload(anchors, this.buffer, ExploreTables.ANCHORS);
+    this.upload(prefixes, this.buffer, ExploreTables.PREFIXES);
+    this.upload(polynomials, this.polynomialBuffer, 0);
+  }
+
+  upload(table, buffer, place) {
+    const { FIELDS } = table.constructor;
+    const start = table.uploaded * FIELDS, length = table.blocks * FIELDS - start;
+    if (length === 0) return;
+    this.device.queue.writeBuffer(
+      buffer, place * FIELDS * 4 + start * 4, table.data, start, length);
+    table.uploaded = table.blocks;
+  }
+}
+
 // The camera that shows this many times as much
 function zoomedOut(camera, factor) { return { ...camera, pixel: camera.pixel * factor }; }
 
@@ -17081,15 +17419,18 @@ const WGSL_EXPLORE_VALUES = `
 const EXPLORE_GROUPS_PER_ROW = 256;
 
 // Differences from the reference orbit can be far smaller than a float32, so each pixel has an
-// exponent for its dz. The pixels of ordinary views do without, which is faster.
-const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
+// exponent for its dz. The pixels of ordinary views do without, which is faster. And when
+// pixels are far apart from the start, no polynomial helps, and they do without those.
+const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     WGSL_EXPLORE_VALUES + `
   const DEEP = ${deep};
+  const POLYNOMIALS = ${polynomials};
   const WAIT = 0xffffffffu;
   const ESCAPED = 1u;         // The reference orbit does not go on
   const IN_STEP = 2u;         // It is that of a tiny copy of the set, see ExploreOrbit
   const BAILOUT = 1024.0;     // |z|^2. Larger than 4, so that smooth counts are accurate
   const EXACT_STEPS = 64u;    // After a new checkpoint, look for short cycles without skipping
+  const NOT_ATTRACTED = 4.0;  // But no cycle attracts an orbit near which changes grow this much
 
   struct Params {
     offset: vec2<f32>,        // From the reference point to the center of the layer...
@@ -17106,6 +17447,8 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     jump_delta: vec2<f32>,    // The last point minus that one, in units of 2^jump_scale
     scale: i32,               // 0 if not DEEP, like jump_scale
     jump_scale: i32,
+    prefix_count: u32,        // Blocks of the PrefixTable
+    polynomial_points: u32,   // Reference points in the PolynomialTable, except the last one
   }
   struct Progress {
     unfinished: atomic<u32>,
@@ -17123,6 +17466,8 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     tracking: u32,            // And in the higher bits, the period, or 0 if it is not known
     checkpoint_ref: u32,
     exponents: u32,           // Of der and curv, 16 bits each
+    checkpoint_growth: f32,   // The growth until there, see WGSL_EXPLORE_VALUES
+    attracted: u32,           // 1 if it did not grow much since the checkpoint before
   }
 
   @group(0) @binding(0) var<uniform> params: Params;
@@ -17132,7 +17477,10 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
   @group(0) @binding(4) var<storage, read> orbit: array<ReferencePoint>;
   // Binding 5 is skip_blocks
   @group(0) @binding(6) var<storage, read> list: PixelList;
-  @group(0) @binding(7) var<storage, read> anchor_blocks: array<SkipBlock>;
+  @group(0) @binding(7) var<storage, read> polynomials: array<Polynomial>;
+  // It has the blocks of a SkipTable, and from these places on those of the other tables
+  const ANCHORS = ${ExploreTables.ANCHORS}u;
+  const PREFIXES = ${ExploreTables.PREFIXES}u;
 
   struct ReferencePoint {
     z: vec2<f32>,
@@ -17143,6 +17491,12 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
   struct PixelList {
     count: u32,
     indices: array<u32>,
+  }
+
+  struct Polynomial {         // See PolynomialTable
+    terms: array<vec2<f32>, 11>,
+    log2_radius: f32,
+    log2_dc_part: f32,
   }
 
   var<workgroup> unfinished_here: atomic<u32>;
@@ -17187,12 +17541,81 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     return z + dz.v;
   }
 
+  // The longest usable block from the start of the reference orbit. Longer ones have smaller
+  // radii, so a binary search finds it.
+  fn find_prefix(max_length: u32, log2_dz: f32, log2_dc: f32) -> u32 {
+    var least = 0u;
+    var most = min(max_length, params.prefix_count);
+    var length = most;        // Often the longest one will do
+    while (least < most) {
+      let block = PREFIXES + length - 1u;
+      if (block_applies(skip_blocks[block].log2_radius, skip_blocks[block].log2_dc_radius,
+          log2_dz, log2_dc)) {
+        least = length;
+      } else {
+        most = length - 1u;
+      }
+      length = (least + most + 1u) / 2u;
+    }
+    return least;
+  }
+
+  // The longest block of more than some length whose polynomial is accurate for this dz
+  fn find_polynomial(ref_iter: u32, length: u32, max_length: u32, log2_dz: f32,
+      log2_dc: f32) -> Skip {
+    var best = Skip(0u, 0u);
+    if (((ref_iter - 1u) & 7u) != 0u) { return best; }
+    let start = (ref_iter - 1u) / 8u;
+    for (var level = 0u; level < 20u; level++) {
+      let groups = 1u << level;
+      let end = start + groups;
+      if ((start & (groups - 1u)) != 0u || groups * 8u > max_length ||
+          end * 8u > params.polynomial_points) { break; }
+      if (groups * 8u <= length) { continue; }
+      let block = skip_block_index(end, level);
+      if (log2_dz >= polynomials[block].log2_radius) { break; }
+      let linear = skip_blocks[block];
+      if (log2_dc + linear.b_exponent + 1.0 >
+          log2_dz - 1.0 + linear.a_exponent + polynomials[block].log2_dc_part) { continue; }
+      best = Skip(groups * 8u, block);
+    }
+    return best;
+  }
+
+  // Turns a block into one that is exact at this dz: A dz is the value of the polynomial. If
+  // wanted, a and a2 are its derivatives there. Returns what to multiply dz with.
+  fn use_polynomial(block: ptr<function, SkipBlock>, index: u32, dz: Scaled,
+      derivatives: bool) -> vec2<f32> {
+    let log2_radius = polynomials[index].log2_radius;
+    let u = dz.v * exp2(f32(dz.scale) - log2_radius);
+    let a = (*block).a;
+    var value = vec2<f32>();
+    for (var k = 11u; k > 0u; k--) { value = cmul(value + polynomials[index].terms[k - 1u], u); }
+    value.x += 1.0;
+    if (derivatives) {
+      var first = vec2<f32>();   // Of u * value
+      var second = vec2<f32>();
+      for (var k = 11u; k > 0u; k--) {
+        let term = polynomials[index].terms[k - 1u] * f32(k + 1u);
+        first = cmul(first + term, u);
+        second = cmul(second, u) + term * f32(k);
+      }
+      first.x += 1.0;
+      // The second one is for dz in units of R
+      let exponent = floor(log2_radius);
+      (*block).a = cmul(a, first);
+      (*block).a2 = cmul(a, second) * exp2(exponent - log2_radius);
+      (*block).a2_exponent = (*block).a_exponent - exponent;
+    }
+    return cmul(a, value);
+  }
+
   // Returns the new value of the pixel
   fn iterate(index: u32, dc: vec2<f32>) -> f32 {
     var p = pixels[index];
     if (p.iter == 0u) {
       p = Pixel(dc, vec2<f32>(), vec2<f32>(), vec2<f32>(),
-        1u, 1u | (u32(-params.scale) << 20u), 0u, NOT_TRACKING, 0u, 0u);
+        1u, 1u | (u32(-params.scale) << 20u), 0u, NOT_TRACKING, 0u, 0u, 0.0, 0u);
     }
     // While one of the exponents is always 0, the compiler can leave out what it is for
     var scale = 0;
@@ -17220,11 +17643,13 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
       growth = FIRST_GROWTH * min(0.0,
         log2(params.pixel) + f32(params.scale) + log2(0.5 * f32(params.width)));
     }
+    if (p.iter == 1u) { p.checkpoint_growth = growth; }
     var change = 1.0;         // Square of the factor that is not in growth yet
     // In a tiny copy of the set, put checkpoints only where the reference orbit is near 0. Then
     // the blocks between these points fit exactly between the returns to the checkpoint.
     // Elsewhere, each period would need many small blocks.
     let in_step = (params.orbit_state & IN_STEP) != 0u;
+    let log2_dc = log2_norm(dc) + f32(params.scale);
 
     for (var step = 0u; step < params.steps && p.iter < params.max_iterations; step++) {
       // Wait for more reference points, before the checks below: they must not see the same
@@ -17286,7 +17711,8 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         action = MOVE_CHECKPOINT;
         fib = fibonacci_checkpoints(p.iter + 1u);
         if (tracking == CONFIRMING) { tracking = TRACKING; }
-      } else if (distance <= params.near_checkpoint) {
+      } else if (distance <= params.near_checkpoint && (tracking != NOT_TRACKING ||
+          growth + 0.5 * log2(max(change, 1e-37)) - p.checkpoint_growth < NOT_ATTRACTED)) {
         // In a tiny copy of the set, all of this is far less than the rounding error of z.
         // But when both are measured from the same reference point, dz says how near they are.
         var exact = distance;
@@ -17319,31 +17745,50 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         checkpoint_ref = p.ref_iter;
         checkpoint_z = z;
         p.base_iter = p.iter;
+        let growth_now = growth + 0.5 * log2(max(change, 1e-37));
+        p.attracted = select(0u, 1u, growth_now - p.checkpoint_growth < NOT_ATTRACTED);
+        p.checkpoint_growth = growth_now;
         attraction = attraction_at_checkpoint();
         scaled_attraction = scaled_attraction_at_checkpoint();
       }
 
-      // Skip, but not past an iteration where something must happen
+      // Skip, but not past an iteration where something must happen. The next checkpoint can
+      // wait for the end of a block. Shorter blocks before and after it would cost much more.
       var room = params.max_iterations - p.iter;
       let elapsed = p.iter - p.base_iter;
-      if (!in_step) { room = min(room, fib.y - p.iter); }
       if (tracking != NOT_TRACKING && period > 0u) {
         room = min(room, next_return(elapsed, period) - elapsed);
-      } else if (!in_step && (tracking != NOT_TRACKING || elapsed < EXACT_STEPS)) {
+      } else if (!in_step && (tracking != NOT_TRACKING ||
+          (elapsed < EXACT_STEPS && p.attracted != 0u))) {
         room = 0u;
       }
-      let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-37)) + f32(scale) + 0.5;
+      let log2_dz = log2_norm(p.dz) + f32(scale);
       var done = 0u;
       var block: SkipBlock;
-      if (p.ref_iter > 0u && reference.anchor_length > 0u && reference.anchor_length <= room) {
-        block = anchor_blocks[reference.anchor_block];
-        if (log2_dz < block.log2_radius) { done = reference.anchor_length; }
+      // A block ends at the point after those it contains, which must exist too
+      if (p.ref_iter == 1u) {
+        done = find_prefix(min(room, params.orbit_end - 1u), log2_dz, log2_dc);
+        if (done > 0u) { block = skip_blocks[PREFIXES + done - 1u]; }
+      } else if (p.ref_iter > 1u && reference.anchor_length > 0u &&
+          reference.anchor_length <= room) {
+        block = skip_blocks[ANCHORS + reference.anchor_block];
+        if (block_applies(block.log2_radius, block.log2_dc_radius, log2_dz, log2_dc)) {
+          done = reference.anchor_length;
+        }
       }
-      if (done == 0u) {
-        // A block ends at the point after those it contains, which must exist too
-        let skip = find_skip(p.ref_iter, room, log2_dz, params.orbit_end - 1u);
+      if (done == 0u && p.ref_iter > 1u) {
+        let skip = find_skip(p.ref_iter, room, log2_dz, log2_dc, params.orbit_end - 1u);
         done = skip.length;
         block = skip_blocks[skip.block];
+      }
+      var factor = block.a;
+      if (POLYNOMIALS && p.ref_iter > 0u) {
+        let jump = find_polynomial(p.ref_iter, done, room, log2_dz, log2_dc);
+        if (jump.length > 0u) {
+          done = jump.length;
+          block = skip_blocks[jump.block];
+          factor = use_polynomial(&block, jump.block, Scaled(p.dz, scale), tracking != NOT_TRACKING);
+        }
       }
       if (tracking != NOT_TRACKING) {
         // Without exponents of their own, float32 cannot hold larger derivatives. Some blocks
@@ -17364,8 +17809,8 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         }
       }
       if (done > 0u) {
-        growth += log2(max(length(block.a), 1e-37)) + block.a_exponent;
-        let a_dz = Scaled(complex_multiply(block.a, p.dz), i32(block.a_exponent) + scale);
+        growth += log2(max(length(factor), 1e-37)) + block.a_exponent;
+        let a_dz = Scaled(complex_multiply(factor, p.dz), i32(block.a_exponent) + scale);
         let b_dc = Scaled(complex_multiply(block.b, dc), i32(block.b_exponent) + params.scale);
         if (DEEP) {
           let sum = normalize_scaled(add_scaled(a_dz, b_dc));
@@ -17476,7 +17921,7 @@ const EXPLORE_START_SHADER = WGSL_EXPLORE_VALUES + `
   @group(0) @binding(0) var<uniform> params: Params;
   @group(0) @binding(1) var<storage, read> earlier: array<f32>;
   @group(0) @binding(2) var<storage, read_write> values: array<f32>;
-  @group(0) @binding(3) var<storage, read_write> pixels: array<array<u32, 14>>;
+  @group(0) @binding(3) var<storage, read_write> pixels: array<array<u32, 16>>;
 
   @compute @workgroup_size(8, 8)
   fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -17644,21 +18089,16 @@ const EXPLORE_HISTOGRAM_SHADER = WGSL_EXPLORE_LAYERS + `
 `;
 
 // What it takes to continue computing a layer. The picture and its margins have one each, so
-// that they can take turns. Their skip tables differ because margins are larger.
+// that they can take turns.
 class ExploreWorkspace {
   constructor(device) {
     const { STORAGE, COPY_DST } = GPUBufferUsage;
-    const create = size => device.createBuffer({ size, usage: STORAGE | COPY_DST });
-    const points = ExploreOrbit.MAX_POINTS + 1;
-    this.create = create;
-    this.skipBlocks = create(points / 4 * SkipTable.FIELDS * 4);
-    this.anchorBlocks = create(Math.ceil(points / 9) * SkipTable.FIELDS * 4);
+    this.create = size => device.createBuffer({ size, usage: STORAGE | COPY_DST });
     this.pixels = null;         // State of each pixel
     this.list = null;           // Pixels that are not known yet
     this.layer = null;          // The layer being computed
     this.batchSizer = new BatchSizer();
     this.spentMs = 0;           // Time since the picture was started
-    this.forgetReference();
   }
 
   resize(pixelCount) {
@@ -17668,27 +18108,11 @@ class ExploreWorkspace {
     this.list?.destroy();
     this.list = this.create((pixelCount + 1) * 4);
   }
-
-  forgetReference() {
-    this.layer = null;
-    this.skipTable = null;
-    this.anchorTable = null;
-  }
-
-  // The tables hold for every |dc| up to a limit. A much larger limit than needed is
-  // correct, but skips less.
-  prepareTables(exponent, needed) {
-    const dcMax = this.skipTable?.dcMax ?? 0;
-    if (needed <= dcMax && needed >= dcMax / 16) return;
-    this.skipTable = new SkipTable(exponent, 2 * needed);
-    this.anchorTable = new AnchorTable(exponent, 2 * needed);
-    this.uploadedBlocks = 0;
-    this.uploadedAnchors = 0;
-  }
 }
 
 class ExploreRenderer {
-  static PIXEL_BYTES = 56;
+  static PIXEL_BYTES = 64;
+  static CLOSE_PIXEL = 1e-12; // With smaller ones, polynomials help
   static DEEP_PIXEL = 1e-30;  // With smaller ones, dz needs an exponent, see exploreComputeShader
   static COLOR_COUNT = 4096;
   static LAYERS = 6;          // The picture, a coarse one before it, and the margins. While a
@@ -17763,6 +18187,7 @@ class ExploreRenderer {
     this.context.configure({ device, format: this.format, alphaMode: 'opaque' });
     this.createPipelines();
     this.createBuffers();
+    this.tables = new ExploreTables(device);
     this.picture = new ExploreWorkspace(device);  // Also for the frames of a tour
     this.margin = new ExploreWorkspace(device);
     device.lost.then(({ message }) => send({ type: 'failed', message }));
@@ -17776,8 +18201,12 @@ class ExploreRenderer {
       layout: 'auto',
       compute: { module: device.createShaderModule({ code }), entryPoint: 'main' }
     });
-    this.computePipeline = compute(exploreComputeShader(false));
-    this.deepPipeline = compute(exploreComputeShader(true));
+    // From shallow to deep. Each is for pixels smaller than its size
+    this.computePipelines = [
+      { size: Infinity, deep: false, polynomials: false },
+      { size: ExploreRenderer.CLOSE_PIXEL, deep: false, polynomials: true },
+      { size: ExploreRenderer.DEEP_PIXEL, deep: true, polynomials: true }
+    ].map(variant => ({ ...variant, pipeline: compute(exploreComputeShader(variant)) }));
     this.startPipeline = compute(EXPLORE_START_SHADER);
     this.listPipeline = compute(EXPLORE_LIST_SHADER);
     this.histogramPipeline = compute(EXPLORE_HISTOGRAM_SHADER);
@@ -17794,7 +18223,7 @@ class ExploreRenderer {
     const create = (size, usage) => this.device.createBuffer({ size, usage });
     const points = ExploreOrbit.MAX_POINTS + 1;
     this.buffers = {
-      params: create(64, UNIFORM | COPY_DST),
+      params: create(80, UNIFORM | COPY_DST),
       start: create(32, UNIFORM | COPY_DST),
       listSize: create(16, UNIFORM | COPY_DST),
       scene: create(112, UNIFORM | COPY_DST),
@@ -18079,7 +18508,7 @@ class ExploreRenderer {
   startLayer(space, layer, stride, camera, earlier, { width, height } = this.canvas) {
     const { device } = this;
     layer.start(++this.layersStarted, stride, camera, width, height);
-    this.prepareReference(space, layer);
+    this.prepareReference(layer);
     space.layer = layer;
     space.batchSizer = new BatchSizer();
 
@@ -18113,7 +18542,7 @@ class ExploreRenderer {
 
   // Keep the reference orbit while it is near and precise enough, because a deep one is slow
   // to compute.
-  prepareReference(space, layer) {
+  prepareReference(layer) {
     const radius = Math.hypot(layer.width, layer.height) / 2 * layer.pixel;
     const distance = this.orbit ? Math.hypot(
       qdToNumber(toQDSub(layer.re, this.orbit.re)),
@@ -18121,24 +18550,19 @@ class ExploreRenderer {
     if (distance > 3 * radius || this.orbit.orbit.bits < bitsFor(layer.pixel)) {
       this.orbit = new ExploreOrbit(this.exponent, layer.re, layer.im, layer.pixel);
       this.uploadedPoints = 0;
-      this.picture.forgetReference();
-      this.margin.forgetReference();
+      this.uploadedAnchors = 0;
+      this.tables.reset(this.exponent);
+      this.picture.layer = this.margin.layer = null;
     }
     this.orbit.setRadius(radius);
-    space.prepareTables(this.exponent, radius + Math.min(distance, 3 * radius));
   }
 
   extendReference(space, iterations) {
-    const { orbit, device, buffers } = this;
-    const { skipTable, anchorTable } = space;
-    orbit.extend(iterations, performance.now() + space.batchSizer.targetMs);
+    const { orbit, device, buffers, tables } = this;
+    const deadline = performance.now() + space.batchSizer.targetMs;
+    orbit.extend(iterations, deadline);
     const end = orbit.refIterations;
-    while (skipTable.points < end) {
-      const z = orbit.getRefOrbit(skipTable.points + 1);
-      const re = orbit.getRefReal(z), im = orbit.getRefImag(z);
-      skipTable.addPoint(re, im);
-      anchorTable.addPoint(re, im);
-    }
+    tables.extend(orbit, space.layer.pixel, deadline);
     if (this.uploadedPoints <= end) {
       const points = new Float32Array((end + 1 - this.uploadedPoints) * 4);
       const exponents = new Int32Array(points.buffer);
@@ -18149,22 +18573,11 @@ class ExploreRenderer {
       device.queue.writeBuffer(buffers.orbit, this.uploadedPoints * 16, points);
       this.uploadedPoints = end + 1;
     }
-    this.uploadBlocks(skipTable, space.skipBlocks, space.uploadedBlocks);
-    space.uploadedBlocks = skipTable.blocks;
-    this.uploadBlocks(anchorTable, space.anchorBlocks, space.uploadedAnchors);
-    // Anchors depend only on the orbit, so they are the same for both workspaces
-    for (; space.uploadedAnchors < anchorTable.blocks; space.uploadedAnchors++) {
-      const block = space.uploadedAnchors;
-      device.queue.writeBuffer(buffers.orbit, anchorTable.starts[block] * 16 + 8,
-        new Uint32Array([block, anchorTable.lengths[block]]));
-    }
-  }
-
-  // Blocks before the first one are on the GPU already
-  uploadBlocks(table, buffer, first) {
-    const start = first * SkipTable.FIELDS, length = table.blocks * SkipTable.FIELDS - start;
-    if (length > 0) {
-      this.device.queue.writeBuffer(buffer, start * 4, table.data, start, length);
+    const { blocks, starts, lengths } = tables.anchors;
+    for (; this.uploadedAnchors < blocks; this.uploadedAnchors++) {
+      const block = this.uploadedAnchors;
+      device.queue.writeBuffer(
+        buffers.orbit, starts[block] * 16 + 8, new Uint32Array([block, lengths[block]]));
     }
   }
 
@@ -18208,8 +18621,9 @@ class ExploreRenderer {
     this.extendReference(space, 2 * work.iterations + steps);
 
     this.batchRunning = true;
-    const params = new ArrayBuffer(64);
-    const deep = work.pixel < ExploreRenderer.DEEP_PIXEL;
+    const params = new ArrayBuffer(80);
+    const { deep, pipeline } =
+      this.computePipelines.findLast(({ size }) => work.pixel < size);
     const unit = (...numbers) => deep ? exponentOf(...numbers) : 0;
     const scale = unit(work.pixel), jump = orbit.jump?.delta ?? [0, 0];
     const jumpScale = unit(...jump);
@@ -18221,15 +18635,17 @@ class ExploreRenderer {
       orbit.refIterations, (orbit.refOrbitEscaped ? 1 : 0) + (orbit.returns.isInCopy() ? 2 : 0), work.maxIterations,
       orbit.jump?.to ?? 0xffffffff], 4);
     new Float32Array(params).set(jump.map(x => x * 2 ** -jumpScale), 12);
-    new Int32Array(params).set([scale, jumpScale], 14);
+    const { prefixes, polynomials } = this.tables;
+    new Int32Array(params).set([scale, jumpScale, prefixes.blocks,
+      Math.min(polynomials.points - polynomials.group.length, orbit.refIterations - 1)], 14);
     device.queue.writeBuffer(buffers.params, 0, params);
     const encoder = device.createCommandEncoder();
     if (work.unfinished < 0.9 * work.listed) this.listPixels(encoder, space);
     encoder.clearBuffer(buffers.progress);
     const groups = Math.ceil(work.listed / 64);
-    const pipeline = deep ? this.deepPipeline : this.computePipeline;
     this.dispatch(encoder, pipeline, [buffers.params, space.pixels, work.buffer,
-      buffers.progress, buffers.orbit, space.skipBlocks, space.list, space.anchorBlocks],
+      buffers.progress, buffers.orbit, this.tables.buffer, space.list,
+      this.tables.polynomialBuffer],
       Math.min(groups, EXPLORE_GROUPS_PER_ROW), Math.ceil(groups / EXPLORE_GROUPS_PER_ROW));
     encoder.copyBufferToBuffer(buffers.progress, 0, buffers.progressRead, 0, 12);
     const startTime = performance.now(), orbitEnd = orbit.refIterations;
