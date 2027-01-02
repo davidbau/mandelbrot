@@ -241,11 +241,13 @@ of a page with four such views take at most about 0.5 GB, more than 1.2 GB befor
 | 1e-280 | 1.54 s | 0.47 s |
 | 5e-78, a copy of the set | 0.52 s | 0.43 s |
 | 7e-26, the edge of a copy | 1.78 s | 0.70 s |
-| 1e-9, a spiral | 3.01 s | 2.54 s |
+| 1e-9, the edge of a copy, 75% black | 3.01 s | 2.54 s |
 
 - Pixels that will escape no longer look for a cycle in vain. That took most of the steps.
 - Jumps with polynomials have a term for `dz * dc`, so they also work with pixels of 1e-12 to 1e-17.
 - The last pixels of the screen do not wait for the tiles around it.
+
+**January 2027: no black screen between the modes.** On entering explore mode, the picture of the last view stays until there is a better one. On leaving, the last view shows the picture from explore mode until its own pixels are computed, which takes 1 to 2 seconds for deep places.
 
 Known limits: explore mode needs WebGPU. It was not tested on real touch screens or in Safari.
 

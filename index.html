@@ -132,6 +132,7 @@ body.starting div#b_0:after { display: flex; position: absolute;
 #explore canvas { width: 100%; height: 100%; display: block; cursor: grab;
   touch-action: none; }
 #explore canvas:active { cursor: grabbing; }
+#explore .explore-cover { position: absolute; inset: 0; object-fit: contain; pointer-events: none; }
 #explore .explore-hint { position: absolute; left: 50%; bottom: 30px; max-width: 90%;
   transform: translateX(-50%); padding: 8px 16px; border-radius: 18px;
   background: rgba(0, 0, 0, 0.6); color: white; pointer-events: none;
@@ -5108,7 +5109,9 @@ class ExploreMode {
     document.querySelector('.toast')?.remove();
     const { grid } = this.explorer;
     const visible = grid.views.filter((view, k) => view && !grid.hiddencanvas(k));
-    this.region = visible.reduce((a, b) => b.sizesQD[0] <= a.sizesQD[0] ? b : a).sizesQD;
+    const view = visible.reduce((a, b) => b.sizesQD[0] <= a.sizesQD[0] ? b : a);
+    this.region = view.sizesQD;
+    this.progress = null;
     this.moved = false;
     this.focus = [0, 0];       // The point that zooms keep in place
     this.tour = null;
@@ -5116,6 +5119,7 @@ class ExploreMode {
     this.pointers = new Map();
     this.colors = new ExploreColors();
     this.createElements();
+    this.coverWith(grid.canvas(grid.views.indexOf(view)));
     this.startWorker();
     grid.scheduler.pauseComputation(true);
     if (!document.fullscreenElement) {
@@ -5141,8 +5145,36 @@ class ExploreMode {
     // Continue at the same place. The back button returns to the previous views.
     if (this.moved) {
       const region = this.tour ? this.tour.region : this.currentRegion();
-      grid.updateLayout({ hidden: [], sizes: this.pathTo(region) });
+      const picture = this.tour ? null : this.takePicture();
+      const sizes = this.pathTo(region);
+      grid.updateLayout({ hidden: [], sizes });
+      // Until the last view is computed, its unknown pixels show the picture from here
+      if (picture) {
+        const { style } = document.getElementById(`b_${sizes.length - 1}`);
+        style.backgroundImage = `url(${picture})`;
+        style.backgroundSize = '100% 100%';
+      }
     }
+  }
+
+  // Show the picture of a view of the grid until there is a better one, see frame()
+  coverWith(canvas) {
+    this.cover = this.element.querySelector('.explore-cover');
+    this.cover.width = canvas.width;
+    this.cover.height = canvas.height;
+    this.cover.getContext('2d').drawImage(canvas, 0, 0);
+  }
+
+  // The part of the screen that a view of the grid will show, as the URL of an image
+  takePicture() {
+    const { aspectRatio } = this.config;
+    const width = Math.min(this.width, this.height * aspectRatio), height = width / aspectRatio;
+    const copy = document.createElement('canvas');
+    copy.width = width;
+    copy.height = height;
+    copy.getContext('2d').drawImage(
+      this.canvas, (width - this.width) / 2, (height - this.height) / 2);
+    return copy.toDataURL('image/jpeg', 0.9);
   }
 
   // How many equal steps of zoom to show between the whole set and a place: about as large
@@ -5163,7 +5195,8 @@ class ExploreMode {
   createElements() {
     this.element = document.createElement('div');
     this.element.id = 'explore';
-    this.element.innerHTML = `<canvas></canvas><div class="explore-hint"></div>
+    this.element.innerHTML = `<canvas></canvas><canvas class="explore-cover"></canvas>
+      <div class="explore-hint"></div>
       <div class="closebox"></div>`;
     this.info = new ExploreInfo(() => this.url());
     this.pointInfo = new ExplorePoint(this);
@@ -5346,6 +5379,9 @@ class ExploreMode {
       this.sendCamera(false);
       this.updateUrl();
     }
+    const { progress } = this;
+    if (this.moved || this.tour ||
+      (progress?.full && progress.unfinished < progress.total / 2)) this.cover.remove();
     const theme = this.config.colorThemesRGBA[this.config.theme];
     const colors = this.colors.advance(ms, theme, this.currentRegion()[0]);
     if (colors) this.worker.postMessage({ type: 'colors', colors }, [colors.buffer]);

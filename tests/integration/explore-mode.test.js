@@ -656,6 +656,59 @@ describe('Explore mode', () => {
     expect(result.close / result.short).toBeGreaterThan(0.99);
   }, TEST_TIMEOUT);
 
+  test('the picture of the last view stays in place on entering and on leaving', async () => {
+    await open('c=-0.7463+0.1102i&z=100');
+    if (!await hasWebGPU()) return;
+    await page.waitForFunction(() => explorer.grid.views.every(view => view?.un === 0));
+    // Compares two pictures as 16 x 16 pixels: the mean difference of their colors
+    await page.evaluate(() => {
+      const small = image => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 16;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(image, 0, 0, 16, 16);
+        return ctx.getImageData(0, 0, 16, 16).data;
+      };
+      window.difference = (a, b) => {
+        const [x, y] = [small(a), small(b)];
+        return x.reduce((sum, value, i) => sum + Math.abs(value - y[i]), 0) / x.length;
+      };
+    });
+    const entering = await page.evaluate(() => {
+      const last = explorer.grid.canvas(explorer.grid.views.length - 1);
+      explorer.exploreMode.start();
+      const { cover } = explorer.exploreMode;
+      const blank = document.createElement('canvas');
+      return { shown: cover.isConnected, same: difference(cover, last),
+        blank: difference(cover, blank) };
+    });
+    expect(entering.shown).toBe(true);
+    expect(entering.same).toBeLessThan(1);
+    expect(entering.blank).toBeGreaterThan(20);
+    await finished();
+    await page.waitForFunction(() => !explorer.exploreMode.cover.isConnected);
+
+    await page.mouse.move(80, 60);
+    await page.mouse.wheel(0, -200);
+    await page.waitForFunction(() => explorer.exploreMode.moved);
+    await finished();
+    await page.evaluate(() => explorer.exploreMode.stop());
+    const path = await page.evaluate(() => [...document.querySelectorAll('#grid > div')]
+      .map(({ style }) => style.backgroundImage.slice(0, 20)));
+    expect(path.pop()).toMatch(/^url\("data:image/);
+    expect(path.every(image => image === '')).toBe(true);
+    await page.waitForFunction(() => !explorer.grid.currentUpdateProcess &&
+      explorer.grid.views.every(view => view?.un === 0));
+    const off = await page.evaluate(async () => {
+      const last = explorer.grid.canvas(explorer.grid.views.length - 1);
+      const image = new Image();
+      image.src = last.parentElement.style.backgroundImage.slice(5, -2);
+      await image.decode();
+      return difference(image, last);
+    });
+    expect(off).toBeLessThan(25);  // The colors depend a little on the other views
+  }, TEST_TIMEOUT);
+
   test('the wheel zooms, the URL follows, and leaving makes a path of views to that place', async () => {
     await open('explore=1&c=-0.7463+0.1102i&z=100');
     if (!await hasWebGPU()) return;
