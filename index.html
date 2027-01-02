@@ -5102,6 +5102,7 @@ class ExploreMode {
     const visible = grid.views.filter((view, k) => view && !grid.hiddencanvas(k));
     this.region = visible.reduce((a, b) => b.sizesQD[0] <= a.sizesQD[0] ? b : a).sizesQD;
     this.moved = false;
+    this.focus = [0, 0];       // The point that zooms keep in place
     this.tour = null;
     this.wasFullscreen = !!document.fullscreenElement;
     this.pointers = new Map();
@@ -5180,7 +5181,8 @@ class ExploreMode {
       e.preventDefault();
       if (this.pointers.size > 0) return;
       this.stopTour();
-      this.camera?.zoom(e.scale / this.gestureScale, ...this.point(e));
+      this.focus = this.point(e);
+      this.camera?.zoom(e.scale / this.gestureScale, ...this.focus);
       this.gestureScale = e.scale;
       this.moved = this.cameraChanged = true;
     });
@@ -5291,7 +5293,11 @@ class ExploreMode {
       Math.sqrt(this.maxPixels / (clientWidth * clientHeight)));
     this.width = Math.floor(clientWidth * this.ratio);
     this.height = Math.floor(clientHeight * this.ratio);
-    this.worker.postMessage({ type: 'resize', width: this.width, height: this.height });
+    // Pixels of the picture are at most as large as those of the screen. On fine screens, they
+    // are about as large.
+    const sharpness = this.ratio >= 2 ? Math.SQRT2 : 1;
+    this.worker.postMessage(
+      { type: 'resize', width: this.width, height: this.height, sharpness });
     const [size, re, im] = this.region;
     this.camera = new ExploreCamera(
       re, im, this.pixelFor(size), 4 * this.pixelFor(this.config.firstsize));
@@ -5341,7 +5347,8 @@ class ExploreMode {
     const velocity = this.pointers.size > 0 ? this.drag.velocity : this.camera.velocity;
     const ahead = moving ? this.camera.ahead(ExploreMode.AHEAD_MS, velocity) : null;
     this.moving = moving;
-    this.worker.postMessage({ type: 'camera', camera: this.camera.position(), ahead });
+    this.worker.postMessage(
+      { type: 'camera', camera: this.camera.position(), ahead, focus: this.focus });
     this.info.setPlace(this.config.firstsize / this.currentRegion()[0], this.center());
   }
 
@@ -5402,6 +5409,7 @@ class ExploreMode {
   // One pointer drags. With two, their middle drags, and the distance between them zooms.
   onpointermove(e) {
     if (e.pointerType === 'mouse') this.pointInfo.setMouse(e);
+    this.focus = this.point(e);
     if (!this.pointers.has(e.pointerId)) return;
     if (this.tap) {
       const { x, y } = this.tap;
@@ -5414,6 +5422,7 @@ class ExploreMode {
     const right = before.middle[0] - after.middle[0], up = before.middle[1] - after.middle[1];
     this.camera.pan(right, up);
     if (this.pointers.size > 1) {
+      this.focus = after.middle;
       this.camera.zoom(after.spread / before.spread, ...after.middle);
     }
     const ms = Math.max(1, e.timeStamp - this.drag.time);
@@ -5457,7 +5466,8 @@ class ExploreMode {
     const speed = e.ctrlKey ? ExploreMode.PINCH_SPEED : ExploreMode.WHEEL_SPEED;
     const zoom = Math.min(1, Math.max(-1, -distance * speed));
     this.stopTour();
-    this.camera.zoomSmoothly(Math.exp(zoom), ...this.point(e));
+    this.focus = this.point(e);
+    this.camera.zoomSmoothly(Math.exp(zoom), ...this.focus);
   }
 
   onkeydown(e) {
@@ -5476,7 +5486,10 @@ class ExploreMode {
       if (!zoom && !direction) return;
       e.preventDefault();
       this.stopTour();
-      if (zoom) this.camera.zoomSmoothly(zoom, 0, 0);
+      if (zoom) {
+        this.focus = [0, 0];
+        this.camera.zoomSmoothly(zoom, 0, 0);
+      }
       const speed = 0.2 * this.height / ExploreCamera.GLIDE_MS;  // Go a fifth of the screen
       if (direction) this.camera.glide(...direction.map(x => x * speed));
     }
@@ -17165,13 +17178,15 @@ class FractalWorker {
 // page (see ExploreMode) handles input and colors. This worker computes and draws, so that
 // the page never waits for a deep reference orbit.
 //
-// ExploreRenderer computes pictures as layers. While the camera moves it computes coarse
-// layers quickly, one after the other. When the camera rests it computes a layer with every
-// pixel. Each frame draws the best layers, moved and scaled to where the camera is now.
+// ExploreRenderer computes tiles of 128 x 128 pixels, at levels that are a factor of 2 apart,
+// and keeps them while there is room. Each frame draws the best ones, moved and scaled to
+// where the camera is now. ExploreFutures predicts where the user will look, from what they
+// did in the last minute, and the GPU computes what will make most pixels right there. Maps
+// and the frames of the movie are layers: areas of any size, each at a place of its own.
 //
-// Every pixel of a layer is iterated from the start. The one exception is a pixel at
-// exactly the same point c as in an earlier layer, after a drag. Nothing is guessed from
-// nearby pixels or from other zoom levels.
+// Every pixel is iterated as far as it takes, from the start. The values of a tile are also
+// used in the tiles one level up and down, which have pixels at exactly the same points c.
+// Nothing is guessed from nearby pixels.
 
 // The reference orbit, in quad-double precision. All pixels are computed as small
 // differences from it. It does not have the links between nearby points that boards use.
@@ -17304,62 +17319,303 @@ class ExploreTables {
   }
 }
 
-// The camera that shows this many times as much
-function zoomedOut(camera, factor) { return { ...camera, pixel: camera.pixel * factor }; }
+// Predicts where the user will look, from what they did in the last minute.
+//
+// Each prediction replays a part of that minute from where the camera is now. So someone who
+// lingers will probably go on to linger, and someone who zooms in will be deeper soon. The
+// renderer computes what makes most pixels right over all of these futures together.
+class ExploreFutures {
+  static MEMORY_MS = 60000;
+  static STEP_MS = 100;       // Time between two records
+  // Times from now that count, in ms. What is needed later counts less, because there is still
+  // time for it after what is needed now.
+  static HORIZONS = [0, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000];
+  static SOON_MS = 250;
+  static REPLAYS = 6;         // Parts of the past to replay, for each of these times
+  static DOUBT_MS = 5000;     // The past counts as much as the guesses below after this time
+  // What someone does of whom nothing is known yet: stay, zoom in, zoom out, or move. These
+  // keep a small weight, so that an idle GPU prepares for them.
+  static GUESSES = [
+    { weight: 0.95, zoom: 0, pan: [0, 0] }, { weight: 0.02, zoom: 1, pan: [0, 0] },
+    { weight: 0.01, zoom: -1, pan: [0, 0] }, { weight: 0.005, zoom: 0, pan: [1, 0] },
+    { weight: 0.005, zoom: 0, pan: [-1, 0] }, { weight: 0.005, zoom: 0, pan: [0, 1] },
+    { weight: 0.005, zoom: 0, pan: [0, -1] }];
 
-// One computed picture: a smooth iteration count per pixel. 0 means not known yet, and
-// INSIDE that the pixel is proven to be in the set.
-class ExploreLayer {
+  constructor() { this.past = []; }
+
+  // focus is the point of the screen that zooms keep in place, in pixels to the right of the
+  // center, and above it
+  record(time, camera, focus, moving) {
+    const { past } = this, { MEMORY_MS, STEP_MS } = ExploreFutures;
+    if (past.length > 0 && time - past.at(-1).time < STEP_MS) return;
+    past.push({ time, camera, focus, moving });
+    while (time - past[0].time > MEMORY_MS) past.shift();
+  }
+
+  // What happened between two records, as { zoom, pan }: the doublings, and how far the camera
+  // went besides, in pixels of the first one.
+  static moveBetween({ camera: a, focus }, { camera: b }) {
+    const zoom = Math.log2(a.pixel / b.pixel), part = 1 - 2 ** -zoom;
+    const right = qdToNumber(toQDSub(b.re, a.re)) / a.pixel;
+    const up = qdToNumber(toQDSub(b.im, a.im)) / a.pixel;
+    return { zoom, pan: [right - part * focus[0], up - part * focus[1]] };
+  }
+
+  // Where the camera gets by this move: its pixels in units of those now, and its center in
+  // such pixels to the right of that now, and above it
+  static after({ zoom, pan }, focus) {
+    const size = 2 ** -zoom;
+    return { size, right: pan[0] + (1 - size) * focus[0], up: pan[1] + (1 - size) * focus[1] };
+  }
+
+  // Returns [{ weight, size, right, up }]. The weights add up to 1.
+  predict(time, focus, moving, { width, height }) {
+    const { HORIZONS, REPLAYS, DOUBT_MS, STEP_MS, GUESSES } = ExploreFutures;
+    const futures = [{ weight: 0, size: 1, right: 0, up: 0 }];  // The first is to stay
+    const add = (weight, move) => {
+      const stays = Math.abs(move.zoom) < 0.01 && Math.hypot(...move.pan) < 2;
+      if (stays) futures[0].weight += weight;
+      else futures.push({ weight, ...ExploreFutures.after(move, focus) });
+    };
+    const { past } = this, steps = past.length;
+    const shares = HORIZONS.map(horizon => 1 / (horizon + ExploreFutures.SOON_MS));
+    const all = shares.reduce((a, b) => a + b, 0);
+    for (const [k, horizon] of HORIZONS.entries()) {
+      const share = shares[k] / all;
+      if (horizon === 0) {
+        futures[0].weight += share;
+        continue;
+      }
+      // Records that began like now, and from which enough time has passed
+      const later = Math.round(horizon / STEP_MS);
+      const starts = [];
+      for (let i = 0; i + later < steps; i++) if (past[i].moving === moving) starts.push(i);
+      const known = starts.length * STEP_MS / (starts.length * STEP_MS + DOUBT_MS);
+      const count = Math.min(REPLAYS, starts.length);
+      for (let k = 1; k <= count; k++) {
+        // The last one is the latest, and counts like all others together
+        const i = starts[Math.round(k * starts.length / count) - 1];
+        const part = count === 1 ? 1 : k === count ? 0.5 : 0.5 / (count - 1);
+        add(share * known * part, ExploreFutures.moveBetween(past[i], past[i + later]));
+      }
+      const distance = Math.min(1, horizon / 1000);
+      for (const { weight, zoom, pan } of GUESSES) {
+        add(share * (1 - known) * weight, { zoom: zoom * distance,
+          pan: [pan[0] * distance * width / 2, pan[1] * distance * height / 2] });
+      }
+    }
+    return futures;
+  }
+}
+
+// Where tiles are. A tile is a square of pixels at one level. Level 0 has the pixels of the
+// view where this started, and each next level has pixels of half the size. All points of a
+// level are also points of the next one, so their values can be copied.
+//
+// A place is a fixed-point number of pixels of level 0. Far from the start it is a long
+// number, so tiles have small numbers that count from an origin near the camera.
+class ExploreGrid {
+  static SIZE = 128;          // Pixels of a tile, in each direction
+  static BITS = 1300;         // For places, enough for the deepest level
+  static FARTHEST = 1 << 20;  // Largest number of a tile
+  static LEVELS = 1 << 10;    // To make keys
+
+  // The points are a third of a pixel from the center, so that none is on the real axis.
+  // There, points take forever, and would look like a line.
+  constructor({ re, im, pixel }) {
+    const { BITS } = ExploreGrid;
+    this.pixel = pixel;
+    this.bigPixel = doubleToBig(pixel, BITS);
+    const third = this.bigPixel / 3n;
+    this.re = doublesToBig(re, BITS) + third;
+    this.im = doublesToBig(im, BITS) + third;
+    this.origin = [0n, 0n];
+  }
+
+  // Columns go to the right, and rows go down
+  placeOf({ re, im }) {
+    const { BITS } = ExploreGrid;
+    return [(doublesToBig(re, BITS) - this.re << BigInt(BITS)) / this.bigPixel,
+      (this.im - doublesToBig(im, BITS) << BigInt(BITS)) / this.bigPixel];
+  }
+
+  // The nearest point of the level with pixels of this size. Measured from there, all others
+  // are at whole numbers of pixels, which a float32 holds exactly.
+  nearestPoint({ re, im }, pixel) {
+    const bits = ExploreGrid.BITS - this.levelFor(pixel), shift = BigInt(bits);
+    const [right, down] = this.placeOf({ re, im }).map(x =>
+      bigToDouble((x + (1n << shift - 1n) >> shift << shift) - x, ExploreGrid.BITS) * this.pixel);
+    return { re: toQDAdd(re, right), im: toQDAdd(im, -down) };
+  }
+
+  pixelAt(level) { return this.pixel * 2 ** -level; }
+
+  // The first level whose pixels are not larger than this
+  levelFor(pixel) { return Math.ceil(Math.log2(this.pixel / pixel) - 1e-6); }
+
+  shiftAt(level) { return BigInt(ExploreGrid.BITS - level + Math.log2(ExploreGrid.SIZE)); }
+
+  // A place, in pixels of this level from the corner of tile 0, 0
+  positionAt(level, place) {
+    const shift = this.shiftAt(level);
+    return place.map((x, axis) =>
+      bigToDouble(x - (this.origin[axis] >> shift << shift), ExploreGrid.BITS - level));
+  }
+
+  // The same for the first pixel of a tile, as a place
+  placeOfTile({ level, column, row }) {
+    const shift = this.shiftAt(level);
+    return [column, row].map((n, axis) => (this.origin[axis] >> shift) + BigInt(n) << shift);
+  }
+
+  // From the first place to the second, as a number
+  distance(from, to) {
+    return from.map((x, axis) => bigToDouble(to[axis] - x, ExploreGrid.BITS) * this.pixel);
+  }
+
+  // The numbers of the tile one level up that contains this one, and in which quarter
+  parentOf({ level, column, row }) {
+    const shift = this.shiftAt(level);
+    const [oddColumn, oddRow] = this.origin.map(x => Number((x >> shift) & 1n));
+    return { level: level - 1, column: (column + oddColumn) >> 1, row: (row + oddRow) >> 1,
+      quarter: ((column + oddColumn) & 1) + 2 * ((row + oddRow) & 1) };
+  }
+
+  childrenOf({ level, column, row }) {
+    const shift = this.shiftAt(level + 1);
+    const [oddColumn, oddRow] = this.origin.map(x => Number((x >> shift) & 1n));
+    return [0, 1, 2, 3].map(quarter => ({ level: level + 1,
+      column: 2 * column - oddColumn + (quarter & 1), row: 2 * row - oddRow + (quarter >> 1) }));
+  }
+
+  isNear({ column, row }) {
+    return Math.max(Math.abs(column), Math.abs(row)) < ExploreGrid.FARTHEST / 2;
+  }
+
+  static keyOf({ level, column, row }) {
+    const { FARTHEST, LEVELS } = ExploreGrid;
+    return ((level + LEVELS / 2) * 2 * FARTHEST + column + FARTHEST) * 2 * FARTHEST +
+      row + FARTHEST;
+  }
+
+  // Count tiles from here. Changes the numbers of these tiles, and returns those that still
+  // have any.
+  moveOrigin(place, tiles) {
+    const places = tiles.map(tile => this.placeOfTile(tile));
+    this.origin = place;
+    return tiles.filter((tile, i) => {
+      const shift = this.shiftAt(tile.level);
+      [tile.column, tile.row] = places[i].map((x, axis) =>
+        Number((x >> shift) - (place[axis] >> shift)));
+      return this.isNear(tile);
+    });
+  }
+}
+
+// Pixels that are computed together: a tile, or a layer.
+class ExploreArea {
   // After this many iterations, pixels that are not known yet are shown as black. Only the
   // picture goes on, and colors those that escape later. At 2^29 the shader stops, because
   // its numbers of iterations would soon not fit in 32 bits.
   static MANY_ITERATIONS = (1 << 20) - 1;
   static MAX_ITERATIONS = 1 << 29;
+  static FEWEST = 1e-3;       // At least this part of the pixels is expected to finish
 
-  constructor(buffer) {
-    this.buffer = buffer;
-    this.order = 0;                    // 0 while nothing was computed for it
+  constructor(width, height, maxIterations) {
+    this.width = width;
+    this.height = height;
+    this.total = width * height;
+    this.maxIterations = maxIterations;
+    this.unfinished = this.total;
+    this.deepest = 1;                  // Most iterations of a pixel
     this.done = false;
+    this.restart();
   }
 
-  start(order, stride, camera, width, height) {
-    this.order = order;                // Later layers have higher numbers
-    this.stride = stride;              // Width of a pixel of this layer, in screen pixels
-    this.width = Math.ceil(width / stride);
-    this.height = Math.ceil(height / stride);
-    this.pixel = camera.pixel * stride;
-    this.re = camera.re;
-    this.im = camera.im;
-    this.maxIterations = stride === 1 ?
-      ExploreLayer.MAX_ITERATIONS : ExploreLayer.MANY_ITERATIONS;
+  // Forget how far the pixels are, but not the values of those that are known
+  restart() {
+    this.pages = [];                   // Where the states of its pixels are, see StatePages
+    this.fresh = true;                 // They must be initialized
     this.iterations = 1;               // Every unfinished pixel got this far, or further
-    this.deepest = 1;                  // Most iterations of a pixel
-    this.unfinished = this.width * this.height;
-    this.listed = Infinity;            // Length of the list of unknown pixels
-    this.done = false;
-    this.givenUp = false;              // It is shown, though some pixels are not known
-    this.zoomOut = 1;                  // More for a margin, see computeMargin()
-    this.checked = { iterations: 500, unfinished: Infinity };
-    this.startTime = performance.now();
-    this.foundTime = this.startTime;   // When a pixel was finished last
+    this.steps = 0;                    // For each pixel. A skip is one step
+    this.halfSteps ??= null;           // After how many of them half of the pixels were known
+    this.expect(this.unfinished);
+    this.finishing = 1;                // Part of the unfinished that the last doubling finished
+  }
+
+  // So many of its pixels are not known from other tiles
+  expect(unfinished) {
+    this.started = unfinished;
+    this.checked = { steps: 0, unfinished };
+  }
+
+  record(steps, unfinished, iterations, deepest) {
+    this.steps += steps;
+    this.iterations = iterations;
+    this.unfinished = unfinished;
+    this.deepest = Math.max(this.deepest, deepest);
+    this.done = unfinished === 0 || iterations >= this.maxIterations;
+    if (unfinished < this.started / 2) this.halfSteps ??= this.steps;
+    const { checked } = this;
+    if (this.steps >= 2 * checked.steps) {
+      this.finishing = 1 - unfinished / Math.max(1, checked.unfinished);
+      this.checked = { steps: this.steps, unfinished };
+    }
   }
 
   // In a deep place, no pixel escapes in the first thousands of iterations. Until enough of
   // them are known, the others say nothing about being inside.
-  hasPicture() { return this.unfinished < 0.9 * this.width * this.height; }
+  hasPicture() { return this.unfinished < 0.9 * this.total; }
 
   // Whether the pixels that are not known count as inside
-  looksDone() { return this.done || this.iterations >= ExploreLayer.MANY_ITERATIONS; }
+  looksDone() { return this.done || this.iterations >= ExploreArea.MANY_ITERATIONS; }
+
+  // Threads that the GPU needs for it. It runs them in groups, and the unfinished pixels are
+  // in the first ones.
+  lanes() { return 64 * Math.ceil(this.unfinished / 64); }
+
+  // The part of its unfinished pixels that one more step will finish, about. Before half of
+  // them are known, those of other areas tell when that will be.
+  rate(typicalSteps) {
+    const { steps } = this;
+    if (this.halfSteps === null) return 1 / Math.max(typicalSteps - steps, steps / 2, 16);
+    return Math.max(ExploreArea.FEWEST, this.finishing) / Math.max(steps, 16);
+  }
+}
+
+class ExploreTile extends ExploreArea {
+  constructor({ level, column, row }) {
+    super(ExploreGrid.SIZE, ExploreGrid.SIZE, ExploreArea.MAX_ITERATIONS);
+    this.level = level;
+    this.column = column;
+    this.row = row;
+    this.slot = null;                  // Where its values are, or null before it starts
+    this.need = 0;                     // See ExploreRenderer.findNeeds()
+    this.neededTime = 0;
+  }
+}
+
+// A picture of its own: a map, a frame of a tour, or what was on the screen before a tour.
+class ExploreLayer extends ExploreArea {
+  constructor(buffer, camera, width, height) {
+    super(width, height, ExploreArea.MANY_ITERATIONS);
+    this.buffer = buffer;
+    this.pixel = camera.pixel;
+    this.re = camera.re;
+    this.im = camera.im;
+    this.givenUp = false;              // It is shown, though some pixels are not known
+    this.startTime = performance.now();
+  }
 
   // Whether hardly any pixels are left, or doing twice as many iterations hardly helped, so
   // that they are probably inside.
   settles() {
-    const { iterations, unfinished, checked } = this;
-    const few = 0.001 * this.width * this.height;
+    const { iterations, unfinished, settled = { iterations: 500, unfinished: Infinity } } = this;
+    const few = 0.001 * this.total;
     if (unfinished < few) return true;
-    if (iterations < 2 * checked.iterations) return false;
-    this.checked = { iterations, unfinished };
-    return this.hasPicture() && checked.unfinished - unfinished < few;
+    if (iterations < 2 * settled.iterations) return false;
+    this.settled = { iterations, unfinished };
+    return this.hasPicture() && settled.unfinished - unfinished < few;
   }
 
   // How far the camera is to the right and above the center of this layer, in its pixels.
@@ -17370,23 +17626,1130 @@ class ExploreLayer {
     ];
   }
 
-  shows(camera) {
-    const [right, up] = this.offsetTo(camera);
-    return this.pixel === camera.pixel * this.stride && Math.hypot(right, up) < 1e-3;
-  }
-
-  // Whether it fills the screen, which has this size in screen pixels
-  covers(camera, { width, height }) {
-    if (this.order === 0 || !(this.looksDone() || this.hasPicture())) return false;
-    const [right, up] = this.offsetTo(camera).map(Math.abs);
-    const size = camera.pixel / this.pixel / 2;  // Of half a pixel of the screen
-    return right + size * width <= this.width / 2 + 1 && up + size * height <= this.height / 2 + 1;
-  }
-
   // How badly this layer suits the camera: 1 if its pixels are the size of screen pixels.
   mismatch(camera) {
     const ratio = this.pixel / camera.pixel;
     return Math.max(ratio, 1 / ratio);
+  }
+}
+
+// The states of unfinished pixels are in pages of the same size. An area gets smaller ones
+// of its own as its pixels finish, so that the GPU does not run through the others.
+class StatePages {
+  static SIZE = 256;          // Pixels
+
+  constructor(count) { this.free = Array.from({ length: count }, (_, i) => count - 1 - i); }
+
+  static countFor(pixels) { return Math.ceil(pixels / StatePages.SIZE); }
+
+  take(count) { return this.free.splice(this.free.length - count, count); }
+
+  release(area) {
+    this.free.push(...area.pages);
+    area.pages = [];
+  }
+}
+
+class ExploreRenderer {
+  static PIXEL_BYTES = 64;    // For the state of an unfinished pixel
+  static CLOSE_PIXEL = 1e-12; // With smaller ones, polynomials help
+  static DEEP_PIXEL = 1e-30;  // With smaller ones, dz needs an exponent, see exploreComputeShader
+  static COLOR_COUNT = 4096;
+  static MOST_AREAS = 512;    // In a batch
+  static VALUE_SCREENS = 8;   // Keep the values of as many pixels as so many screens have
+  static LEVELS = 8;          // That each view needs, from its sharpest to coarse ones
+  static SHEETS = 15;         // Levels to draw, and then three layers
+  static MOVING_MS = 8;       // Length of a GPU batch while the camera moves...
+  static RESTING_MS = 30;     // ...while it rests...
+  static WAITING_MS = 150;    // ...and when the user waits for a picture, or for a tour
+  static PATIENCE_MS = 1000;  // Waiting starts after this time
+  static TOUR_MS = 12;        // Length of a GPU batch while a tour moves
+  static NEEDS_MS = 100;      // Time between predictions
+  static LEAST_NEED = 0.0003;  // Do not work ahead for less, see findNeeds()
+  static LEAST_STEPS = 32;    // In a batch
+  static LEAST_PIXELS = 8192; // Fewer take the GPU as long as these
+  static HISTOGRAM_MS = 50;   // Time between histograms
+  static TOUR_STRIDE = 1.5;   // Of the frames of a tour
+  static FADE = 0.2;          // Part of the height of a frame that fades into the next
+  static FRAME_MS = 6000;     // Longest time to compute one, once many pixels are known...
+  static EMPTY_FRAME_MS = 40000;  // ...and before that
+  static MAP_MS = 5000;       // Longest time to compute a map, once it has a picture
+
+  static async create(canvas, exponent, send) {
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('WebGPU is not available');
+    const wanted = 6e6 * ExploreRenderer.PIXEL_BYTES;
+    const limit = name => Math.min(adapter.limits[name], Math.max(wanted, 128 << 20));
+    const device = await adapter.requestDevice({ requiredLimits: {
+      maxStorageBufferBindingSize: limit('maxStorageBufferBindingSize'),
+      maxBufferSize: limit('maxBufferSize')
+    }});
+    return new ExploreRenderer(canvas, exponent, send, device);
+  }
+
+  constructor(canvas, exponent, send, device) {
+    this.canvas = canvas;
+    this.pauseUntil = 0;
+    this.visible = true;        // Whether the user can see the page
+    this.exponent = exponent;
+    this.send = send;
+    this.device = device;
+    this.maxBytes = Math.min(
+      device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+    this.maxPixels = Math.floor(this.maxBytes / ExploreRenderer.PIXEL_BYTES);
+    this.camera = null;
+    this.ahead = null;
+    this.focus = [0, 0];
+    this.moving = false;
+    this.futures = new ExploreFutures();
+    this.grid = null;
+    this.tiles = new Map();     // By key, those that have values and those that are needed
+    this.maps = new Map();      // Small pictures that the page asked for, by id
+    this.map = null;            // The one in work
+    this.mapsTurn = false;
+    this.snapshot = null;       // What was on the screen before the tour, as a layer
+    this.tour = [];             // The frames of a tour, as { camera, layer }, from small to large
+    this.tourReady = 0;         // How many of them were computed
+    this.touring = false;       // The camera follows the tour
+    this.orbit = null;
+    this.batchRunning = false;
+    this.overheadMs = 10;       // Time of a batch besides its steps
+    this.histogramTime = 0;
+    this.histogramStale = false;
+    this.histogramRunning = false;
+    this.changed = false;       // Something that is drawn has changed
+    this.restTime = this.foundTime = performance.now();  // When a pixel was finished last
+
+    this.context = canvas.getContext('webgpu');
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    this.context.configure({ device, format: this.format, alphaMode: 'opaque' });
+    this.createPipelines();
+    this.createBuffers();
+    this.tables = new ExploreTables(device);
+    device.lost.then(({ message }) => send({ type: 'failed', message }));
+    device.addEventListener('uncapturederror', ({ error }) =>
+      send({ type: 'failed', message: error.message }));
+  }
+
+  createPipelines() {
+    const { device } = this;
+    const compute = code => device.createComputePipeline({
+      layout: 'auto',
+      compute: { module: device.createShaderModule({ code }), entryPoint: 'main' }
+    });
+    // From shallow to deep. Each is for pixels smaller than its size. msPerStep is for one
+    // step of one pixel, as measured lately.
+    this.variants = [
+      { size: Infinity, deep: false, polynomials: false },
+      { size: ExploreRenderer.CLOSE_PIXEL, deep: false, polynomials: true },
+      { size: ExploreRenderer.DEEP_PIXEL, deep: true, polynomials: true }
+    ].map(variant => ({ ...variant, msPerStep: 1e-6,
+      pipeline: compute(exploreComputeShader(variant)) }));
+    this.startPipeline = compute(EXPLORE_START_SHADER);
+    this.movePipeline = compute(EXPLORE_MOVE_SHADER);
+    this.clearPipeline = compute(EXPLORE_CLEAR_SHADER);
+    this.raisePipeline = compute(EXPLORE_RAISE_SHADER);
+    this.copyPipeline = compute(EXPLORE_COPY_SHADER);
+    this.histogramPipeline = compute(EXPLORE_HISTOGRAM_SHADER);
+    const module = device.createShaderModule({ code: EXPLORE_DRAW_SHADER });
+    this.drawPipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'cover_screen' },
+      fragment: { module, entryPoint: 'main', targets: [{ format: this.format }] }
+    });
+  }
+
+  createBuffers() {
+    const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
+    const create = (size, usage) => this.device.createBuffer({ size, usage });
+    const points = ExploreOrbit.MAX_POINTS + 1;
+    const colors = ExploreRenderer.COLOR_COUNT * 4, progress = ExploreRenderer.MOST_AREAS * 16;
+    this.buffers = {
+      params: create(48, UNIFORM | COPY_DST),
+      scene: create(ExploreRenderer.SHEETS * 48 + 16, UNIFORM | COPY_DST),
+      orbit: create(points * 16, STORAGE | COPY_DST),
+      progress: create(progress, STORAGE | COPY_DST | COPY_SRC),
+      progressRead: create(progress, MAP_READ | COPY_DST),
+      counts: create(colors, STORAGE | COPY_DST | COPY_SRC),
+      countsRead: create(colors, MAP_READ | COPY_DST),
+      colors: create(colors, STORAGE | COPY_DST),
+      noLayer: create(4, STORAGE)
+    };
+  }
+
+  // The page sends the size of the screen in pixels. It never exceeds maxPixels. sharpness is
+  // the size that pixels of the picture may have, in those.
+  resize(width, height, sharpness) {
+    const { STORAGE, COPY_DST, COPY_SRC } = GPUBufferUsage;
+    const { PIXEL_BYTES, VALUE_SCREENS, MOST_AREAS } = ExploreRenderer;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.sharpness = sharpness;
+    this.maps.clear();
+    this.map?.layer.buffer.destroy();
+    this.map = null;
+    this.forgetTour();
+    this.touring = false;
+    this.grid = null;           // The next camera starts a new one
+    this.tiles.clear();
+    this.futures = new ExploreFutures();
+    for (const name of ['values', 'pixels', 'table', 'work']) this.buffers[name]?.destroy();
+    const create = (bytes, usage) => this.device.createBuffer({ size: bytes, usage });
+    const tileBytes = ExploreGrid.SIZE ** 2 * 4;
+    const slots = Math.floor(Math.min(this.maxBytes,
+      Math.max(64 << 20, width * height * 4 * VALUE_SCREENS)) / tileBytes);
+    this.slotCount = slots;
+    this.slots = Array.from({ length: slots }, (_, i) => slots - 1 - i);
+    this.buffers.values = create(slots * tileBytes, STORAGE | COPY_DST | COPY_SRC);
+    const pageBytes = StatePages.SIZE * PIXEL_BYTES;
+    const pages = Math.floor(Math.min(this.maxBytes,
+      Math.max(64 << 20, width * height * PIXEL_BYTES)) / pageBytes);
+    this.pages = new StatePages(pages);
+    this.buffers.pixels = create(pages * pageBytes, STORAGE);
+    // At most, jobs for all parts of new tiles or of a layer, and then for all pages
+    const jobs = Math.max(MOST_AREAS * StatePages.countFor(ExploreGrid.SIZE ** 2), pages) + pages;
+    this.buffers.work = create(MOST_AREAS * 80 + 16 + jobs * 8, STORAGE | COPY_DST);
+    this.tableSize = ExploreRenderer.SHEETS *
+      [width, height].map(n => Math.ceil(2 * n / ExploreGrid.SIZE) + 2).reduce((a, b) => a * b);
+    this.buffers.table = create(this.tableSize * 8, STORAGE | COPY_DST);
+  }
+
+  // camera is { re, im, pixel }: the center in quad-double, and the size of a screen pixel.
+  // While it moves, ahead is where it will be soon. At rest, ahead is null. See
+  // ExploreFutures for the focus.
+  setCamera(camera, ahead, focus) {
+    if (this.moving && ahead === null) this.restTime = performance.now();
+    this.camera = camera;
+    this.ahead = ahead;
+    this.focus = focus;
+    this.moving = ahead !== null;
+    this.grid ??= new ExploreGrid(camera);
+    this.place = this.grid.placeOf(camera);
+    if (!this.grid.isNear(this.tileAt(this.grid.levelFor(camera.pixel) + 2, this.place))) {
+      const kept = this.grid.moveOrigin(this.place, [...this.tiles.values()]);
+      const lost = new Set(this.tiles.values());
+      for (const tile of kept) lost.delete(tile);
+      for (const tile of lost) this.drop(tile);
+      this.tiles = new Map(kept.map(tile => [ExploreGrid.keyOf(tile), tile]));
+    }
+    this.needsStale = this.changed = true;
+  }
+
+  tileAt(level, place) {
+    const [column, row] = this.grid.positionAt(level, place)
+      .map(x => Math.floor(x / ExploreGrid.SIZE));
+    return { level, column, row };
+  }
+
+  // Compute layers for these cameras, in this order. They are kept after the tour, because
+  // they are a good background for what is computed later.
+  startTour(cameras) {
+    this.forgetTour();
+    this.snapshot = this.copyScreen();
+    this.tour = cameras.map(camera => ({ camera, layer: null }));
+    this.tourReady = 0;
+    this.tourNeeds = null;
+    this.touring = true;
+  }
+
+  forgetTour() {
+    for (const { layer } of this.tour) layer?.buffer.destroy();
+    this.tour = [];
+    this.snapshot?.buffer.destroy();
+    this.snapshot = null;
+  }
+
+  endTour() { this.touring = false; }
+
+  setColors(colors) {
+    this.device.queue.writeBuffer(this.buffers.colors, 0, colors);
+    this.changed = true;
+  }
+
+  // Called once per frame
+  update() {
+    if (!this.camera || !this.grid || !this.visible) return;
+    this.futures.record(performance.now(), this.camera, this.focus, this.moving);
+    this.compute();
+    if (this.changed || (this.histogramStale && !this.histogramRunning)) this.draw();
+  }
+
+  // ---------------------------------------------------------------------------
+  // What to compute
+
+  compute() {
+    if (this.batchRunning || !this.grid) return;
+    if (this.touring) {
+      const layer = this.chooseFrame();
+      if (layer) this.computeLayer(layer);
+      if (layer || this.moving) return;
+    }
+    this.findNeeds();
+    const mapLayer = this.chooseMap();
+    const tiles = mapLayer && this.mapsTurn ? [] : this.chooseTiles();
+    this.mapsTurn = tiles.length > 0;
+    if (tiles.length > 0) this.computeTiles(tiles);
+    else if (mapLayer) this.computeLayer(mapLayer);
+  }
+
+  // The next frame of the tour, or null
+  chooseFrame() {
+    const { tour } = this, { layer } = tour[this.tourReady] ?? {};
+    const now = performance.now();
+    if (layer) {
+      const { FRAME_MS, EMPTY_FRAME_MS } = ExploreRenderer;
+      if (layer.hasPicture()) layer.pictureTime ??= now;
+      const late = layer.pictureTime ? now - layer.pictureTime > FRAME_MS :
+        now - layer.startTime > EMPTY_FRAME_MS;
+      if (!layer.done && !late && !layer.settles()) return layer;
+      layer.givenUp = true;
+      this.pages.release(layer);
+      this.tourReady++;
+      this.changed = true;
+      this.tourNeeds ??= this.iterationsNeeded(tour.map(({ camera }) => camera));
+      this.send({ type: 'tourProgress',
+        progress: { ready: this.tourReady, needs: this.tourNeeds } });
+    }
+    const next = tour[this.tourReady];
+    if (!next) return null;
+    const { width, height } = this.canvas, stride = ExploreRenderer.TOUR_STRIDE;
+    next.layer = this.createLayer({ ...next.camera, pixel: next.camera.pixel * stride },
+      Math.ceil(width / stride), Math.ceil(height / stride));
+    return next.layer;
+  }
+
+  createLayer(camera, width, height) {
+    const { STORAGE, COPY_SRC } = GPUBufferUsage;
+    const buffer = this.device.createBuffer({
+      size: width * height * 4, usage: STORAGE | COPY_SRC });
+    return new ExploreLayer(buffer, camera, width, height);
+  }
+
+  // Maps take turns with tiles, once there is something to see
+  chooseMap() {
+    const { map } = this;
+    const busy = this.moving || this.touring || !this.hasPicture;
+    if (map) {
+      const { layer } = map;
+      const late = layer.hasPicture() &&
+        performance.now() - layer.startTime > ExploreRenderer.MAP_MS;
+      if (!busy && !layer.looksDone() && !layer.settles() && !late) return layer;
+      this.pages.release(layer);
+      if (busy) {
+        layer.buffer.destroy();
+      } else {
+        if (this.maps.get(map.id) === map.request) this.maps.delete(map.id);
+        this.sendMap(map);
+      }
+      this.map = null;
+    }
+    const [request] = this.maps.values();
+    if (busy || !request) return null;
+    const layer = this.createLayer(request.camera, request.width, request.height);
+    this.map = { id: request.id, layer, request };
+    return layer;
+  }
+
+  async sendMap({ id, layer, request }) {
+    const values = await this.readValues(layer);
+    layer.buffer.destroy();
+    this.send({ type: 'map', id, camera: request.camera, values });
+  }
+
+  // About how many iterations these views need before their pixels differ: until the
+  // difference between the reference orbit and an orbit at the edge of the view gets to the
+  // size of the set.
+  iterationsNeeded(cameras) {
+    const { orbit, exponent, canvas } = this;
+    const limits = cameras.map(({ pixel }) => -Math.log2(pixel * canvas.width / 2));
+    const needs = limits.map(() => orbit.refIterations);
+    let re = 1, im = 0, doublings = 0;  // dz/dc is (re, im) * 2^doublings
+    let k = limits.length - 1;          // The largest view comes first
+    for (let i = 1; i <= orbit.refIterations && k >= 0; i++) {
+      const size = doublings + Math.log2(Math.hypot(re, im));
+      while (k >= 0 && size >= limits[k]) needs[k--] = i;
+      const z = orbit.getRefOrbit(i);
+      const x = orbit.getRefReal(z), y = orbit.getRefImag(z);
+      let fr = exponent, fi = 0;
+      for (let n = 1; n < exponent; n++) [fr, fi] = [fr * x - fi * y, fr * y + fi * x];
+      [re, im] = [fr * re - fi * im + 2 ** -doublings, fr * im + fi * re];
+      if (Math.hypot(re, im) > 1e100) {
+        re *= 2 ** -300;
+        im *= 2 ** -300;
+        doublings += 300;
+      }
+    }
+    return needs;
+  }
+
+  // Calls visit(column, row, part) for the tiles of a level that a view shows, with the part
+  // of the view that each covers. The view is given in pixels of the level.
+  static eachTile([x, y], width, height, visit) {
+    const { SIZE } = ExploreGrid;
+    const left = x - width / 2, top = y - height / 2;
+    const overlap = (n, start, length) =>
+      Math.min((n + 1) * SIZE, start + length) - Math.max(n * SIZE, start);
+    for (let row = Math.floor(top / SIZE); row * SIZE < top + height; row++) {
+      const part = overlap(row, top, height) / (width * height);
+      for (let column = Math.floor(left / SIZE); column * SIZE < left + width; column++) {
+        visit(column, row, part * overlap(column, left, width));
+      }
+    }
+  }
+
+  // How much each tile would add to what the user sees, now and in all likely futures: the
+  // part of the screen that it covers, times how much sharper it is than the level before.
+  findNeeds() {
+    const now = performance.now();
+    const { NEEDS_MS, LEVELS, LEAST_NEED } = ExploreRenderer;
+    if (now - (this.needsTime ?? -Infinity) < NEEDS_MS && !(this.needsStale && !this.moving)) {
+      return;
+    }
+    const { grid, camera, tiles, place, focus, moving, ahead } = this;
+    const { width, height } = this.canvas;
+    this.needsTime = now;
+    const changed = this.needsStale;
+    this.needsStale = false;
+    const futures = this.futures.predict(now, focus, moving, this.canvas);
+    this.stays = Math.min(1, 1.05 * futures[0].weight);
+    if (ahead) {
+      // The page knows what comes next
+      for (const future of futures) future.weight *= 0.75;
+      futures.push({ weight: 0.25, size: ahead.pixel / camera.pixel,
+        right: qdToNumber(toQDSub(ahead.re, camera.re)) / camera.pixel,
+        up: qdToNumber(toQDSub(ahead.im, camera.im)) / camera.pixel });
+    }
+
+    const needs = new Map(), centers = new Map();
+    for (const future of futures) {
+      const { weight, size, right, up } = future;
+      const pixel = camera.pixel * size;
+      const sharpest = grid.levelFor(pixel * this.sharpness);
+      for (let level = sharpest; level > sharpest - LEVELS; level -= 2) {
+        const scale = pixel / grid.pixelAt(level);     // Pixels of the level per screen pixel
+        if (!centers.has(level)) centers.set(level, grid.positionAt(level, place));
+        const [x, y] = centers.get(level);
+        const center = [x + right * scale / size, y - up * scale / size];
+        const last = level === sharpest - LEVELS + 2;
+        const gain = Math.min(1, scale) - (last ? 0 : Math.min(1, scale / 4));
+        ExploreRenderer.eachTile(center, width * scale, height * scale, (column, row, part) => {
+          if (!grid.isNear({ column, row })) return;
+          const key = ExploreGrid.keyOf({ level, column, row });
+          const need = needs.get(key);
+          if (need) need.sum += weight * gain * part;
+          else needs.set(key, { level, column, row, sum: weight * gain * part,
+            visible: future === futures[0] });
+        });
+      }
+    }
+
+    // Compared with a sharp tile on the screen, if the camera were sure to stay
+    const level = grid.levelFor(camera.pixel * this.sharpness);
+    this.coarseLevel = level - 2;
+    const scale = camera.pixel / grid.pixelAt(level);
+    const least = LEAST_NEED * (ExploreGrid.SIZE / scale) ** 2 / (width * height);
+    for (const [key, tile] of tiles) {
+      tile.need = 0;
+      tile.visible = tile.onScreen = false;
+      if (tile.slot === null) tiles.delete(key);
+    }
+    // At most half of the memory is for what may be needed. The other half keeps places where
+    // the user was.
+    const wanted = [...needs].sort(([, a], [, b]) => b.sum - a.sum)
+      .slice(0, this.slotCount / 2);
+    for (const [key, { sum, visible, ...numbers }] of wanted) {
+      let tile = tiles.get(key);
+      if (!tile && sum < least) continue;
+      if (!tile) tiles.set(key, tile = new ExploreTile(numbers));
+      tile.need = sum;
+      tile.visible = visible;
+      tile.neededTime = now;
+    }
+    // The sharpest ones on the screen
+    this.shown = [];
+    ExploreRenderer.eachTile(centers.get(level), width * scale, height * scale,
+      (column, row) => {
+        const tile = tiles.get(ExploreGrid.keyOf({ level, column, row }));
+        if (!tile) return;
+        tile.onScreen = true;
+        this.shown.push(tile);
+      });
+    if (changed) this.sendProgress();
+  }
+
+  neighbor(numbers) { return this.tiles.get(ExploreGrid.keyOf(numbers)); }
+
+  // What the next step of all pixels of a tile would add, per pixel in its pages
+  priority(tile) {
+    const { parent } = tile;
+    const typical = parent?.halfSteps ?? this.typicalSteps ?? 200;
+    return tile.need * tile.rate(typical) * tile.unfinished / tile.lanes();
+  }
+
+  // The tiles for the next batch, in the order of their priority. So where the user lingers,
+  // all time goes into the pixels that take long. When the user moves around, pixels of other
+  // tiles that take few steps are worth more.
+  chooseTiles() {
+    const now = performance.now();
+    const waiting = [];
+    for (const tile of this.tiles.values()) {
+      if (tile.done || tile.need === 0 || (tile.looksDone() && !tile.onScreen)) continue;
+      // Its children find the values of all its pixels, see raiseValues()
+      if (!tile.onScreen && this.grid.childrenOf(tile)
+          .every(child => this.neighbor(child)?.slot != null)) continue;
+      tile.parent = this.neighbor(this.grid.parentOf(tile));
+      tile.priority = this.priority(tile);
+      waiting.push(tile);
+    }
+    if (waiting.length === 0) return [];
+    // The last few pixels may take forever. They come after all others, and leave the GPU idle
+    // three quarters of the time, and more when none of them gets finished.
+    const late = tile => tile.looksDone() ? 1 : 0;
+    waiting.sort((a, b) => late(a) - late(b) || b.priority - a.priority);
+    if (late(waiting[0]) && now < this.pauseUntil) return [];
+    const variant = this.variantFor(this.grid.pixelAt(waiting[0].level));
+    return waiting.filter(({ level }) => this.variantFor(this.grid.pixelAt(level)) === variant);
+  }
+
+  variantFor(pixel) { return this.variants.findLast(({ size }) => pixel < size); }
+
+  // The length of a batch in ms. Long ones get more done, but delay the next drawing.
+  batchMs() {
+    const R = ExploreRenderer;
+    if (this.moving) return this.touring ? R.TOUR_MS : R.MOVING_MS;
+    const waiting = this.touring ||
+      (!this.looksDone && performance.now() - this.restTime > R.PATIENCE_MS);
+    return waiting ? R.WAITING_MS : R.RESTING_MS;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Memory
+
+  // Forget how far its pixels are
+  stop(area) {
+    this.pages.release(area);
+    area.restart();
+  }
+
+  drop(tile) {
+    this.stop(tile);
+    if (tile.slot !== null) this.slots.push(tile.slot);
+    tile.slot = null;
+  }
+
+  // Make sure that there are so many free pages, by taking them from tiles that are needed
+  // much less than this, or whose last pixels may take forever. They lose how far their pixels
+  // are. Returns whether there are enough.
+  freePages(count, need, chosen = new Set()) {
+    if (this.pages.free.length >= count) return true;
+    const canWait = tile => tile.need < need / 2 || (tile.looksDone() && tile.need <= need);
+    const others = [...this.tiles.values()]
+      .filter(tile => tile.pages.length > 0 && !chosen.has(tile) && canWait(tile))
+      .sort((a, b) => a.need - b.need);
+    for (const tile of others) {
+      this.stop(tile);
+      if (this.pages.free.length >= count) return true;
+    }
+    return false;
+  }
+
+  // A place for values, if needed that of a tile that matters less
+  takeSlot(need, chosen) {
+    if (this.slots.length === 0) {
+      let least = null;
+      for (const tile of this.tiles.values()) {
+        if (tile.slot === null || tile.need >= need || chosen.has(tile)) continue;
+        if (!least || tile.need < least.need ||
+            (tile.need === least.need && tile.neededTime < least.neededTime)) least = tile;
+      }
+      if (!least) return null;
+      this.drop(least);
+      this.tiles.delete(ExploreGrid.keyOf(least));
+    }
+    return this.slots.pop();
+  }
+
+  // Returns whether the tile can be computed now
+  makeRoom(tile, chosen) {
+    if (tile.pages.length > 0) return true;
+    const count = this.pagesFor(tile);
+    if (!this.freePages(count, tile.need, chosen)) return false;
+    if (tile.slot === null) {
+      tile.slot = this.takeSlot(tile.need, chosen);
+      if (tile.slot === null) return false;
+      tile.cleared = false;
+    }
+    tile.pages = this.pages.take(count);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Computing
+
+  computeTiles(waiting) {
+    const { LEAST_STEPS, LEAST_PIXELS, MOST_AREAS } = ExploreRenderer;
+    const variant = this.variantFor(this.grid.pixelAt(waiting[0].level));
+    const work = this.batchMs() / variant.msPerStep;  // Steps of all pixels together
+    const smallest = this.grid.pixelAt(Math.max(...waiting.map(({ level }) => level)));
+    this.prepareReference(
+      this.camera, smallest * Math.hypot(this.canvas.width, this.canvas.height) / 2, smallest);
+    let steps = Math.max(LEAST_STEPS, Math.round(waiting[0].steps / 2));
+    const chosen = new Set();
+    let pixels = 0, full = false;
+    // While the user looks at a place, what is on the screen gets its part of the time first:
+    // as much as it is likely that they stay. This also finishes tiles with few pixels left,
+    // which would always come after new ones. At a new place, one coarse level comes first,
+    // until there is something to see.
+    const coarse = this.hasPicture ? [] : waiting.filter(tile =>
+      tile.visible && tile.level === this.coarseLevel && !tile.hasPicture());
+    const first = new Set(this.moving ? [] :
+      coarse.length > 0 ? coarse : waiting.filter(({ onScreen }) => onScreen));
+    for (const tile of [...first, ...waiting]) {
+      if (chosen.size === MOST_AREAS) break;
+      if (pixels * steps >= (first.has(tile) ? work * this.stays : work)) continue;
+      if (chosen.has(tile)) continue;
+      // Without room for one tile, go on with those that have some
+      if (full && tile.pages.length === 0) continue;
+      if (!this.makeRoom(tile, chosen)) {
+        full = true;
+        continue;
+      }
+      chosen.add(tile);
+      pixels += tile.lanes();
+    }
+    if (chosen.size === 0) return;
+    steps = Math.max(LEAST_STEPS / 2, Math.min(4 * steps, Math.floor(work / pixels)));
+    steps = Math.max(1, Math.min(steps, Math.floor(work / LEAST_PIXELS)));
+    const areas = [...chosen];
+    const numbers = areas.map(tile => {
+      const offset = this.grid.placeOfTile(tile);
+      if (tile.cleared === false) tile.expect(this.expectedUnknown(tile));
+      const start = other => other?.slot == null || other.cleared === false ? 0xffffffff :
+        other.slot * tile.total;
+      const { quarter } = this.grid.parentOf(tile);
+      return { offset, pixel: this.grid.pixelAt(tile.level), values: tile.slot * tile.total,
+        children: this.grid.childrenOf(tile).map(child => start(this.neighbor(child))),
+        parent: start(tile.parent), quarter };
+    });
+    this.runBatch(areas, numbers, this.buffers.values, steps, variant, pixels);
+  }
+
+  // Without tiles in work around it, the number of its unknown pixels is exact
+  pagesFor(tile) {
+    if (tile.slot !== null) return StatePages.countFor(tile.unfinished);
+    const around = [tile.parent, ...this.grid.childrenOf(tile).map(child => this.neighbor(child))];
+    const exact = around.every(other => other?.slot == null || !other.cleared || other.done);
+    return StatePages.countFor(exact ? this.expectedUnknown(tile) : tile.total);
+  }
+
+  // How many pixels of a new tile are not known from the tiles one level up and down, about
+  expectedUnknown(tile) {
+    const known = other => other?.slot == null || !other.cleared ? 0 :
+      1 - other.unfinished / other.total;
+    const children = this.grid.childrenOf(tile).map(child => known(this.neighbor(child)));
+    const fromParent = known(tile.parent) / 4;
+    const unknown = children.reduce(
+      (sum, part) => sum - Math.max(part, fromParent) * tile.total / 4, tile.total);
+    return fromParent > children[0] ? unknown + 1 : unknown;  // The first is not passed down
+  }
+
+  computeLayer(layer) {
+    const { LEAST_STEPS, LEAST_PIXELS } = ExploreRenderer;
+    const { pixel, width, height } = layer;
+    this.prepareReference(layer, Math.hypot(width, height) / 2 * pixel, pixel);
+    const count = StatePages.countFor(layer.total);
+    if (layer.pages.length === 0) {
+      this.freePages(count, Infinity);
+      layer.pages = this.pages.take(count);
+      layer.cleared = true;
+    }
+    const variant = this.variantFor(pixel);
+    const pixels = layer.lanes();
+    const work = this.batchMs() / variant.msPerStep;
+    const steps = Math.max(LEAST_STEPS / 2, Math.floor(work / Math.max(pixels, LEAST_PIXELS)));
+    const [x, y] = this.grid.placeOf(layer);
+    const half = n => doubleToBig((n - 1) / 2 * (pixel / this.grid.pixel), ExploreGrid.BITS);
+    const numbers = [{ offset: [x - half(width), y - half(height)], pixel, values: 0,
+      children: Array(4).fill(0xffffffff), parent: 0xffffffff, quarter: 0 }];
+    this.runBatch([layer], numbers, layer.buffer, steps, variant, pixels);
+  }
+
+  // Keep the reference orbit while it is near and precise enough, because a deep one is slow
+  // to compute. Pixels that continue need the same one.
+  prepareReference(camera, radius, pixel) {
+    const { orbit } = this;
+    const distance = orbit ? Math.hypot(
+      qdToNumber(toQDSub(camera.re, orbit.re)),
+      qdToNumber(toQDSub(camera.im, orbit.im))) : Infinity;
+    if (distance > 6 * radius || orbit.orbit.bits < bitsFor(pixel)) {
+      // Some levels deeper, so that it lasts
+      const { re, im } = this.grid.nearestPoint(camera, pixel);
+      this.orbit = new ExploreOrbit(this.exponent, re, im,
+        Math.max(MIN_PIXEL, pixel * 2 ** -32));
+      this.orbitPlace = this.grid.placeOf({ re, im });
+      this.uploadedPoints = 0;
+      this.uploadedAnchors = 0;
+      this.tables.reset(this.exponent);
+      // All states are differences from the reference orbit
+      const areas = [...this.tiles.values(), this.map?.layer, this.tour[this.tourReady]?.layer];
+      for (const area of areas) if (area?.pages.length > 0) this.stop(area);
+    }
+    this.orbit.setRadius(radius);
+  }
+
+  extendReference(iterations, pixel, ms) {
+    const { orbit, device, buffers, tables } = this;
+    const start = performance.now(), deadline = start + ms;
+    orbit.extend(iterations, deadline);
+    // Pixels skip more at once if the orbit is much longer. That is faster, and more accurate.
+    orbit.extend(32 * iterations, start + Math.min(ms, 16));
+    const end = orbit.refIterations;
+    tables.extend(orbit, pixel, deadline);
+    if (this.uploadedPoints <= end) {
+      const points = new Float32Array((end + 1 - this.uploadedPoints) * 4);
+      const exponents = new Int32Array(points.buffer);
+      for (let i = this.uploadedPoints, at = 0; i <= end; i++, at += 4) {
+        // No anchor starts at a point that is very near 0, so there is room for an exponent
+        [points[at], points[at + 1], exponents[at + 2]] = orbit.scaledPoint(i);
+      }
+      device.queue.writeBuffer(buffers.orbit, this.uploadedPoints * 16, points);
+      this.uploadedPoints = end + 1;
+    }
+    const { blocks, starts, lengths } = tables.anchors;
+    for (; this.uploadedAnchors < blocks; this.uploadedAnchors++) {
+      const block = this.uploadedAnchors;
+      device.queue.writeBuffer(
+        buffers.orbit, starts[block] * 16 + 8, new Uint32Array([block, lengths[block]]));
+    }
+  }
+
+  // Write what the next compute pass works on
+  writeWork(areas, numbers, jobs, newJobs = []) {
+    const { MOST_AREAS } = ExploreRenderer, { orbit, grid, device } = this;
+    const data = new ArrayBuffer(MOST_AREAS * 80 + 16 + (jobs.length + newJobs.length) * 8);
+    const floats = new Float32Array(data), ints = new Int32Array(data);
+    const words = new Uint32Array(data);
+    areas.forEach((area, i) => {
+      const { offset, pixel, values, children, parent, quarter } = numbers[i], at = i * 20;
+      const scale = this.variantFor(pixel).deep ? exponentOf(pixel) : 0;
+      const [right, down] = grid.distance(this.orbitPlace, offset);
+      const whole = x => Math.abs(x - Math.round(x)) < 1e-3 ? Math.round(x) : x;
+      floats.set([whole(right / pixel), whole(-down / pixel), pixel * 2 ** -scale,
+        Math.max(10 * pixel, 1e-6)], at);
+      ints[at + 4] = scale;
+      words.set([values, area.width, area.maxIterations, ...children, parent, quarter], at + 5);
+      const across = area instanceof ExploreLayer ? area.width : this.canvas.width;
+      floats[at + 14] = Math.log2(pixel * across / 2);
+      words.set([area.firstJob, area.height], at + 15);
+    });
+    const at = MOST_AREAS * 20;
+    words.set([jobs.length, newJobs.length], at);
+    words.set([...jobs, ...newJobs].flat(), at + 2);
+    device.queue.writeBuffer(this.buffers.work, 0, data);
+  }
+
+  // For passes that do not compute
+  onlyValues(area, more = {}) {
+    return { offset: this.orbitPlace, pixel: 1, values: (area.slot ?? 0) * area.total,
+      children: [0, 0, 0, 0], parent: 0, quarter: 0, ...more };
+  }
+
+  dispatchJobs(encoder, pipeline, buffers, jobs) {
+    const groups = jobs * StatePages.SIZE / 64;
+    this.dispatch(encoder, pipeline, buffers, Math.min(groups, EXPLORE_GROUPS_PER_ROW),
+      Math.ceil(groups / EXPLORE_GROUPS_PER_ROW));
+  }
+
+  dispatch(encoder, pipeline, buffers, ...groups) {
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.bindGroup(pipeline, buffers));
+    pass.dispatchWorkgroups(...groups);
+    pass.end();
+  }
+
+  bindGroup(pipeline, buffers) {
+    return this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } }))
+    });
+  }
+
+  submit(encode) {
+    const encoder = this.device.createCommandEncoder();
+    encode(encoder);
+    this.device.queue.submit([encoder.finish()]);
+  }
+
+  // The pages of these areas, as jobs for the GPU
+  jobsFor(areas, all) {
+    return areas.flatMap(area => area.pages.map(page => [page, all.indexOf(area)]));
+  }
+
+  // Initialize the pages of areas that start
+  startAreas(areas, numbers, values) {
+    const fresh = areas.filter(area => area.fresh);
+    if (fresh.length === 0) return;
+    const jobs = fresh.flatMap(area => Array.from(
+      { length: StatePages.countFor(area.total) }, (_, part) => [part, areas.indexOf(area)]));
+    const pages = this.jobsFor(fresh, areas);
+    let first = jobs.length;
+    for (const area of fresh) {
+      area.firstJob = first;
+      first += area.pages.length;
+    }
+    this.writeWork(areas, numbers, jobs, pages);
+    const { work, pixels, progress } = this.buffers;
+    this.submit(encoder => {
+      const bytes = ExploreGrid.SIZE ** 2 * 4;
+      for (const area of fresh) {
+        if (area.cleared === false) encoder.clearBuffer(values, area.slot * bytes, bytes);
+        area.cleared = true;
+      }
+      encoder.clearBuffer(progress);
+      this.dispatchJobs(encoder, this.clearPipeline, [work, pixels], pages.length);
+      this.dispatchJobs(encoder, this.startPipeline, [work, values, pixels, progress],
+        jobs.length);
+    });
+    for (const area of fresh) area.fresh = false;
+  }
+
+  // Move the pixels of areas where many are finished to fewer pages. Returns whether there
+  // were any.
+  shrinkAreas(areas, values) {
+    const shrunk = [], old = [], newPages = [];
+    let free = this.pages.free.length;
+    for (const area of areas) {
+      const count = StatePages.countFor(area.unfinished);
+      if (area.fresh || area.pages.length < 2 || count > 0.7 * area.pages.length ||
+          count === 0 || count > free || shrunk.length === ExploreRenderer.MOST_AREAS) continue;
+      free -= count;
+      shrunk.push(area);
+    }
+    if (shrunk.length === 0) return false;
+    const jobs = this.jobsFor(shrunk, shrunk), newJobs = [];
+    for (const area of shrunk) {
+      old.push(...area.pages);
+      area.firstJob = jobs.length + newJobs.length;
+      const pages = this.pages.take(StatePages.countFor(area.unfinished));
+      newJobs.push(...pages.map(page => [page, shrunk.indexOf(area)]));
+      newPages.push(pages);
+    }
+    this.writeWork(shrunk, shrunk.map(area => this.onlyValues(area)), jobs, newJobs);
+    const { work, pixels, progress } = this.buffers;
+    this.submit(encoder => {
+      encoder.clearBuffer(progress);
+      this.dispatchJobs(encoder, this.clearPipeline, [work, pixels], newJobs.length);
+      this.dispatchJobs(encoder, this.movePipeline, [work, values, pixels, progress], jobs.length);
+    });
+    shrunk.forEach((area, i) => { area.pages = newPages[i]; });
+    this.pages.free.push(...old);
+    return true;
+  }
+
+  // Compute some steps of these areas. A step is one iteration, or many that are skipped at
+  // once, so pixels get ahead of each other. The GPU never has more than one batch waiting.
+  async runBatch(areas, numbers, values, steps, variant, pixels) {
+    const { device, buffers, orbit, tables } = this;
+    const batchStart = performance.now(), targetMs = this.batchMs();
+    this.batchRunning = true;
+    // Pixels wait at the end of the reference orbit, so let it be far ahead of the slowest
+    this.extendReference(
+      2 * Math.max(...areas.map(({ iterations }) => iterations)) + steps,
+      Math.min(...numbers.map(({ pixel }) => pixel)), targetMs);
+    this.startAreas(areas, numbers, values);
+    const jobs = this.jobsFor(areas, areas);
+    this.writeWork(areas, numbers, jobs);
+
+    const params = new ArrayBuffer(48);
+    const jump = orbit.jump?.delta ?? [0, 0];
+    const jumpScale = variant.deep ? exponentOf(...jump) : 0;
+    new Uint32Array(params).set([steps, this.exponent, orbit.refIterations,
+      (orbit.refOrbitEscaped ? 1 : 0) + (orbit.returns.isInCopy() ? 2 : 0)]);
+    new Float32Array(params).set(jump.map(x => x * 2 ** -jumpScale), 4);
+    new Uint32Array(params)[6] = orbit.jump?.to ?? 0xffffffff;
+    const { prefixes, polynomials } = tables;
+    new Int32Array(params).set([jumpScale, prefixes.blocks,
+      Math.min(polynomials.points - polynomials.group.length, orbit.refIterations - 1)], 7);
+    device.queue.writeBuffer(buffers.params, 0, params);
+    this.submit(encoder => {
+      encoder.clearBuffer(buffers.progress);
+      this.dispatchJobs(encoder, variant.pipeline, [buffers.params, buffers.pixels, values,
+        buffers.progress, buffers.orbit, tables.buffer, buffers.work, tables.polynomialBuffer],
+        jobs.length);
+      encoder.copyBufferToBuffer(buffers.progress, 0, buffers.progressRead, 0, areas.length * 16);
+    });
+    const startTime = performance.now(), orbitEnd = orbit.refIterations;
+
+    const bytes = areas.length * 16;
+    await buffers.progressRead.mapAsync(GPUMapMode.READ, 0, bytes);
+    const counts = new Uint32Array(buffers.progressRead.getMappedRange(0, bytes).slice());
+    buffers.progressRead.unmap();
+    const now = performance.now();
+    this.batchRunning = false;
+    let waiting = orbit.canGrow();
+    const finished = [];
+    areas.forEach((area, i) => {
+      if (area.pages.length === 0) return;  // It lost them in the meantime
+      const [unfinished, beforeMax, deepest] = counts.subarray(i * 4);
+      const iterations = area.maxIterations - beforeMax, before = area.unfinished;
+      // When all pixels wait for the reference orbit, the time says nothing about the steps
+      const waits = orbit.canGrow() && unfinished > 0 && iterations >= orbitEnd;
+      waiting &&= waits;
+      const wasHalf = area.halfSteps !== null;
+      area.record(waits ? 0 : steps, unfinished, iterations, deepest);
+      if (!wasHalf && area.halfSteps !== null) {
+        this.typicalSteps = this.typicalSteps ?
+          this.typicalSteps ** 0.9 * area.halfSteps ** 0.1 : area.halfSteps;
+      }
+      if (unfinished < before) {
+        this.foundTime = now;
+        this.changed = true;
+      }
+      if (area.done) {
+        finished.push(area);
+        this.pages.release(area);
+      }
+    });
+    if (!waiting) {
+      // Every batch takes some time besides its steps, much more while other pages use the GPU
+      const ms = now - startTime;
+      this.overheadMs = Math.min(ms, 1.05 * this.overheadMs);
+      const each = Math.max(0.1 * ms, ms - this.overheadMs) /
+        (steps * Math.max(pixels, ExploreRenderer.LEAST_PIXELS));
+      variant.msPerStep = Math.max(each, variant.msPerStep / 4);
+    }
+    this.raiseValues(finished.filter(area => area instanceof ExploreTile && area.slot !== null));
+    // This needs free pages itself, so at first it may not work for all
+    while (this.shrinkAreas(areas, values));
+    if (areas[0].looksDone()) {
+      this.changed = true;
+      this.pauseUntil = now + (now - batchStart) * Math.min(20, 3 + (now - this.foundTime) / 2000);
+    }
+    this.sendProgress();
+    // Do not wait for the next frame of the screen while nothing moves
+    if (!this.moving && this.visible) this.compute();
+  }
+
+  // Tiles one level up get what these found
+  raiseValues(tiles) {
+    const pairs = tiles.map(tile => ({ tile, numbers: this.grid.parentOf(tile) }))
+      .map(({ tile, numbers }) => ({ tile, quarter: numbers.quarter,
+        parent: this.neighbor(numbers) }))
+      .filter(({ parent }) => parent?.slot != null && parent.cleared);
+    if (pairs.length === 0) return;
+    this.writeWork(pairs.map(({ tile }) => tile), pairs.map(({ tile, parent, quarter }) =>
+      this.onlyValues(tile, { parent: parent.slot * tile.total, quarter })), []);
+    const groups = ExploreGrid.SIZE / 16;
+    this.submit(encoder => this.dispatch(encoder, this.raisePipeline,
+      [this.buffers.work, this.buffers.values], groups, groups, pairs.length));
+  }
+
+  // The state of the picture: its sharpest level, or while that has not started everywhere,
+  // the best one that has.
+  sendProgress() {
+    const { grid, camera, canvas, place } = this;
+    if (!this.shown || this.touring) return;
+    const summary = tiles => ({
+      total: tiles.reduce((sum, { total }) => sum + total, 0),
+      unfinished: tiles.reduce((sum, { unfinished }) => sum + unfinished, 0),
+      iterations: Math.min(...tiles.map(tile =>
+        tile.done ? ExploreArea.MAX_ITERATIONS : tile.iterations)),
+      deepest: Math.max(...tiles.map(({ deepest }) => deepest)),
+      done: tiles.every(({ done }) => done) });
+    let level = grid.levelFor(camera.pixel * this.sharpness), tiles = this.shown;
+    const started = tile => tile && tile.slot !== null;
+    const ready = () => tiles.length > 0 && tiles.every(started);
+    const full = this.full = ready();
+    for (let k = 1; k < ExploreRenderer.LEVELS && !ready(); k++) {
+      const scale = camera.pixel / grid.pixelAt(--level);
+      tiles = [];
+      ExploreRenderer.eachTile(grid.positionAt(level, place), canvas.width * scale,
+        canvas.height * scale, (column, row) => tiles.push(this.neighbor({ level, column, row })));
+    }
+    if (!ready()) {
+      this.hasPicture = this.looksDone = false;
+      return;
+    }
+    const result = summary(tiles);
+    this.hasPicture = result.unfinished < 0.9 * result.total;
+    this.looksDone = full && result.iterations >= ExploreArea.MANY_ITERATIONS;
+    this.send({ type: 'progress', full, ...result });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drawing
+
+  // At rest, move the picture by less than a pixel if its pixels then are those of the screen
+  centerAt(level) {
+    const { grid, camera, canvas } = this;
+    const center = grid.positionAt(level, this.place);
+    if (this.moving || Math.abs(grid.pixelAt(level) / camera.pixel - 1) > 1e-6) return center;
+    return center.map((x, axis) => {
+      const first = x - (axis === 0 ? canvas.width : canvas.height) / 2 + 0.5;
+      return x + Math.round(first) - first;
+    });
+  }
+
+  // The layers that suit the camera best, at most three
+  layersToDraw(camera) {
+    const byMismatch = (a, b) => a.mismatch(camera) - b.mismatch(camera);
+    const frames = this.tour.slice(0, this.tourReady).map(({ layer }) => layer);
+    if (this.touring) {
+      // Those with much smaller pixels than the screen cover too little of it. Three of the
+      // others always include one that covers all of it.
+      return [...(this.snapshot ? [this.snapshot] : []), ...frames]
+        .filter(layer => layer.pixel >= 0.7 * camera.pixel).sort(byMismatch).slice(0, 3);
+    }
+    // Behind the tiles, the frame of the last tour that surrounds the camera
+    const behind = frames.find(layer => layer.pixel >= 2 * camera.pixel);
+    return behind ? [behind] : [];
+  }
+
+  // See the constants in WGSL_EXPLORE_SHEETS
+  areaState(area) {
+    if (area.looksDone()) return 2;
+    if (!area.hasPicture()) return 4;
+    return area.givenUp ? 3 : 1;
+  }
+
+  writeScene(layers) {
+    const { grid, camera, canvas: { width, height } } = this;
+    const { SHEETS, FADE } = ExploreRenderer, { SIZE } = ExploreGrid;
+    const scene = new ArrayBuffer(SHEETS * 48 + 16), levels = SHEETS - 3;
+    const floats = new Float32Array(scene), ints = new Int32Array(scene);
+    const table = new Uint32Array(this.tableSize * 2), reached = new Float32Array(table.buffer);
+    let used = 0;
+    const finest = grid.levelFor(camera.pixel);
+    for (let i = 0; i < levels && !this.touring; i++) {
+      const level = finest - i, scale = camera.pixel / grid.pixelAt(level);
+      const [x, y] = this.centerAt(level);
+      const left = x - width / 2 * scale, top = y - height / 2 * scale;
+      const column = Math.floor(left / SIZE - 0.1), row = Math.floor(top / SIZE - 0.1);
+      const columns = Math.floor((left + width * scale) / SIZE + 0.1) - column + 1;
+      const rows = Math.floor((top + height * scale) / SIZE + 0.1) - row + 1;
+      let some = false;
+      for (let k = 0; k < columns * rows; k++) {
+        const tile = this.neighbor(
+          { level, column: column + k % columns, row: row + Math.floor(k / columns) });
+        if (!tile || tile.slot === null || !tile.cleared) continue;
+        some = true;
+        table[(used + k) * 2] = this.areaState(tile) * 2 ** 28 + tile.slot;
+        reached[(used + k) * 2 + 1] = tile.iterations;
+      }
+      if (!some) continue;
+      // The center of a pixel is half a pixel from its corner
+      floats.set([left - column * SIZE + 0.5, top - row * SIZE + 0.5, scale], i * 12);
+      ints.set([1, columns * SIZE, rows * SIZE], i * 12 + 3);
+      ints[i * 12 + 8] = used;
+      used += columns * rows;
+    }
+    layers.forEach((layer, k) => {
+      const at = (levels + k) * 12, scale = camera.pixel / layer.pixel;
+      const [right, up] = layer.offsetTo(camera);
+      floats.set([layer.width / 2 + right - width / 2 * scale,
+        layer.height / 2 - up - height / 2 * scale, scale], at);
+      ints.set([this.areaState(layer), layer.width, layer.height], at + 3);
+      floats[at + 6] = layer.iterations;
+      floats[at + 7] = this.touring ? FADE * layer.height : 0;
+    });
+    ints.set([width, height, this.touring ? levels : 0, levels + layers.length], SHEETS * 12);
+    this.device.queue.writeBuffer(this.buffers.scene, 0, scene);
+    this.device.queue.writeBuffer(this.buffers.table, 0, table, 0, Math.max(2, used * 2));
+  }
+
+  draw() {
+    const { device, buffers } = this;
+    if (this.changed) this.histogramStale = true;
+    this.changed = false;
+    const layers = this.layersToDraw(this.camera);
+    this.writeScene(layers);
+    const shown = [buffers.scene, buffers.table, buffers.values,
+      ...[0, 1, 2].map(i => layers[i]?.buffer ?? buffers.noLayer)];
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({ colorAttachments: [{
+      view: this.context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
+    pass.setPipeline(this.drawPipeline);
+    pass.setBindGroup(0, this.bindGroup(this.drawPipeline, [...shown, buffers.colors]));
+    pass.draw(3);
+    pass.end();
+
+    const countNow = this.histogramStale && !this.histogramRunning &&
+      performance.now() - this.histogramTime >= ExploreRenderer.HISTOGRAM_MS;
+    if (countNow) {
+      encoder.clearBuffer(buffers.counts);
+      this.dispatch(encoder, this.histogramPipeline, [...shown, buffers.counts],
+        Math.ceil(this.canvas.width / 32), Math.ceil(this.canvas.height / 32));
+      encoder.copyBufferToBuffer(buffers.counts, 0, buffers.countsRead, 0, buffers.counts.size);
+    }
+    device.queue.submit([encoder.finish()]);
+    if (countNow) this.sendHistogram();
+  }
+
+  async sendHistogram() {
+    const { countsRead } = this.buffers;
+    this.histogramRunning = true;
+    this.histogramStale = false;
+    this.histogramTime = performance.now();
+    await countsRead.mapAsync(GPUMapMode.READ);
+    const counts = new Uint32Array(countsRead.getMappedRange().slice(0));
+    countsRead.unmap();
+    this.histogramRunning = false;
+    this.send({ type: 'histogram', counts });
+  }
+
+  async readValues(layer) {
+    const size = layer.width * layer.height * 4;
+    const copy = this.device.createBuffer({
+      size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const encoder = this.device.createCommandEncoder();
+    encoder.copyBufferToBuffer(layer.buffer, 0, copy, 0, size);
+    this.device.queue.submit([encoder.finish()]);
+    await copy.mapAsync(GPUMapMode.READ);
+    const values = new Float32Array(copy.getMappedRange().slice(0));
+    copy.destroy();
+    return values;
+  }
+
+  // The screen as a layer, with the pixels of its sharpest level
+  copyScreen() {
+    const { grid, camera, canvas } = this, { SIZE } = ExploreGrid;
+    const level = grid.levelFor(camera.pixel * this.sharpness), pixel = grid.pixelAt(level);
+    const [width, height] = [canvas.width, canvas.height]
+      .map(n => Math.ceil(n * camera.pixel / pixel - 1e-6));
+    const [x, y] = grid.positionAt(level, this.place);
+    const left = Math.round(x - (width - 1) / 2), top = Math.round(y - (height - 1) / 2);
+    const layer = this.createLayer({ pixel,
+      re: toQDAdd(camera.re, (left + (width - 1) / 2 - x) * pixel),
+      im: toQDAdd(camera.im, (y - top - (height - 1) / 2) * pixel) }, width, height);
+    const tiles = [];
+    ExploreRenderer.eachTile([left + width / 2, top + height / 2], width, height,
+      (column, row) => {
+        const tile = this.neighbor({ level, column, row });
+        if (tile?.slot != null && tile.cleared) tiles.push(tile);
+      });
+    layer.done = tiles.length > 0 && tiles.every(({ done }) => done);
+    layer.unfinished = tiles.reduce((sum, { unfinished }) => sum + unfinished, 0);
+    layer.iterations = Math.min(...tiles.map(({ iterations }) => iterations));
+    layer.givenUp = true;
+    if (tiles.length === 0) return layer;
+    const size = { width, maxIterations: height };
+    this.writeWork(tiles.map(() => size), tiles.map(tile => this.onlyValues(tile)), []);
+    tiles.forEach(({ column, row }, i) => this.device.queue.writeBuffer(this.buffers.work, i * 80,
+      new Float32Array([column * SIZE - left, row * SIZE - top])));
+    this.submit(encoder => this.dispatch(encoder, this.copyPipeline,
+      [this.buffers.work, this.buffers.values, layer.buffer], SIZE / 8, SIZE / 8, tiles.length));
+    return layer;
+  }
+
+  // For tests: the values on the screen, and where they are
+  async readLayer() {
+    const layer = this.copyScreen();
+    const values = await this.readValues(layer);
+    layer.buffer.destroy();
+    const { width, height, pixel, re, im, done } = layer;
+    return { width, height, pixel, re, im, done, values };
   }
 }
 
@@ -17418,14 +18781,55 @@ const WGSL_EXPLORE_VALUES = `
 // A dispatch can have at most 65535 groups in one direction, so they are in rows
 const EXPLORE_GROUPS_PER_ROW = 256;
 
+// What a batch works on. Each job is one page of pixel states, see StatePages.
+const WGSL_EXPLORE_WORK = `
+  const PAGE = ${StatePages.SIZE}u;
+  const GROUPS = PAGE / 64u;  // Groups of threads for a page
+  const NO_PIXEL = 0x7fffffffu;
+  const NONE = 0xffffffffu;
+
+  struct Area {
+    offset: vec2<f32>,        // From the reference point to its first pixel, in pixels
+    pixel: f32,               // The size of a pixel, in units of 2^scale
+    near_checkpoint: f32,     // Distance that suggests a cycle
+    scale: i32,               // 0 if not DEEP
+    values: u32,              // Where its values start
+    width: u32,
+    max_iterations: u32,
+    children: vec4<u32>,      // Where the values of these start, or NONE
+    parent: u32,
+    quarter: u32,             // Which one of the parent
+    log2_view: f32,           // Half of the width of the screen, with pixels of this size
+    first_job: u32,           // Its first page, or the first one to move its pixels to
+    height: u32,
+  }
+  struct Job {
+    page: u32,
+    area: u32,
+  }
+  struct Work {
+    areas: array<Area, ${ExploreRenderer.MOST_AREAS}>,
+    count: u32,               // Jobs
+    new_count: u32,           // And those after them, see EXPLORE_MOVE_SHADER
+    jobs: array<Job>,
+  }
+
+  // The job of a group of threads, and which part of the page
+  fn job_of(group: vec3<u32>) -> vec2<u32> {
+    let at = group.y * ${EXPLORE_GROUPS_PER_ROW}u + group.x;
+    return vec2<u32>(at / GROUPS, at % GROUPS);
+  }
+`;
+
 // Differences from the reference orbit can be far smaller than a float32, so each pixel has an
 // exponent for its dz. The pixels of ordinary views do without, which is faster. And when
 // pixels are far apart from the start, no polynomial helps, and they do without those.
 const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
-    WGSL_EXPLORE_VALUES + `
+    WGSL_EXPLORE_VALUES + WGSL_EXPLORE_WORK + `
   const DEEP = ${deep};
   const POLYNOMIALS = ${polynomials};
   const WAIT = 0xffffffffu;
+  const ATTRACTED = 1u;       // Changes did not grow much since the checkpoint before
   const ESCAPED = 1u;         // The reference orbit does not go on
   const IN_STEP = 2u;         // It is that of a tiny copy of the set, see ExploreOrbit
   const BAILOUT = 1024.0;     // |z|^2. Larger than 4, so that smooth counts are accurate
@@ -17433,27 +18837,21 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
   const NOT_ATTRACTED = 4.0;  // But no cycle attracts an orbit near which changes grow this much
 
   struct Params {
-    offset: vec2<f32>,        // From the reference point to the center of the layer...
-    pixel: f32,               // ...and the size of a pixel, both in units of 2^scale
-    near_checkpoint: f32,     // Distance that suggests a cycle
-    width: u32,
-    height: u32,
     steps: u32,               // To do now, for each pixel. A skip counts as one step
     exponent: u32,
     orbit_end: u32,           // Index of the last reference point
     orbit_state: u32,         // ESCAPED and IN_STEP, or 0
-    max_iterations: u32,
-    jump_to: u32,             // Where to go from the last reference point, or WAIT
-    jump_delta: vec2<f32>,    // The last point minus that one, in units of 2^jump_scale
-    scale: i32,               // 0 if not DEEP, like jump_scale
-    jump_scale: i32,
+    jump_delta: vec2<f32>,    // The last reference point minus where to go from there...
+    jump_to: u32,             // ...or WAIT...
+    jump_scale: i32,          // ...in units of 2^jump_scale. 0 if not DEEP
     prefix_count: u32,        // Blocks of the PrefixTable
     polynomial_points: u32,   // Reference points in the PolynomialTable, except the last one
   }
-  struct Progress {
+  struct Progress {           // Of an area
     unfinished: atomic<u32>,
     before_max: atomic<u32>,  // How far the slowest pixel is from max_iterations
     deepest: atomic<u32>,     // Most iterations of a pixel
+    moved: atomic<u32>,       // See EXPLORE_MOVE_SHADER
   }
   struct Pixel {
     dz: vec2<f32>,            // In units of 2^-(the 12 higher bits of ref_iter)
@@ -17467,16 +18865,16 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
     checkpoint_ref: u32,
     exponents: u32,           // Of der and curv, 16 bits each
     checkpoint_growth: f32,   // The growth until there, see WGSL_EXPLORE_VALUES
-    attracted: u32,           // 1 if it did not grow much since the checkpoint before
+    place: u32,               // Which pixel of its area. The lowest bit is ATTRACTED
   }
 
   @group(0) @binding(0) var<uniform> params: Params;
   @group(0) @binding(1) var<storage, read_write> pixels: array<Pixel>;
   @group(0) @binding(2) var<storage, read_write> values: array<f32>;
-  @group(0) @binding(3) var<storage, read_write> progress: Progress;
+  @group(0) @binding(3) var<storage, read_write> progress: array<Progress>;
   @group(0) @binding(4) var<storage, read> orbit: array<ReferencePoint>;
   // Binding 5 is skip_blocks
-  @group(0) @binding(6) var<storage, read> list: PixelList;
+  @group(0) @binding(6) var<storage, read> work: Work;
   @group(0) @binding(7) var<storage, read> polynomials: array<Polynomial>;
   // It has the blocks of a SkipTable, and from these places on those of the other tables
   const ANCHORS = ${ExploreTables.ANCHORS}u;
@@ -17488,16 +18886,13 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
     anchor_length: u32,       // ...and its iterations, or 0 if there is none. Then
   }                           // anchor_block is the exponent of z, for points very near 0
 
-  struct PixelList {
-    count: u32,
-    indices: array<u32>,
-  }
-
   struct Polynomial {         // See PolynomialTable
     terms: array<vec2<f32>, 11>,
     log2_radius: f32,
     log2_dc_part: f32,
   }
+
+  var<private> area: Area;
 
   var<workgroup> unfinished_here: atomic<u32>;
   var<workgroup> before_max_here: atomic<u32>;
@@ -17611,11 +19006,11 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
   }
 
   // Returns the new value of the pixel
-  fn iterate(index: u32, dc: vec2<f32>) -> f32 {
+  fn iterate(index: u32, dc: vec2<f32>, before: f32) -> f32 {
     var p = pixels[index];
     if (p.iter == 0u) {
       p = Pixel(dc, vec2<f32>(), vec2<f32>(), vec2<f32>(),
-        1u, 1u | (u32(-params.scale) << 20u), 0u, NOT_TRACKING, 0u, 0u, 0.0, 0u);
+        1u, 1u | (u32(-area.scale) << 20u), 0u, NOT_TRACKING, 0u, 0u, 0.0, p.place);
     }
     // While one of the exponents is always 0, the compiler can leave out what it is for
     var scale = 0;
@@ -17638,20 +19033,19 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
     var tracking = p.tracking & 3u;
     var period = p.tracking >> 2u;
     var value = 0.0;
-    var growth = growth_of(values[index]);
+    var growth = growth_of(before);
     if (p.iter == 1u) {
-      growth = FIRST_GROWTH * min(0.0,
-        log2(params.pixel) + f32(params.scale) + log2(0.5 * f32(params.width)));
+      growth = FIRST_GROWTH * min(0.0, area.log2_view);
+      p.checkpoint_growth = growth;
     }
-    if (p.iter == 1u) { p.checkpoint_growth = growth; }
     var change = 1.0;         // Square of the factor that is not in growth yet
     // In a tiny copy of the set, put checkpoints only where the reference orbit is near 0. Then
     // the blocks between these points fit exactly between the returns to the checkpoint.
     // Elsewhere, each period would need many small blocks.
     let in_step = (params.orbit_state & IN_STEP) != 0u;
-    let log2_dc = log2_norm(dc) + f32(params.scale);
+    let log2_dc = log2_norm(dc) + f32(area.scale);
 
-    for (var step = 0u; step < params.steps && p.iter < params.max_iterations; step++) {
+    for (var step = 0u; step < params.steps && p.iter < area.max_iterations; step++) {
       // Wait for more reference points, before the checks below: they must not see the same
       // iteration twice, because then it looks like a return to the checkpoint.
       var at_end = p.ref_iter == params.orbit_end;
@@ -17711,7 +19105,7 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
         action = MOVE_CHECKPOINT;
         fib = fibonacci_checkpoints(p.iter + 1u);
         if (tracking == CONFIRMING) { tracking = TRACKING; }
-      } else if (distance <= params.near_checkpoint && (tracking != NOT_TRACKING ||
+      } else if (distance <= area.near_checkpoint && (tracking != NOT_TRACKING ||
           growth + 0.5 * log2(max(change, 1e-37)) - p.checkpoint_growth < NOT_ATTRACTED)) {
         // In a tiny copy of the set, all of this is far less than the rounding error of z.
         // But when both are measured from the same reference point, dz says how near they are.
@@ -17746,7 +19140,8 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
         checkpoint_z = z;
         p.base_iter = p.iter;
         let growth_now = growth + 0.5 * log2(max(change, 1e-37));
-        p.attracted = select(0u, 1u, growth_now - p.checkpoint_growth < NOT_ATTRACTED);
+        p.place = (p.place & ~ATTRACTED) |
+          select(0u, ATTRACTED, growth_now - p.checkpoint_growth < NOT_ATTRACTED);
         p.checkpoint_growth = growth_now;
         attraction = attraction_at_checkpoint();
         scaled_attraction = scaled_attraction_at_checkpoint();
@@ -17754,12 +19149,12 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
 
       // Skip, but not past an iteration where something must happen. The next checkpoint can
       // wait for the end of a block. Shorter blocks before and after it would cost much more.
-      var room = params.max_iterations - p.iter;
+      var room = area.max_iterations - p.iter;
       let elapsed = p.iter - p.base_iter;
       if (tracking != NOT_TRACKING && period > 0u) {
         room = min(room, next_return(elapsed, period) - elapsed);
       } else if (!in_step && (tracking != NOT_TRACKING ||
-          (elapsed < EXACT_STEPS && p.attracted != 0u))) {
+          (elapsed < EXACT_STEPS && (p.place & ATTRACTED) != 0u))) {
         room = 0u;
       }
       let log2_dz = log2_norm(p.dz) + f32(scale);
@@ -17811,7 +19206,7 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
       if (done > 0u) {
         growth += log2(max(length(factor), 1e-37)) + block.a_exponent;
         let a_dz = Scaled(complex_multiply(factor, p.dz), i32(block.a_exponent) + scale);
-        let b_dc = Scaled(complex_multiply(block.b, dc), i32(block.b_exponent) + params.scale);
+        let b_dc = Scaled(complex_multiply(block.b, dc), i32(block.b_exponent) + area.scale);
         if (DEEP) {
           let sum = normalize_scaled(add_scaled(a_dz, b_dc));
           p.dz = sum.v;
@@ -17825,7 +19220,7 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
           // All factors of dz are in units of 2^unit
           let factors = unit * i32(params.exponent - 1u);
           let sum = normalize_scaled(add_scaled(
-            Scaled(p.dz, scale + factors), Scaled(dc, params.scale)));
+            Scaled(p.dz, scale + factors), Scaled(dc, area.scale)));
           p.dz = sum.v;
           scale = sum.scale;
           growth += f32(factors);
@@ -17866,136 +19261,251 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
   @compute @workgroup_size(64)
   fn main(@builtin(workgroup_id) group: vec3<u32>,
       @builtin(local_invocation_index) local: u32) {
-    let at = (group.y * ${EXPLORE_GROUPS_PER_ROW}u + group.x) * 64u + local;
-    if (at < list.count) {
-      let index = list.indices[at];
-      if (!is_known(values[index])) {
-        let x = index % params.width;
-        let y = index / params.width;
-        let right = f32(x) + 0.5 - 0.5 * f32(params.width);
-        let up = 0.5 * f32(params.height) - f32(y) - 0.5;
-        values[index] = iterate(index, params.offset + params.pixel * vec2<f32>(right, up));
+    let job = job_of(group);
+    let which = work.jobs[job.x].area;
+    area = work.areas[which];
+    let index = work.jobs[job.x].page * PAGE + job.y * 64u + local;
+    let place = pixels[index].place >> 1u;
+    if (job.x < work.count && place != NO_PIXEL) {
+      let value = values[area.values + place];
+      if (!is_known(value)) {
+        let at = vec2<f32>(f32(place % area.width), -f32(place / area.width));
+        let after = iterate(index, area.pixel * (area.offset + at), value);
+        values[area.values + place] = after;
         atomicMax(&deepest_here, pixels[index].iter);
-        if (!is_known(values[index])) {
+        if (!is_known(after)) {
           atomicAdd(&unfinished_here, 1u);
-          atomicMax(&before_max_here, params.max_iterations - pixels[index].iter);
+          atomicMax(&before_max_here, area.max_iterations - pixels[index].iter);
         }
       }
     }
     workgroupBarrier();
     if (local == 0u) {
-      atomicAdd(&progress.unfinished, atomicLoad(&unfinished_here));
-      atomicMax(&progress.before_max, atomicLoad(&before_max_here));
-      atomicMax(&progress.deepest, atomicLoad(&deepest_here));
+      atomicAdd(&progress[which].unfinished, atomicLoad(&unfinished_here));
+      atomicMax(&progress[which].before_max, atomicLoad(&before_max_here));
+      atomicMax(&progress[which].deepest, atomicLoad(&deepest_here));
     }
   }
 `;
 
-// Lists the pixels that are not known yet. The GPU runs its threads in groups that take as
-// long as their slowest pixel, and slow pixels are often scattered over the whole layer.
-// With the list, they fill groups of their own.
-const EXPLORE_LIST_SHADER = WGSL_EXPLORE_VALUES + `
-  struct PixelList {
-    count: atomic<u32>,
-    indices: array<u32>,
+// Puts the pixels of an area that are not known into its pages. A new tile gets the values at
+// the same points of the tiles one level up and down. Jobs are parts of the area, and after
+// those its pages, which are cleared first.
+//
+// A value is exact for a point within a small fraction of a pixel. That distance stays the
+// same when the value is passed down, but in pixels it doubles with each level. So the first
+// pixel of a tile is always computed again. All others then come from at most 6 levels up,
+// because the points that are 128 pixels apart are the first ones of tiles.
+const EXPLORE_START_SHADER = WGSL_EXPLORE_VALUES + WGSL_EXPLORE_WORK + `
+  struct Progress {
+    counts: array<u32, 3>,
+    moved: atomic<u32>,
   }
-  @group(0) @binding(0) var<uniform> size: vec4<u32>;
-  @group(0) @binding(1) var<storage, read> values: array<f32>;
-  @group(0) @binding(2) var<storage, read_write> list: PixelList;
+  @group(0) @binding(0) var<storage, read> work: Work;
+  @group(0) @binding(1) var<storage, read_write> values: array<f32>;
+  @group(0) @binding(2) var<storage, read_write> pixels: array<array<u32, 16>>;
+  @group(0) @binding(3) var<storage, read_write> progress: array<Progress>;
+  const SIZE = ${ExploreGrid.SIZE}u;
 
-  @compute @workgroup_size(8, 8)
-  fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (any(id.xy >= size.xy)) { return; }
-    let index = id.y * size.x + id.x;
-    if (!is_known(values[index])) { list.indices[atomicAdd(&list.count, 1u)] = index; }
+  fn known_at(start: u32, at: vec2<u32>) -> f32 {
+    if (start == NONE) { return 0.0; }
+    let value = values[start + at.y * SIZE + at.x];
+    return select(0.0, value, is_known(value));
   }
-`;
 
-// Clears the pixels of a new layer. Values at the same points of an earlier layer are kept.
-const EXPLORE_START_SHADER = WGSL_EXPLORE_VALUES + `
-  struct Params {
-    shift: vec2<i32>,         // From a pixel of the new layer to the same point in the old
-    size: vec2<i32>,
-    reuse: u32,
-  }
-  @group(0) @binding(0) var<uniform> params: Params;
-  @group(0) @binding(1) var<storage, read> earlier: array<f32>;
-  @group(0) @binding(2) var<storage, read_write> values: array<f32>;
-  @group(0) @binding(3) var<storage, read_write> pixels: array<array<u32, 16>>;
-
-  @compute @workgroup_size(8, 8)
-  fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let at = vec2<i32>(id.xy);
-    if (any(at >= params.size)) { return; }
-    let index = at.y * params.size.x + at.x;
-    let from_at = at + params.shift;
+  @compute @workgroup_size(64)
+  fn main(@builtin(workgroup_id) group: vec3<u32>,
+      @builtin(local_invocation_index) local: u32) {
+    let job = job_of(group);
+    if (job.x >= work.count) { return; }
+    let which = work.jobs[job.x].area;
+    let area = work.areas[which];
+    let place = work.jobs[job.x].page * PAGE + job.y * 64u + local;
+    if (place >= area.width * area.height) { return; }
+    var value = known_at(area.values, vec2<u32>(place % SIZE, place / SIZE));
+    if (area.width == SIZE) {
+      let at = vec2<u32>(place % SIZE, place / SIZE);
+      let half = at / (SIZE / 2u);
+      if (value == 0.0) {
+        value = known_at(area.children[half.x + 2u * half.y], at % (SIZE / 2u) * 2u);
+      }
+      if (value == 0.0 && place != 0u && all(at % 2u == vec2<u32>())) {
+        let quarter = vec2<u32>(area.quarter & 1u, area.quarter >> 1u);
+        value = known_at(area.parent, at / 2u + quarter * (SIZE / 2u));
+      }
+    }
+    values[area.values + place] = value;
+    if (value != 0.0) { return; }
+    let to = atomicAdd(&progress[which].moved, 1u);
+    let index = work.jobs[area.first_job + to / PAGE].page * PAGE + to % PAGE;
     pixels[index][8] = 0u;    // Pixel.iter
-    values[index] = 0.0;
-    if (params.reuse != 0u && all(from_at >= vec2<i32>()) && all(from_at < params.size)) {
-      let value = earlier[from_at.y * params.size.x + from_at.x];
-      if (is_known(value)) { values[index] = value; }
-    }
+    pixels[index][15] = place << 1u;
+  }
+`;
+
+// Moves the unfinished pixels of an area to fewer pages. Jobs are its old pages, and after all
+// of those the new ones, which are cleared first.
+const EXPLORE_MOVE_SHADER = WGSL_EXPLORE_VALUES + WGSL_EXPLORE_WORK + `
+  struct Progress {
+    counts: array<u32, 3>,
+    moved: atomic<u32>,
+  }
+  @group(0) @binding(0) var<storage, read> work: Work;
+  @group(0) @binding(1) var<storage, read> values: array<f32>;
+  @group(0) @binding(2) var<storage, read_write> pixels: array<array<u32, 16>>;
+  @group(0) @binding(3) var<storage, read_write> progress: array<Progress>;
+
+  @compute @workgroup_size(64)
+  fn main(@builtin(workgroup_id) group: vec3<u32>,
+      @builtin(local_invocation_index) local: u32) {
+    let job = job_of(group);
+    let in_page = job.y * 64u + local;
+    if (job.x >= work.count) { return; }
+    let which = work.jobs[job.x].area;
+    let index = work.jobs[job.x].page * PAGE + in_page;
+    let place = pixels[index][15] >> 1u;
+    if (place == NO_PIXEL || is_known(values[work.areas[which].values + place])) { return; }
+    let to = atomicAdd(&progress[which].moved, 1u);
+    let page = work.jobs[work.areas[which].first_job + to / PAGE].page;
+    pixels[page * PAGE + to % PAGE] = pixels[index];
+  }
+`;
+const EXPLORE_CLEAR_SHADER = WGSL_EXPLORE_WORK + `
+  @group(0) @binding(0) var<storage, read> work: Work;
+  @group(0) @binding(1) var<storage, read_write> pixels: array<array<u32, 16>>;
+
+  @compute @workgroup_size(64)
+  fn main(@builtin(workgroup_id) group: vec3<u32>,
+      @builtin(local_invocation_index) local: u32) {
+    let job = job_of(group);
+    if (job.x >= work.new_count) { return; }
+    let index = work.jobs[work.count + job.x].page * PAGE + job.y * 64u + local;
+    pixels[index][15] = NO_PIXEL << 1u;
+  }
+`;
+
+// Copies known values of finished tiles to the tiles one level up
+const EXPLORE_RAISE_SHADER = WGSL_EXPLORE_VALUES + WGSL_EXPLORE_WORK + `
+  @group(0) @binding(0) var<storage, read> work: Work;
+  @group(0) @binding(1) var<storage, read_write> values: array<f32>;
+
+  @compute @workgroup_size(8, 8)
+  fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let area = work.areas[id.z];
+    let value = values[area.values + id.y * 2u * area.width + id.x * 2u];
+    let to = id.xy + vec2<u32>(area.quarter & 1u, area.quarter >> 1u) * (area.width / 2u);
+    let index = area.parent + to.y * area.width + to.x;
+    if (is_known(value) && !is_known(values[index])) { values[index] = value; }
+  }
+`;
+
+// Copies tiles to a layer. Their places there are in Area.offset, and its size in width and
+// max_iterations.
+const EXPLORE_COPY_SHADER = WGSL_EXPLORE_WORK + `
+  @group(0) @binding(0) var<storage, read> work: Work;
+  @group(0) @binding(1) var<storage, read> values: array<f32>;
+  @group(0) @binding(2) var<storage, read_write> copy: array<f32>;
+
+  @compute @workgroup_size(8, 8)
+  fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let area = work.areas[id.z];
+    let to = vec2<i32>(id.xy) + vec2<i32>(area.offset);
+    let size = vec2<i32>(i32(area.width), i32(area.max_iterations));
+    if (any(to < vec2<i32>()) || any(to >= size)) { return; }
+    copy[to.y * size.x + to.x] = values[area.values + id.y * ${ExploreGrid.SIZE}u + id.x];
   }
 `;
 
 // Finds the value to show at a point of the screen. Shared by drawing and by the histogram.
-const WGSL_EXPLORE_LAYERS = WGSL_EXPLORE_VALUES + `
-  struct Layer {
-    offset: vec2<f32>,        // Position of the top left of the screen, in layer pixels
-    scale: f32,               // Layer pixels per screen pixel
-    state: u32,               // One of the LAYER_ constants
+//
+// Sheets are what can be shown, the best one first: the levels of tiles, and layers.
+const WGSL_EXPLORE_SHEETS = WGSL_EXPLORE_VALUES + `
+  struct Sheet {
+    offset: vec2<f32>,        // Position of the top left of the screen, in its pixels
+    scale: f32,               // Its pixels per screen pixel
+    state: u32,               // One of the constants below. Tiles have their own
     size: vec2<i32>,
     reached: f32,             // Iterations that every unknown pixel did
-    fade: f32,                // Width of the edge that fades into the next layer, or 0
+    fade: f32,                // Width of the edge that fades into the next sheet, or 0
+    tiles: u32,               // Where its tiles are in the table
+    unused1: u32,             // In a uniform, its size must be a multiple of 16 bytes
+    unused2: u32,
+    unused3: u32,
   }
   struct Scene {
-    layers: array<Layer, 3>,
+    sheets: array<Sheet, ${ExploreRenderer.SHEETS}>,
     screen: vec2<u32>,
+    first: u32,
+    end: u32,
   }
-  const LAYER_NONE = 0u;
-  const LAYER_PARTIAL = 1u;
-  const LAYER_DONE = 2u;      // Pixels that are still not known count as inside
-  const LAYER_GIVEN_UP = 3u;  // For pixels that are still not known, take the best guess
-  const LAYER_EMPTY = 4u;     // So few pixels are known that guesses would be all there is
+  struct Tile {
+    state_and_slot: u32,      // The state is in the 4 higher bits
+    reached: f32,
+  }
+  struct Sample {
+    value: f32,
+    state: u32,
+    reached: f32,
+  }
+  const NOTHING = 0u;
+  const PARTIAL = 1u;
+  const DONE = 2u;            // Pixels that are still not known count as inside
+  const GIVEN_UP = 3u;        // For pixels that are still not known, take the best guess
+  const EMPTY = 4u;           // So few pixels are known that guesses would be all there is
+  const SIZE = ${ExploreGrid.SIZE};
+  const FIRST_LAYER = ${ExploreRenderer.SHEETS - 3}u;
   const COLOR_COUNT = 4096.0;
   const COLOR_OCTAVES = 24.0;
 
   @group(0) @binding(0) var<uniform> scene: Scene;
-  @group(0) @binding(1) var<storage, read> values0: array<f32>;
-  @group(0) @binding(2) var<storage, read> values1: array<f32>;
-  @group(0) @binding(3) var<storage, read> values2: array<f32>;
+  @group(0) @binding(1) var<storage, read> table: array<Tile>;
+  @group(0) @binding(2) var<storage, read> values: array<f32>;
+  @group(0) @binding(3) var<storage, read> layer0: array<f32>;
+  @group(0) @binding(4) var<storage, read> layer1: array<f32>;
+  @group(0) @binding(5) var<storage, read> layer2: array<f32>;
 
-  fn stored_value(which: u32, at: vec2<i32>) -> f32 {
-    let layer = scene.layers[which];
-    if (layer.state == LAYER_NONE || any(at < vec2<i32>()) || any(at >= layer.size)) {
-      return 0.0;
+  fn stored(which: u32, at: vec2<i32>) -> Sample {
+    let size = scene.sheets[which].size;
+    let state = scene.sheets[which].state;
+    if (state == NOTHING || any(at < vec2<i32>()) || any(at >= size)) {
+      return Sample(0.0, NOTHING, 0.0);
     }
-    let index = at.y * layer.size.x + at.x;
-    switch (which) {
-      case 0u: { return values0[index]; }
-      case 1u: { return values1[index]; }
-      default: { return values2[index]; }
+    if (which < FIRST_LAYER) {
+      let tile = table[scene.sheets[which].tiles +
+        u32(at.y / SIZE * (size.x / SIZE) + at.x / SIZE)];
+      if (tile.state_and_slot == 0u) { return Sample(0.0, NOTHING, 0.0); }
+      let start = (tile.state_and_slot & 0xfffffffu) * u32(SIZE * SIZE);
+      return Sample(values[start + u32(at.y % SIZE * SIZE + at.x % SIZE)],
+        tile.state_and_slot >> 28u, tile.reached);
     }
+    let index = at.y * size.x + at.x;
+    var value = 0.0;
+    switch (which - FIRST_LAYER) {
+      case 0u: { value = layer0[index]; }
+      case 1u: { value = layer1[index]; }
+      default: { value = layer2[index]; }
+    }
+    return Sample(value, state, scene.sheets[which].reached);
   }
 
   // Most likely, a pixel with a hint is inside, or escapes a little later than it was followed.
-  fn guess(which: u32, value: f32) -> f32 {
-    return select(scene.layers[which].reached, INSIDE, growth_of(value) < 0.0);
+  fn guess(sample: Sample) -> f32 {
+    return select(sample.reached, INSIDE, growth_of(sample.value) < 0.0);
   }
 
-  // A count, INSIDE, or 0 if this layer does not know
-  fn layer_value(which: u32, at: vec2<i32>) -> f32 {
-    let value = stored_value(which, at);
-    if (value == 0.0 || is_known(value)) { return value; }
-    switch (scene.layers[which].state) {
-      case LAYER_DONE: { return INSIDE; }
-      case LAYER_GIVEN_UP: { return guess(which, value); }
+  // A count, INSIDE, or 0 if this sheet does not know
+  fn value_at(which: u32, at: vec2<i32>) -> f32 {
+    let sample = stored(which, at);
+    if (sample.value == 0.0 || is_known(sample.value)) { return sample.value; }
+    switch (sample.state) {
+      case DONE: { return INSIDE; }
+      case GIVEN_UP: { return guess(sample); }
       default: { return 0.0; }
     }
   }
 
-  fn layer_position(which: u32, screen: vec2<f32>) -> vec2<f32> {
-    return screen * scene.layers[which].scale + scene.layers[which].offset;
+  fn position_in(which: u32, screen: vec2<f32>) -> vec2<f32> {
+    return screen * scene.sheets[which].scale + scene.sheets[which].offset;
   }
 
   // Position of a smooth iteration count in the table of colors
@@ -18004,8 +19514,8 @@ const WGSL_EXPLORE_LAYERS = WGSL_EXPLORE_VALUES + `
   }
 `;
 
-const EXPLORE_DRAW_SHADER = WGSL_EXPLORE_LAYERS + `
-  @group(0) @binding(4) var<storage, read> colors: array<u32>;
+const EXPLORE_DRAW_SHADER = WGSL_EXPLORE_SHEETS + `
+  @group(0) @binding(6) var<storage, read> colors: array<u32>;
 
   @vertex
   fn cover_screen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -18020,13 +19530,13 @@ const EXPLORE_DRAW_SHADER = WGSL_EXPLORE_LAYERS + `
   }
 
   // Blend the four nearest pixels, leaving out the ones that are not known
-  fn layer_color(which: u32, at: vec2<f32>) -> vec3<f32> {
+  fn color_in(which: u32, at: vec2<f32>) -> vec3<f32> {
     let corner = floor(at - 0.5);
     let part = at - 0.5 - corner;
     var sum = vec4<f32>();
     for (var i = 0; i < 4; i++) {
       let step = vec2<i32>(i & 1, i >> 1);
-      let value = layer_value(which, vec2<i32>(corner) + step);
+      let value = value_at(which, vec2<i32>(corner) + step);
       if (value == 0.0) { continue; }
       let weight = mix(1.0 - part, part, vec2<f32>(step));
       sum += weight.x * weight.y * color(value);
@@ -18037,33 +19547,32 @@ const EXPLORE_DRAW_SHADER = WGSL_EXPLORE_LAYERS + `
   // The frames of a tour fade at their edges, and when their pixels get smaller than those
   // of the screen. Otherwise they would look like rectangles inside each other.
   fn opacity(which: u32, at: vec2<f32>) -> f32 {
-    let layer = scene.layers[which];
-    if (layer.fade == 0.0) { return 1.0; }
-    let inside = min(at, vec2<f32>(layer.size) - at);
-    let edge = smoothstep(0.0, layer.fade, min(inside.x, inside.y));
-    let size = smoothstep(0.7, 1.0, 1.0 / layer.scale);
-    return max(edge * size, 0.001);  // Not 0, in case no other layer knows this pixel
+    let sheet = scene.sheets[which];
+    if (sheet.fade == 0.0) { return 1.0; }
+    let inside = min(at, vec2<f32>(sheet.size) - at);
+    let edge = smoothstep(0.0, sheet.fade, min(inside.x, inside.y));
+    let size = smoothstep(0.7, 1.0, 1.0 / sheet.scale);
+    return max(edge * size, 0.001);  // Not 0, in case no other sheet knows this pixel
   }
 
   @fragment
   fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    var shown = vec4<f32>();    // The sum of layers so far. Its alpha is their weight
-    for (var which = 0u; which < 3u && shown.a < 1.0; which++) {
-      let at = layer_position(which, position.xy);
-      if (layer_value(which, vec2<i32>(floor(at))) == 0.0) { continue; }
-      shown += (1.0 - shown.a) * opacity(which, at) * vec4<f32>(layer_color(which, at), 1.0);
+    var shown = vec4<f32>();    // The sum of sheets so far. Its alpha is their weight
+    for (var which = scene.first; which < scene.end && shown.a < 1.0; which++) {
+      let at = position_in(which, position.xy);
+      if (value_at(which, vec2<i32>(floor(at))) == 0.0) { continue; }
+      shown += (1.0 - shown.a) * opacity(which, at) * vec4<f32>(color_in(which, at), 1.0);
     }
     if (shown.a > 0.0) { return vec4<f32>(shown.rgb / shown.a, 1.0); }
-    // No layer knows this pixel. The one that followed it furthest has the best guess.
+    // No sheet knows this pixel. The one that followed it furthest has the best guess.
     var best = INSIDE;
     var furthest = 0.0;
-    for (var which = 0u; which < 3u; which++) {
-      let layer = scene.layers[which];
-      if (layer.state == LAYER_EMPTY || layer.reached <= furthest) { continue; }
-      let value = stored_value(which, vec2<i32>(floor(layer_position(which, position.xy))));
-      if (value < INSIDE) {
-        best = guess(which, value);
-        furthest = layer.reached;
+    for (var which = scene.first; which < scene.end; which++) {
+      let sample = stored(which, vec2<i32>(floor(position_in(which, position.xy))));
+      if (sample.state == EMPTY || sample.reached <= furthest) { continue; }
+      if (sample.value < INSIDE) {
+        best = guess(sample);
+        furthest = sample.reached;
       }
     }
     return color(best);
@@ -18071,733 +19580,22 @@ const EXPLORE_DRAW_SHADER = WGSL_EXPLORE_LAYERS + `
 `;
 
 // Counts how often each color is on the screen, looking at one of every 4 x 4 pixels.
-const EXPLORE_HISTOGRAM_SHADER = WGSL_EXPLORE_LAYERS + `
-  @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
+const EXPLORE_HISTOGRAM_SHADER = WGSL_EXPLORE_SHEETS + `
+  @group(0) @binding(6) var<storage, read_write> counts: array<atomic<u32>>;
 
   @compute @workgroup_size(8, 8)
   fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let screen = id.xy * 4u + 2u;
     if (any(screen >= scene.screen)) { return; }
-    for (var which = 0u; which < 3u; which++) {
-      let at = layer_position(which, vec2<f32>(screen) + 0.5);
-      let value = layer_value(which, vec2<i32>(floor(at)));
+    for (var which = scene.first; which < scene.end; which++) {
+      let at = position_in(which, vec2<f32>(screen) + 0.5);
+      let value = value_at(which, vec2<i32>(floor(at)));
       if (value == 0.0) { continue; }
       if (value > 0.0) { atomicAdd(&counts[u32(color_position(value))], 1u); }
       return;
     }
   }
 `;
-
-// What it takes to continue computing a layer. The picture and its margins have one each, so
-// that they can take turns.
-class ExploreWorkspace {
-  constructor(device) {
-    const { STORAGE, COPY_DST } = GPUBufferUsage;
-    this.create = size => device.createBuffer({ size, usage: STORAGE | COPY_DST });
-    this.pixels = null;         // State of each pixel
-    this.list = null;           // Pixels that are not known yet
-    this.layer = null;          // The layer being computed
-    this.batchSizer = new BatchSizer();
-    this.spentMs = 0;           // Time since the picture was started
-  }
-
-  resize(pixelCount) {
-    this.layer = null;
-    this.pixels?.destroy();
-    this.pixels = this.create(pixelCount * ExploreRenderer.PIXEL_BYTES);
-    this.list?.destroy();
-    this.list = this.create((pixelCount + 1) * 4);
-  }
-}
-
-class ExploreRenderer {
-  static PIXEL_BYTES = 64;
-  static CLOSE_PIXEL = 1e-12; // With smaller ones, polynomials help
-  static DEEP_PIXEL = 1e-30;  // With smaller ones, dz needs an exponent, see exploreComputeShader
-  static COLOR_COUNT = 4096;
-  static LAYERS = 6;          // The picture, a coarse one before it, and the margins. While a
-                              // finer margin is computed, the one before it is still there
-  static MOVING_MS = 8;       // Length of a GPU batch while the camera moves...
-  static RESTING_MS = 30;     // ...while it rests...
-  static WAITING_MS = 150;    // ...and when the user waits for a picture, or for a tour
-  static PATIENCE_MS = 1000;  // Waiting starts after this time
-  // At rest, coarse layers show more than the screen, in case the user zooms out. They get
-  // a start, then at most a part of the time of the picture, and all of it when that is done.
-  static MARGINS = [{ zoomOut: 4, stride: 12 }, { zoomOut: 16, stride: 12 },
-    { zoomOut: 4, stride: 3 }, { zoomOut: 16, stride: 3 }];
-  static MARGIN_START_MS = 300;
-  static MARGIN_PART = 0.05;
-  static COARSE_MS = 150;     // Show at least this many ms of work on a coarse layer
-  static HISTOGRAM_MS = 50;   // Time between histograms
-  static TOUR_MS = 12;        // Length of a GPU batch while a tour moves
-  static LEAST_WORK = 64;     // Steps in a batch, at least, for a pixel of the screen...
-  static LEAST_WORK_MOVING = 16;   // ...while the user moves the camera...
-  static LEAST_WORK_WAITING = 256; // ...and while the user waits
-  static TOUR_STRIDE = 1.5;   // Of the frames of a tour
-  static FADE = 0.2;          // Part of the height of a frame that fades into the next
-  static FRAME_MS = 6000;     // Longest time to compute one, once many pixels are known...
-  static EMPTY_FRAME_MS = 40000;  // ...and before that
-  static PREVIEW_STRIDE = 6;  // Of the first picture of a new place
-  static MAP_PIXELS = 1 << 18;  // At most, for a map
-  static MAP_MS = 5000;       // Longest time to compute one, once it has a picture
-
-  static async create(canvas, exponent, send) {
-    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) throw new Error('WebGPU is not available');
-    const wanted = 6e6 * ExploreRenderer.PIXEL_BYTES;
-    const limit = name => Math.min(adapter.limits[name], Math.max(wanted, 128 << 20));
-    const device = await adapter.requestDevice({ requiredLimits: {
-      maxStorageBufferBindingSize: limit('maxStorageBufferBindingSize'),
-      maxBufferSize: limit('maxBufferSize')
-    }});
-    return new ExploreRenderer(canvas, exponent, send, device);
-  }
-
-  constructor(canvas, exponent, send, device) {
-    this.canvas = canvas;
-    this.pauseUntil = 0;
-    this.visible = true;        // Whether the user can see the page
-    this.maps = new Map();      // Small pictures that the page asked for, by id
-    this.map = null;            // The one in work, in the workspace of the margins
-    this.turn = null;           // Workspace of the latest batch
-    this.exponent = exponent;
-    this.send = send;
-    this.device = device;
-    this.maxPixels = Math.floor(Math.min(
-      device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize) /
-      ExploreRenderer.PIXEL_BYTES);
-    this.camera = null;
-    this.ahead = null;
-    this.moving = false;
-    this.layers = [];
-    this.layersStarted = 0;
-    this.tour = [];             // The frames of a tour, as { camera, layer }, from small to large
-    this.tourReady = 0;         // How many of them were computed
-    this.touring = false;       // The camera follows the tour
-    this.coarseStride = 6;
-    this.orbit = null;
-    this.batchRunning = false;
-    this.histogramTime = 0;
-    this.histogramStale = false;
-    this.histogramRunning = false;
-    this.changed = false;       // Something that is drawn has changed
-
-    this.context = canvas.getContext('webgpu');
-    this.format = navigator.gpu.getPreferredCanvasFormat();
-    this.context.configure({ device, format: this.format, alphaMode: 'opaque' });
-    this.createPipelines();
-    this.createBuffers();
-    this.tables = new ExploreTables(device);
-    this.picture = new ExploreWorkspace(device);  // Also for the frames of a tour
-    this.margin = new ExploreWorkspace(device);
-    device.lost.then(({ message }) => send({ type: 'failed', message }));
-    device.addEventListener('uncapturederror', ({ error }) =>
-      send({ type: 'failed', message: error.message }));
-  }
-
-  createPipelines() {
-    const { device } = this;
-    const compute = code => device.createComputePipeline({
-      layout: 'auto',
-      compute: { module: device.createShaderModule({ code }), entryPoint: 'main' }
-    });
-    // From shallow to deep. Each is for pixels smaller than its size
-    this.computePipelines = [
-      { size: Infinity, deep: false, polynomials: false },
-      { size: ExploreRenderer.CLOSE_PIXEL, deep: false, polynomials: true },
-      { size: ExploreRenderer.DEEP_PIXEL, deep: true, polynomials: true }
-    ].map(variant => ({ ...variant, pipeline: compute(exploreComputeShader(variant)) }));
-    this.startPipeline = compute(EXPLORE_START_SHADER);
-    this.listPipeline = compute(EXPLORE_LIST_SHADER);
-    this.histogramPipeline = compute(EXPLORE_HISTOGRAM_SHADER);
-    const module = device.createShaderModule({ code: EXPLORE_DRAW_SHADER });
-    this.drawPipeline = device.createRenderPipeline({
-      layout: 'auto',
-      vertex: { module, entryPoint: 'cover_screen' },
-      fragment: { module, entryPoint: 'main', targets: [{ format: this.format }] }
-    });
-  }
-
-  createBuffers() {
-    const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
-    const create = (size, usage) => this.device.createBuffer({ size, usage });
-    const points = ExploreOrbit.MAX_POINTS + 1;
-    this.buffers = {
-      params: create(80, UNIFORM | COPY_DST),
-      start: create(32, UNIFORM | COPY_DST),
-      listSize: create(16, UNIFORM | COPY_DST),
-      scene: create(112, UNIFORM | COPY_DST),
-      orbit: create(points * 16, STORAGE | COPY_DST),
-      progress: create(12, STORAGE | COPY_DST | COPY_SRC),
-      progressRead: create(12, MAP_READ | COPY_DST),
-      counts: create(ExploreRenderer.COLOR_COUNT * 4, STORAGE | COPY_DST | COPY_SRC),
-      countsRead: create(ExploreRenderer.COLOR_COUNT * 4, MAP_READ | COPY_DST),
-      colors: create(ExploreRenderer.COLOR_COUNT * 4, STORAGE | COPY_DST)
-    };
-  }
-
-  // The page sends the size of the screen in pixels. It never exceeds maxPixels.
-  resize(width, height) {
-    const { STORAGE, COPY_SRC } = GPUBufferUsage;
-    this.canvas.width = width;
-    this.canvas.height = height;
-    this.picture.resize(width * height);
-    const { stride } = ExploreRenderer.MARGINS.at(-1);
-    this.margin.resize(Math.max(ExploreRenderer.MAP_PIXELS,
-      Math.ceil(width / stride) * Math.ceil(height / stride)));
-    this.maps.clear();
-    this.startTour([]);
-    this.touring = false;
-    for (const layer of this.layers) layer.buffer.destroy();
-    this.layers = Array.from({ length: ExploreRenderer.LAYERS }, () => new ExploreLayer(
-      this.device.createBuffer({ size: width * height * 4, usage: STORAGE | COPY_SRC })));
-  }
-
-  // camera is { re, im, pixel }: the center in quad-double, and the size of a screen pixel.
-  // While it moves, ahead is where it will be soon. At rest, ahead is null.
-  setCamera(camera, ahead) {
-    this.camera = camera;
-    this.ahead = ahead;
-    this.moving = ahead !== null;
-    this.changed = true;
-  }
-
-  // Compute layers for these cameras, in this order. They are kept after the tour, because
-  // they are a good background for what is computed later.
-  startTour(cameras) {
-    for (const { layer } of this.tour) layer?.buffer.destroy();
-    this.tour = cameras.map(camera => ({ camera, layer: null }));
-    this.tourReady = 0;
-    this.tourNeeds = null;
-    this.touring = true;
-    this.picture.layer = null;
-  }
-
-  endTour() { this.touring = false; }
-
-  setColors(colors) {
-    this.device.queue.writeBuffer(this.buffers.colors, 0, colors);
-    this.changed = true;
-  }
-
-  // Called once per frame
-  update() {
-    if (!this.camera || !this.layers.length || !this.visible) return;
-    this.compute();
-    if (this.changed || (this.histogramStale && !this.histogramRunning)) this.draw();
-  }
-
-  // ---------------------------------------------------------------------------
-  // Computing layers
-
-  compute() {
-    if (this.batchRunning) return;
-    this.chooseWork();
-    this.chooseMargin();
-    const space = this.isMarginsTurn() ? this.margin : this.picture;
-    // The last few pixels may take forever, so leave the GPU idle three quarters of the time,
-    // and more when none of them gets finished
-    if (space.layer?.looksDone() && performance.now() < this.pauseUntil) return;
-    this.turn = space;
-    if (space.layer) this.runBatch(space);
-  }
-
-  isMarginsTurn() {
-    const { picture, margin } = this;
-    const { MARGIN_START_MS, MARGIN_PART } = ExploreRenderer;
-    if (!margin.layer || !picture.layer) return !!margin.layer;
-    if (this.map) return this.turn === picture;
-    if (picture.layer.looksDone()) return true;
-    return picture.layer.stride === 1 &&
-      margin.spentMs < Math.max(MARGIN_START_MS, MARGIN_PART * picture.spentMs);
-  }
-
-  // The next frame of the tour. Returns whether there was one.
-  chooseFrame() {
-    const { tour } = this, work = this.picture.layer;
-    if (work && work === tour[this.tourReady]?.layer) {
-      const { FRAME_MS, EMPTY_FRAME_MS } = ExploreRenderer;
-      const now = performance.now();
-      const late = work.hasPicture() ? now - work.pictureTime > FRAME_MS :
-        now - work.startTime > EMPTY_FRAME_MS;
-      if (!work.done && !late && !work.settles()) return true;
-      work.givenUp = true;
-      this.tourReady++;
-      this.picture.layer = null;
-      this.tourNeeds ??= this.iterationsNeeded(tour.map(({ camera }) => camera));
-      this.send({ type: 'tourProgress',
-        progress: { ready: this.tourReady, needs: this.tourNeeds } });
-    }
-    const next = tour[this.tourReady];
-    if (!next) return false;
-    const { width, height } = this.canvas, stride = ExploreRenderer.TOUR_STRIDE;
-    next.layer = new ExploreLayer(this.device.createBuffer({
-      size: Math.ceil(width / stride) * Math.ceil(height / stride) * 4,
-      usage: GPUBufferUsage.STORAGE }));
-    this.startLayer(this.picture, next.layer, stride, next.camera, null);
-    return true;
-  }
-
-  chooseWork() {
-    if (this.touring) {
-      if (this.chooseFrame() || this.moving) return;
-    }
-    const { moving } = this, work = this.picture.layer;
-    const camera = this.ahead ?? this.layerCamera(this.camera);
-    if (work && !work.done) {
-      const coarse = work.stride > 1;
-      if (coarse && moving && !this.finishCoarse(work)) return;
-      if (work.shows(camera) && (!coarse || (!moving && !work.settles()))) return;
-    }
-    const stride = moving ? this.coarseStride :
-      this.hasPictureOf(camera) ? 1 : ExploreRenderer.PREVIEW_STRIDE;
-    const shown = this.layers.some(layer => layer.done && layer.stride <= stride &&
-      layer.shows(camera));
-    if (shown) {
-      this.picture.layer = null;
-      return;
-    }
-    const latestFull = this.latestFullLayer();
-    const earlier = stride === 1 && latestFull?.pixel === camera.pixel ? latestFull : null;
-    this.startLayer(this.picture, this.leastUseful(), stride, camera, earlier);
-    this.picture.spentMs = this.margin.spentMs = 0;
-  }
-
-  // Maps come before the margins, and after the preview. Returns whether there is one to
-  // compute.
-  chooseMap() {
-    const { map, margin, picture } = this;
-    const busy = this.moving || this.touring || picture.layer?.stride > 1;
-    if (map) {
-      const { layer } = map;
-      const stopped = busy || margin.layer !== layer;
-      const late = layer.hasPicture() &&
-        performance.now() - layer.startTime > ExploreRenderer.MAP_MS;
-      if (!stopped && !layer.looksDone() && !layer.settles() && !late) return true;
-      if (!stopped) {
-        if (this.maps.get(map.id) === map.request) this.maps.delete(map.id);
-        this.sendMap(map);
-      } else {
-        layer.buffer.destroy();
-      }
-      this.map = margin.layer = null;
-    }
-    if (busy) return false;
-    const [request] = this.maps.values();
-    if (!request) return false;
-    const { id, camera, width, height } = request;
-    const layer = new ExploreLayer(this.device.createBuffer({
-      size: width * height * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC }));
-    this.startLayer(margin, layer, 1, camera, null, request);
-    this.map = { id, layer, request };
-    return true;
-  }
-
-  async sendMap({ id, layer, request }) {
-    const values = await this.readValues(layer);
-    layer.buffer.destroy();
-    this.send({ type: 'map', id, camera: request.camera, values });
-  }
-
-  // Margins are what surrounds the picture, so that the edges are not black when the user
-  // starts to zoom out.
-  chooseMargin() {
-    if (this.chooseMap()) return;
-    const { margin } = this, { layer } = margin;
-    const resting = !this.moving && !this.touring;
-    const camera = this.layerCamera(this.camera);
-    if (resting && layer && !layer.done && layer.shows(zoomedOut(camera, layer.zoomOut)) &&
-        !layer.settles()) return;
-    margin.layer = null;
-    if (!resting) return;
-    const next = ExploreRenderer.MARGINS.find(({ zoomOut, stride }) => {
-      const wide = zoomedOut(camera, zoomOut);
-      return !this.layers.some(layer => layer.pixel <= stride * wide.pixel &&
-        (layer.covers(wide, this.canvas) || (layer.zoomOut > 1 && layer.shows(wide))));
-    });
-    if (!next) return;
-    const wider = this.leastUseful();
-    this.startLayer(margin, wider, next.stride, zoomedOut(camera, next.zoomOut), null);
-    wider.zoomOut = next.zoomOut;
-  }
-
-  // The layer to compute a new one in
-  leastUseful() {
-    const inUse = [this.latestFullLayer(), this.background(this.camera),
-      this.picture.layer, this.margin.layer];
-    return this.layers.filter(layer => !inUse.includes(layer))
-      .reduce((a, b) => a.order < b.order ? a : b);
-  }
-
-  // The sharpest layer that fills the screen. Without it, the edges would be black until
-  // another one is ready.
-  background(camera) {
-    return this.layers.filter(layer => layer.covers(camera, this.canvas))
-      .sort((a, b) => a.pixel - b.pixel)[0];
-  }
-
-  // Whether a layer already shows roughly what is at the camera. If not, a full layer could
-  // leave the screen black for long, and a coarse one is much quicker.
-  hasPictureOf(camera) {
-    const { width, height } = this.canvas;
-    return this.layers.some(layer => {
-      if (layer.order === 0 || !(layer.looksDone() || layer.hasPicture())) return false;
-      const [right, up] = layer.offsetTo(camera).map(Math.abs);
-      const size = camera.pixel / layer.pixel / 2;  // Of half a pixel of the screen
-      return 2 * size > 1 / 12 && right + size * width < 0.75 * layer.width &&
-        up + size * height < 0.75 * layer.height;
-    });
-  }
-
-  // About how many iterations these views need before their pixels differ: until the
-  // difference between the reference orbit and an orbit at the edge of the view gets to the
-  // size of the set.
-  iterationsNeeded(cameras) {
-    const { orbit, exponent, canvas } = this;
-    const limits = cameras.map(({ pixel }) => -Math.log2(pixel * canvas.width / 2));
-    const needs = limits.map(() => orbit.refIterations);
-    let re = 1, im = 0, doublings = 0;  // dz/dc is (re, im) * 2^doublings
-    let k = limits.length - 1;          // The largest view comes first
-    for (let i = 1; i <= orbit.refIterations && k >= 0; i++) {
-      const size = doublings + Math.log2(Math.hypot(re, im));
-      while (k >= 0 && size >= limits[k]) needs[k--] = i;
-      const z = orbit.getRefOrbit(i);
-      const x = orbit.getRefReal(z), y = orbit.getRefImag(z);
-      let fr = exponent, fi = 0;
-      for (let n = 1; n < exponent; n++) [fr, fi] = [fr * x - fi * y, fr * y + fi * x];
-      [re, im] = [fr * re - fi * im + 2 ** -doublings, fr * im + fi * re];
-      if (Math.hypot(re, im) > 1e100) {
-        re *= 2 ** -300;
-        im *= 2 ** -300;
-        doublings += 300;
-      }
-    }
-    return needs;
-  }
-
-  // While the camera moves, a coarse layer is given up when nearly all of it is known, or
-  // when it takes long. The next one gets as fine as the GPU can compute quickly.
-  finishCoarse(layer) {
-    const { COARSE_MS } = ExploreRenderer;
-    const elapsed = performance.now() - layer.startTime;
-    if (layer.unfinished > 0.03 * layer.width * layer.height && elapsed < COARSE_MS) return false;
-    if (elapsed < COARSE_MS / 4) this.coarseStride = Math.max(2, this.coarseStride - 1);
-    if (elapsed >= COARSE_MS) this.coarseStride = Math.min(12, this.coarseStride + 1);
-    return true;
-  }
-
-  latestFullLayer() {
-    return this.layers.filter(layer => layer.order > 0 && layer.stride === 1)
-      .sort((a, b) => b.order - a.order)[0];
-  }
-
-  // At rest, move the camera by less than a pixel so that points c coincide with those of
-  // the latest full layer.
-  layerCamera(camera) {
-    const earlier = this.latestFullLayer();
-    if (this.moving || earlier?.pixel !== camera.pixel) return camera;
-    const [right, up] = earlier.offsetTo(camera).map(Math.round);
-    return {
-      re: toQDAdd(earlier.re, right * camera.pixel),
-      im: toQDAdd(earlier.im, up * camera.pixel),
-      pixel: camera.pixel
-    };
-  }
-
-  // Pixels are copied from the earlier layer, if there is one.
-  startLayer(space, layer, stride, camera, earlier, { width, height } = this.canvas) {
-    const { device } = this;
-    layer.start(++this.layersStarted, stride, camera, width, height);
-    this.prepareReference(layer);
-    space.layer = layer;
-    space.batchSizer = new BatchSizer();
-
-    if (earlier) layer.deepest = earlier.deepest;  // It keeps most pixels
-    const [right, up] = earlier ? earlier.offsetTo(layer).map(Math.round) : [0, 0];
-    device.queue.writeBuffer(this.buffers.start, 0, new Int32Array(
-      [right, -up, layer.width, layer.height, earlier ? 1 : 0]));
-    const encoder = device.createCommandEncoder();
-    this.dispatch(encoder, this.startPipeline, [this.buffers.start,
-      (earlier ?? this.layers.find(other => other !== layer)).buffer,
-      layer.buffer, space.pixels],
-      Math.ceil(layer.width / 8), Math.ceil(layer.height / 8));
-    device.queue.submit([encoder.finish()]);
-    this.changed = true;
-  }
-
-  dispatch(encoder, pipeline, buffers, columns, rows) {
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.bindGroup(pipeline, buffers));
-    pass.dispatchWorkgroups(columns, rows);
-    pass.end();
-  }
-
-  bindGroup(pipeline, buffers) {
-    return this.device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } }))
-    });
-  }
-
-  // Keep the reference orbit while it is near and precise enough, because a deep one is slow
-  // to compute.
-  prepareReference(layer) {
-    const radius = Math.hypot(layer.width, layer.height) / 2 * layer.pixel;
-    const distance = this.orbit ? Math.hypot(
-      qdToNumber(toQDSub(layer.re, this.orbit.re)),
-      qdToNumber(toQDSub(layer.im, this.orbit.im))) : Infinity;
-    if (distance > 3 * radius || this.orbit.orbit.bits < bitsFor(layer.pixel)) {
-      this.orbit = new ExploreOrbit(this.exponent, layer.re, layer.im, layer.pixel);
-      this.uploadedPoints = 0;
-      this.uploadedAnchors = 0;
-      this.tables.reset(this.exponent);
-      this.picture.layer = this.margin.layer = null;
-    }
-    this.orbit.setRadius(radius);
-  }
-
-  extendReference(space, iterations) {
-    const { orbit, device, buffers, tables } = this;
-    const deadline = performance.now() + space.batchSizer.targetMs;
-    orbit.extend(iterations, deadline);
-    const end = orbit.refIterations;
-    tables.extend(orbit, space.layer.pixel, deadline);
-    if (this.uploadedPoints <= end) {
-      const points = new Float32Array((end + 1 - this.uploadedPoints) * 4);
-      const exponents = new Int32Array(points.buffer);
-      for (let i = this.uploadedPoints, at = 0; i <= end; i++, at += 4) {
-        // No anchor starts at a point that is very near 0, so there is room for an exponent
-        [points[at], points[at + 1], exponents[at + 2]] = orbit.scaledPoint(i);
-      }
-      device.queue.writeBuffer(buffers.orbit, this.uploadedPoints * 16, points);
-      this.uploadedPoints = end + 1;
-    }
-    const { blocks, starts, lengths } = tables.anchors;
-    for (; this.uploadedAnchors < blocks; this.uploadedAnchors++) {
-      const block = this.uploadedAnchors;
-      device.queue.writeBuffer(
-        buffers.orbit, starts[block] * 16 + 8, new Uint32Array([block, lengths[block]]));
-    }
-  }
-
-  // The length of a batch in ms, and its least number of steps for a pixel of the screen.
-  // Long ones get more done, but delay the next drawing.
-  batchLimits(layer) {
-    const R = ExploreRenderer;
-    if (this.moving) {
-      return this.touring ? [R.TOUR_MS, R.LEAST_WORK] : [R.MOVING_MS, R.LEAST_WORK_MOVING];
-    }
-    const waiting = this.touring ||
-      (!layer.looksDone() && performance.now() - layer.startTime > R.PATIENCE_MS);
-    return waiting ? [R.WAITING_MS, R.LEAST_WORK_WAITING] : [R.RESTING_MS, R.LEAST_WORK];
-  }
-
-  // Make the list of pixels to compute shorter
-  listPixels(encoder, { layer, list }) {
-    const { device, buffers } = this;
-    const { width, height } = layer;
-    device.queue.writeBuffer(buffers.listSize, 0, new Uint32Array([width, height, 0, 0]));
-    encoder.clearBuffer(list, 0, 4);
-    this.dispatch(encoder, this.listPipeline, [buffers.listSize, layer.buffer, list],
-      Math.ceil(width / 8), Math.ceil(height / 8));
-    layer.listed = layer.unfinished;
-  }
-
-  // Compute some steps of the layer in work. A step is one iteration, or many that are
-  // skipped at once, so pixels get ahead of each other. The GPU never has more than one batch
-  // waiting.
-  async runBatch(space) {
-    const { device, buffers, orbit } = this;
-    const { batchSizer, layer: work } = space;
-    const batchStart = performance.now();
-    // Every batch takes some time besides its steps, much more while other pages use the
-    // GPU. Then small batches would hardly be shorter, and get almost nothing done.
-    const [targetMs, least] = this.batchLimits(work);
-    batchSizer.targetMs = targetMs;
-    const steps = Math.round(Math.max(batchSizer.next(200 * work.stride ** 2),
-      least * work.stride ** 2));
-    // Pixels wait at the end of the reference orbit, so let it be far ahead of the slowest
-    this.extendReference(space, 2 * work.iterations + steps);
-
-    this.batchRunning = true;
-    const params = new ArrayBuffer(80);
-    const { deep, pipeline } =
-      this.computePipelines.findLast(({ size }) => work.pixel < size);
-    const unit = (...numbers) => deep ? exponentOf(...numbers) : 0;
-    const scale = unit(work.pixel), jump = orbit.jump?.delta ?? [0, 0];
-    const jumpScale = unit(...jump);
-    new Float32Array(params).set([
-      qdToNumber(toQDSub(work.re, orbit.re)) * 2 ** -scale,
-      qdToNumber(toQDSub(work.im, orbit.im)) * 2 ** -scale,
-      work.pixel * 2 ** -scale, Math.max(10 * work.pixel, 1e-6)]);
-    new Uint32Array(params).set([work.width, work.height, steps, this.exponent,
-      orbit.refIterations, (orbit.refOrbitEscaped ? 1 : 0) + (orbit.returns.isInCopy() ? 2 : 0), work.maxIterations,
-      orbit.jump?.to ?? 0xffffffff], 4);
-    new Float32Array(params).set(jump.map(x => x * 2 ** -jumpScale), 12);
-    const { prefixes, polynomials } = this.tables;
-    new Int32Array(params).set([scale, jumpScale, prefixes.blocks,
-      Math.min(polynomials.points - polynomials.group.length, orbit.refIterations - 1)], 14);
-    device.queue.writeBuffer(buffers.params, 0, params);
-    const encoder = device.createCommandEncoder();
-    if (work.unfinished < 0.9 * work.listed) this.listPixels(encoder, space);
-    encoder.clearBuffer(buffers.progress);
-    const groups = Math.ceil(work.listed / 64);
-    this.dispatch(encoder, pipeline, [buffers.params, space.pixels, work.buffer,
-      buffers.progress, buffers.orbit, this.tables.buffer, space.list,
-      this.tables.polynomialBuffer],
-      Math.min(groups, EXPLORE_GROUPS_PER_ROW), Math.ceil(groups / EXPLORE_GROUPS_PER_ROW));
-    encoder.copyBufferToBuffer(buffers.progress, 0, buffers.progressRead, 0, 12);
-    const startTime = performance.now(), orbitEnd = orbit.refIterations;
-    device.queue.submit([encoder.finish()]);
-
-    await buffers.progressRead.mapAsync(GPUMapMode.READ);
-    const [unfinished, beforeMax, deepest] =
-      new Uint32Array(buffers.progressRead.getMappedRange());
-    buffers.progressRead.unmap();
-    const iterations = work.maxIterations - beforeMax;
-    // When all pixels wait for the reference orbit, the time says nothing about the steps
-    const waiting = orbit.canGrow() && iterations >= orbitEnd;
-    if (!waiting) batchSizer.record(steps, performance.now() - startTime);
-    this.batchRunning = false;
-    if (work !== space.layer) return;  // Resized in the meantime
-
-    const batchMs = performance.now() - batchStart, lookedDone = work.looksDone();
-    space.spentMs += batchMs;
-    work.iterations = iterations;
-    work.deepest = Math.max(work.deepest, deepest);
-    const shown = !this.touring;  // Frames of a tour are shown when they are ready
-    if (unfinished < work.unfinished) {
-      work.foundTime = performance.now();
-      if (shown) this.changed = true;
-    }
-    const hadPicture = work.hasPicture();
-    work.unfinished = unfinished;
-    if (!hadPicture && work.hasPicture()) work.pictureTime = performance.now();
-    work.done = unfinished === 0 || iterations >= work.maxIterations;
-    if (work.looksDone()) {
-      if (!lookedDone) this.changed = true;
-      const quietMs = performance.now() - work.foundTime;
-      this.pauseUntil = performance.now() + batchMs * Math.min(20, 3 + quietMs / 2000);
-    }
-    if (space === this.picture) {
-      this.send({ type: 'progress', unfinished, iterations, deepest: work.deepest,
-        total: work.width * work.height, done: work.done, full: work.stride === 1 });
-    }
-    // Do not wait for the next frame of the screen while the page waits for the tour
-    if (this.touring && !this.moving) this.compute();
-  }
-
-  // ---------------------------------------------------------------------------
-  // Drawing
-
-  // The three layers that suit the camera best
-  layersToDraw(camera) {
-    const byMismatch = (a, b) => a.mismatch(camera) - b.mismatch(camera) || b.order - a.order;
-    const frames = this.tour.slice(0, this.tourReady).map(({ layer }) => layer);
-    if (this.touring) {
-      // Those with much smaller pixels than the screen cover too little of it. Three of the
-      // others always include one that covers all of it.
-      const latestFull = this.latestFullLayer();
-      return [...(latestFull ? [latestFull] : []), ...frames]
-        .filter(layer => layer.pixel >= 0.7 * camera.pixel).sort(byMismatch).slice(0, 3);
-    }
-    const layers = this.layers.filter(layer => layer.order > 0 && layer.mismatch(camera) < 1e4)
-      .sort(byMismatch);
-    // Behind them, the frame of the last tour that surrounds the camera
-    const behind = frames.find(layer => layer.pixel >= 2 * camera.pixel);
-    const background = behind ?? this.background(camera);
-    return !background || layers.slice(0, 3).includes(background) ? layers.slice(0, 3) :
-      [...layers.slice(0, 2), background];
-  }
-
-  // See the constants in WGSL_EXPLORE_LAYERS
-  layerState(layer) {
-    if (layer.looksDone()) return layer.stride === 1 || layer.givenUp ? 2 : 1;
-    if (!layer.hasPicture()) return 4;
-    return layer.givenUp ? 3 : 1;
-  }
-
-  writeScene(layers, camera) {
-    const { width, height } = this.canvas;
-    const scene = new ArrayBuffer(112);
-    const floats = new Float32Array(scene), ints = new Int32Array(scene);
-    layers.forEach((layer, i) => {
-      const scale = camera.pixel / layer.pixel;
-      const [right, up] = layer.offsetTo(camera);
-      floats.set([layer.width / 2 + right - width / 2 * scale,
-        layer.height / 2 - up - height / 2 * scale, scale], i * 8);
-      ints.set([this.layerState(layer), layer.width, layer.height], i * 8 + 3);
-      floats[i * 8 + 6] = layer.iterations;
-      floats[i * 8 + 7] = this.touring ? ExploreRenderer.FADE * layer.height : 0;
-    });
-    ints.set([width, height], 24);
-    this.device.queue.writeBuffer(this.buffers.scene, 0, scene);
-  }
-
-  draw() {
-    const { device, buffers } = this;
-    if (this.changed) this.histogramStale = true;
-    this.changed = false;
-    const camera = this.layerCamera(this.camera);
-    const layers = this.layersToDraw(camera);
-    this.writeScene(layers, camera);
-    const shown = [0, 1, 2].map(i => (layers[i] ?? this.layers[i]).buffer);
-
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({ colorAttachments: [{
-      view: this.context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
-    pass.setPipeline(this.drawPipeline);
-    pass.setBindGroup(0, this.bindGroup(
-      this.drawPipeline, [buffers.scene, ...shown, buffers.colors]));
-    pass.draw(3);
-    pass.end();
-
-    const countNow = this.histogramStale && !this.histogramRunning &&
-      performance.now() - this.histogramTime >= ExploreRenderer.HISTOGRAM_MS;
-    if (countNow) {
-      encoder.clearBuffer(buffers.counts);
-      this.dispatch(encoder, this.histogramPipeline, [buffers.scene, ...shown, buffers.counts],
-        Math.ceil(this.canvas.width / 32), Math.ceil(this.canvas.height / 32));
-      encoder.copyBufferToBuffer(buffers.counts, 0, buffers.countsRead, 0, buffers.counts.size);
-    }
-    device.queue.submit([encoder.finish()]);
-    if (countNow) this.sendHistogram();
-  }
-
-  async sendHistogram() {
-    const { countsRead } = this.buffers;
-    this.histogramRunning = true;
-    this.histogramStale = false;
-    this.histogramTime = performance.now();
-    await countsRead.mapAsync(GPUMapMode.READ);
-    const counts = new Uint32Array(countsRead.getMappedRange().slice(0));
-    countsRead.unmap();
-    this.histogramRunning = false;
-    this.send({ type: 'histogram', counts });
-  }
-
-  async readValues(layer) {
-    const size = layer.width * layer.height * 4;
-    const copy = this.device.createBuffer({
-      size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const encoder = this.device.createCommandEncoder();
-    encoder.copyBufferToBuffer(layer.buffer, 0, copy, 0, size);
-    this.device.queue.submit([encoder.finish()]);
-    await copy.mapAsync(GPUMapMode.READ);
-    const values = new Float32Array(copy.getMappedRange().slice(0));
-    copy.destroy();
-    return values;
-  }
-
-  // For tests: the values of the latest full layer, and where it is
-  async readLayer() {
-    const layer = this.latestFullLayer();
-    const values = await this.readValues(layer);
-    const { width, height, pixel, re, im, done } = layer;
-    return { width, height, pixel, re, im, done, values };
-  }
-}
 
 // Messages from the page
 let exploreRenderer = null;
@@ -18815,8 +19613,8 @@ self.onmessage = async ({ data }) => {
         frame();
         break;
       }
-      case 'resize': exploreRenderer.resize(data.width, data.height); break;
-      case 'camera': exploreRenderer.setCamera(data.camera, data.ahead); break;
+      case 'resize': exploreRenderer.resize(data.width, data.height, data.sharpness); break;
+      case 'camera': exploreRenderer.setCamera(data.camera, data.ahead, data.focus); break;
       case 'tour': exploreRenderer.startTour(data.frames); break;
       case 'endTour': exploreRenderer.endTour(); break;
       case 'colors': exploreRenderer.setColors(data.colors); break;

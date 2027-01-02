@@ -165,16 +165,23 @@ describe('The speed of the zoom-out movie', () => {
   });
 });
 
+const explore = new Function(`
+  ${math}
+  ${part(/^class ExploreFutures[\s\S]*?^\}/m)}
+  ${part(/^class ExploreGrid[\s\S]*?^\}/m)}
+  ${part(/^class ExploreArea[\s\S]*?^\}/m)}
+  ${part(/^class ExploreTile[\s\S]*?^\}/m)}
+  ${part(/^class ExploreLayer[\s\S]*?^\}/m)}
+  return { ExploreFutures, ExploreGrid, ExploreTile, ExploreLayer };`)();
+
 describe('A frame of the zoom-out movie', () => {
-  const ExploreLayer = new Function(
-    `${part(/^class ExploreLayer[\s\S]*?^\}/m)}\n return ExploreLayer;`)();
+  const { ExploreLayer } = explore;
   const SIZE = 100;
 
   // Returns the iterations after which the layer settles. left(n) is the part of its pixels
   // that is unknown after n iterations.
   const settlesAt = left => {
-    const layer = new ExploreLayer(null);
-    layer.start(1, 2, { pixel: 1, re: [0], im: [0] }, 2 * SIZE, 2 * SIZE);
+    const layer = new ExploreLayer(null, { pixel: 1, re: [0], im: [0] }, SIZE, SIZE);
     for (let n = 100; n < 1e6; n += 100) {
       layer.iterations = n;
       layer.unfinished = left(n) * SIZE * SIZE;
@@ -195,6 +202,129 @@ describe('A frame of the zoom-out movie', () => {
 
   test('settles when more iterations hardly change it', () => {
     expect(settlesAt(n => n < 1000 ? 1 : 0.3)).toBeLessThan(5000);
+  });
+});
+
+describe('Predicting where the user will look', () => {
+  const { ExploreFutures } = explore;
+  const SCREEN = { width: 1000, height: 600 };
+  const sum = (futures, part) => futures.reduce((total, f) => total + part(f), 0);
+
+  // A minute in which camera(t) is where the user looks, t in seconds
+  const after = (camera, focus = [0, 0], moving = true) => {
+    const futures = new ExploreFutures();
+    for (let t = 0; t <= 60; t += 0.1) futures.record(t * 1000, camera(t), focus, moving);
+    return futures;
+  };
+  const at = (pixel, re = 0, im = 0) => ({ pixel, re: [re, 0, 0, 0], im: [im, 0, 0, 0] });
+
+  test('nothing is known: the user most likely stays, and the weights add up to 1', () => {
+    const futures = new ExploreFutures().predict(0, [0, 0], false, SCREEN);
+    expect(sum(futures, f => f.weight)).toBeCloseTo(1);
+    expect(futures[0]).toMatchObject({ size: 1, right: 0, up: 0 });
+    expect(futures[0].weight).toBeGreaterThan(0.95);
+    expect(futures.length).toBeGreaterThan(5);
+  });
+
+  test('who zooms in steadily will be deeper soon, at the point under the pointer now', () => {
+    const futures = after(t => at(2 ** -t)).predict(60000, [200, -100], true, SCREEN);
+    expect(sum(futures, f => f.weight)).toBeCloseTo(1);
+    const oneSecond = futures.find(f => Math.abs(f.size - 0.5) < 1e-6);
+    expect(oneSecond.right).toBeCloseTo(100);  // (200, -100) stays where it is
+    expect(oneSecond.up).toBeCloseTo(-50);
+    expect(sum(futures, f => f.size < 0.9 ? f.weight : 0)).toBeGreaterThan(0.3);
+    expect(sum(futures, f => f.size > 1.1 ? f.weight : 0)).toBeLessThan(0.01);
+  });
+
+  test('who pans will go on in that direction', () => {
+    const futures = after(t => at(0.01, t)).predict(60000, [0, 0], true, SCREEN);
+    expect(futures.some(f => Math.abs(f.right - 100) < 1e-6 && f.size === 1)).toBe(true);
+    expect(sum(futures, f => f.right > 0 ? f.weight : 0)).toBeGreaterThan(0.3);
+  });
+
+  test('a move after a pause is expected again, and less so the longer the user lingers', () => {
+    // At rest, apart from a zoom by 2 at some times
+    const futures = new ExploreFutures();
+    const stays = [];
+    for (let t = 0; t <= 100; t += 0.1) {
+      const zooms = Math.min(4, Math.floor(t / 3));
+      futures.record(t * 1000, at(2 ** -zooms), [0, 0], false);
+      if ([12, 30, 100].some(time => Math.abs(t - time) < 0.01)) {
+        stays.push(futures.predict(t * 1000, [0, 0], false, SCREEN)[0].weight);
+      }
+    }
+    expect(stays[0]).toBeLessThan(0.95);
+    expect(stays[1]).toBeGreaterThan(stays[0]);
+    expect(stays[2]).toBeGreaterThan(0.99);
+  });
+});
+
+describe('Tiles', () => {
+  const { ExploreGrid, ExploreTile } = explore;
+  const DEEP = { re: [-0.75, 1e-20, 0, 0], im: [0.1, 0, 0, 0], pixel: 1e-24 };
+
+  // The first pixel of a tile, as an exact place
+  const corner = (grid, tile) => grid.placeOfTile(tile);
+
+  test('contain the points of their parents, at every depth and place', () => {
+    const grid = new ExploreGrid(DEEP);
+    grid.origin = [12345678901234567890n << 1293n, -98765432109876543210n << 1290n];
+    for (const level of [-40, -1, 0, 1, 17, 800]) {
+      for (const [column, row] of [[0, 0], [5, -3], [-8, 7]]) {
+        const tile = { level, column, row };
+        grid.childrenOf(tile).forEach((child, quarter) => {
+          expect(grid.parentOf(child)).toEqual({ ...tile, quarter });
+          // A quarter is half a tile to the right or down
+          const half = (1n << grid.shiftAt(level)) / 2n;
+          const [x, y] = corner(grid, tile);
+          expect(corner(grid, child)).toEqual(
+            [x + BigInt(quarter & 1) * half, y + BigInt(quarter >> 1) * half]);
+        });
+      }
+    }
+  });
+
+  test('stay where they are when the origin moves', () => {
+    const grid = new ExploreGrid(DEEP);
+    const near = new ExploreTile({ level: 3, column: 4, row: -5 });
+    const coarse = new ExploreTile({ level: -20, column: 0, row: 0 });
+    const far = new ExploreTile({ level: 40, column: 1, row: 1 });
+    const before = [near, coarse].map(tile => corner(grid, tile));
+    const place = grid.placeOf({ ...DEEP, re: [-0.75, 1e-20 + 3e-19, 0, 0] });
+    expect(grid.moveOrigin(place, [near, coarse, far])).toEqual([near, coarse]);
+    expect([near, coarse].map(tile => corner(grid, tile))).toEqual(before);
+  });
+
+  test('have keys of their own', () => {
+    const keys = [];
+    for (const level of [-30, 0, 1000]) {
+      for (const column of [-500000, -1, 0, 500000]) {
+        for (const row of [-500000, 0, 1]) keys.push(ExploreGrid.keyOf({ level, column, row }));
+      }
+    }
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys.every(Number.isSafeInteger)).toBe(true);
+  });
+
+  test('have no point on the real axis, where points would take forever', () => {
+    const grid = new ExploreGrid({ re: [-0.5, 0, 0, 0], im: [0, 0, 0, 0], pixel: 0.01 });
+    for (const level of [0, 1, 2, 9]) {
+      const [, y] = grid.positionAt(level, grid.placeOf({ re: [0, 0, 0, 0], im: [0, 0, 0, 0] }));
+      expect(Math.abs(y - Math.round(y))).toBeGreaterThan(0.3);
+    }
+  });
+
+  test('the slower pixels finish, the less a step is worth', () => {
+    const tile = new ExploreTile({ level: 0, column: 0, row: 0 });
+    const fresh = tile.rate(100);
+    tile.record(90, tile.total, 90, 90);
+    expect(tile.rate(100)).toBeGreaterThan(fresh);  // Soon the first ones will finish
+    tile.record(30, tile.total / 10, 120, 120);
+    tile.record(200, tile.total / 20, 320, 320);
+    const half = tile.rate(100);
+    tile.record(1000, tile.total / 20, 1320, 1320);
+    expect(half).toBeLessThan(fresh);
+    expect(tile.rate(100)).toBeLessThan(half / 10);
   });
 });
 
@@ -291,65 +421,5 @@ describe('PointOrbit', () => {
     // Just outside 1/4 it takes pi / sqrt(1e-9) iterations to escape, and looks like a cycle
     expect(follow(0.25 + 1e-9, 0).iterations / (Math.PI / Math.sqrt(1e-9))).toBeCloseTo(1, 2);
     expect(follow(-2, 0).done).toBe(false);
-  });
-});
-
-describe('The layers of explore mode', () => {
-  const { ExploreRenderer, ExploreLayer } = new Function(`
-    ${math}
-    ${part(/^class ExploreLayer[\s\S]*?^\}/m)}
-    ${part(/^class ExploreRenderer[\s\S]*?^\}/m)}
-    return { ExploreRenderer, ExploreLayer };`)();
-
-  // Layers around the same center, computed in this order. zoomOut is relative to a screen
-  // of 300 x 200 pixels.
-  const rendererWith = layers => {
-    const renderer = Object.create(ExploreRenderer.prototype);
-    Object.assign(renderer, { canvas: { width: 300, height: 200 }, tour: [],
-      tourReady: 0, picture: { layer: null }, margin: { layer: null } });
-    renderer.layers = layers.map(({ stride, zoomOut }, i) => {
-      const layer = new ExploreLayer(null);
-      layer.start(i + 1, stride, cameraAt(zoomOut), 300, 200);
-      layer.done = true;
-      return layer;
-    });
-    return renderer;
-  };
-  test('margins get a start, then a small part of the time, and then all of it', () => {
-    const renderer = rendererWith([{ stride: 6, zoomOut: 1 }, { stride: 1, zoomOut: 1 },
-      { stride: 12, zoomOut: 4 }]);
-    const [preview, full, margin] = renderer.layers;
-    for (const layer of renderer.layers) layer.done = false;
-    const turn = (layer, pictureMs, marginMs) => {
-      renderer.picture = { layer, spentMs: pictureMs };
-      renderer.margin = { layer: margin, spentMs: marginMs };
-      return renderer.isMarginsTurn();
-    };
-    expect(turn(preview, 500, 0)).toBe(false);  // First something to look at
-    expect(turn(full, 0, 0)).toBe(true);
-    expect(turn(full, 1000, 400)).toBe(false);
-    expect(turn(full, 60000, 2900)).toBe(true);
-    expect(turn(full, 60000, 3100)).toBe(false);
-    expect(turn(null, 1000, 5000)).toBe(true);
-    full.iterations = 2e6;  // What is left of the picture can wait
-    expect(turn(full, 60000, 3100)).toBe(true);
-    renderer.margin.layer = null;
-    expect(renderer.isMarginsTurn()).toBe(false);
-  });
-
-  const cameraAt = zoomOut => ({ re: [0, 0, 0, 0], im: [0, 0, 0, 0], pixel: 1e-6 * zoomOut });
-
-  test('while it zooms out, the one that fills the screen is kept and drawn', () => {
-    const renderer = rendererWith([{ stride: 3, zoomOut: 4 }, { stride: 1, zoomOut: 1 },
-      { stride: 2, zoomOut: 1.2 }, { stride: 2, zoomOut: 1.3 }]);
-    const [margin, full, older, newer] = renderer.layers;
-    const camera = renderer.camera = cameraAt(2);
-    expect(renderer.layers.filter(layer => layer.covers(camera, renderer.canvas)))
-      .toEqual([margin]);
-    expect(renderer.leastUseful()).toBe(older);
-    expect(renderer.layersToDraw(camera)).toContain(margin);
-    expect(renderer.background(cameraAt(1))).toBe(full);
-    expect(renderer.background(cameraAt(1.25))).toBe(newer);
-    expect(renderer.background(cameraAt(5))).toBeUndefined();
   });
 });

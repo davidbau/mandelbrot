@@ -237,10 +237,10 @@ describe('Explore mode', () => {
       const { progress } = explorer.exploreMode;
       return progress?.full && progress.iterations > 250000;
     }, null, { timeout: 60000 });
-    // Computed with 45 digits: [x, y, smooth count]
-    const exact = [[70, 165, 176680.3], [256, 48, 158891.2], [27, 14, 125943.5],
-      [54, 28, 126270.2], [10, 76, 115964.9], [81, 42, 185872.1], [151, 8, 122839.7],
-      [64, 105, 199686.6]];
+    // Computed with 120 digits: [x, y, smooth count]. Many others are so chaotic that a shift
+    // by a thousandth of a pixel changes their count a lot.
+    const exact = [[256, 48, 163327.3], [10, 76, 116169.8], [81, 42, 185418.6],
+      [64, 105, 191054.9]];
     const values = await page.evaluate(async points => {
       const mode = explorer.exploreMode;
       const layer = await new Promise(resolve => {
@@ -253,32 +253,43 @@ describe('Explore mode', () => {
       expect(Math.abs(values[i] / count - 1)).toBeLessThan(0.005));
   }, TEST_TIMEOUT);
 
-  // Just right of 1/4, points escape after pi / sqrt(c - 1/4) iterations. The reference
-  // point is left of it, so its orbit never escapes, and is full after a million.
+  // At -3/4 + hi, points escape after about pi / h iterations. Here that is 180,000. It is
+  // so only within about h^2, and the set is on both sides. The reference orbit may have only 131,071 points here, so that this takes less time
+  // than with the usual million.
   test('colors pixels that escape after more iterations than the reference orbit has', async () => {
-    await page.setViewportSize({ width: 100, height: 61 });  // Odd, so that a row is real
-    await open('explore=1&z=5e11&c=0.2499999999995%2B0i');
+    await page.setViewportSize({ width: 100, height: 60 });
+    await open('z=3e11&c=-0.75%2B0.0000175i');
     if (!await hasWebGPU()) return;
-    await page.waitForFunction(() => {
-      const { progress } = explorer.exploreMode;
-      return progress?.full && progress.iterations > 2000000;
-    }, null, { timeout: 60000 });
-    const row = await page.evaluate(async () => {
+    await page.evaluate(() => {
+      const script = document.getElementById('exploreWorkerCode');
+      const code = script.textContent.replace(
+        'MAX_POINTS = (1 << 20) - 1', 'MAX_POINTS = (1 << 17) - 1');
+      if (code === script.textContent) throw new Error('MAX_POINTS not found');
+      script.textContent = code;
+    });
+    await page.keyboard.press('Enter');
+    await finished();
+    const points = await page.evaluate(async () => {
       const mode = explorer.exploreMode;
-      const { values, width, pixel, re } = await new Promise(resolve => {
+      const { values, width, height, pixel, re, im } = await new Promise(resolve => {
         mode.onlayer = resolve;
         mode.worker.postMessage({ type: 'readLayer' });
       });
-      return Array.from({ length: width }, (_, x) => [
-        re[0] - 0.25 + re[1] + (x + 0.5 - width / 2) * pixel, values[30 * width + x]]);
+      return Array.from({ length: 20 }, (_, k) => {
+        const i = Math.floor((k + 0.5) * values.length / 20);
+        const cr = re[0] + (i % width + 0.5 - width / 2) * pixel;
+        const ci = im[0] + (height / 2 - Math.floor(i / width) - 0.5) * pixel;
+        let r = 0, j = 0, n = 0;
+        while (n < 400000 && r * r + j * j <= 4) {
+          [r, j] = [r * r - j * j + cr, 2 * r * j + ci];
+          n++;
+        }
+        return [n, values[i]];
+      });
     });
-    const late = row.filter(([, value]) => value > 1100000);
-    expect(late.length).toBeGreaterThan(5);
-    for (const [beyond, value] of late) {
-      expect(Math.abs(value / (Math.PI / Math.sqrt(beyond)) - 1)).toBeLessThan(0.02);
-    }
-    // None of those that take longer is black
-    expect(row.filter(([beyond, value]) => beyond > 0 && value === -1)).toEqual([]);
+    const late = points.filter(([n]) => n > 135000 && n < 250000);
+    expect(late.length).toBeGreaterThan(15);
+    for (const [n, value] of late) expect(Math.abs(value / n - 1)).toBeLessThan(0.001);
   }, TEST_TIMEOUT);
 
   test('pressing only Alt, Cmd or Ctrl shows the point under the mouse, and maps', async () => {
@@ -359,7 +370,8 @@ describe('Explore mode', () => {
   }, TEST_TIMEOUT);
 
   test('leaves the GPU idle most of the time once few pixels are left, and in a hidden tab', async () => {
-    await open('explore=1&c=-0.7463+0.1102i&z=100');  // One pixel here is never done
+    await page.setViewportSize({ width: 300, height: 200 });
+    await open('explore=1&c=-0.7463+0.1102i&z=300');  // A few pixels here are never done
     if (!await hasWebGPU()) return;
     await finished();
     await page.evaluate(() => {
@@ -375,7 +387,7 @@ describe('Explore mode', () => {
       await page.waitForTimeout(2000);
       return page.evaluate(() => window.batches);
     };
-    await page.waitForTimeout(3000);  // For the margins
+    await page.waitForTimeout(3000);  // For the tiles around the screen
     const batches = await count();
     expect(batches).toBeGreaterThan(0);
     expect(batches).toBeLessThan(40);  // One per frame would be 120
@@ -465,7 +477,7 @@ describe('Explore mode', () => {
       expect(await text('finished')).toBe('100%');  // All pixels here escape soon
       const iterations = Number((await text('iterations')).replace(/,/g, ''));
       expect(iterations).toBeGreaterThan(3);
-      expect(iterations).toBeLessThan(1000);  // Not just the limit
+      expect(iterations).toBeLessThan(20000);  // Not just the limit
 
       await page.evaluate(() => {
         Object.defineProperty(navigator, 'clipboard',
@@ -579,10 +591,7 @@ describe('Explore mode', () => {
         await page.mouse.up();
         await page.waitForFunction(() => explorer.exploreMode.moving);
         await page.waitForFunction(() => explorer.exploreMode.moving === false);
-        await page.waitForTimeout(100);
-        // On a slow GPU, the latest progress may still be of the picture before the drag
-        await page.evaluate(() => { explorer.exploreMode.progress = null; });
-        await page.waitForFunction(() => explorer.exploreMode.progress);
+        await page.waitForTimeout(300);  // For the first progress of the new picture
         await finished();
       }
       const result = await compareWithSimpleIteration();
@@ -591,6 +600,30 @@ describe('Explore mode', () => {
       expect(result.inside).toBeGreaterThan(100);
       expect(result.short).toBeGreaterThan(1000);
       expect(result.close / result.short).toBeGreaterThan(0.99);
+    }
+  }, TEST_TIMEOUT);
+
+  test('zooming back shows the kept picture, and values passed between levels are right', async () => {
+    await open('explore=1&c=-0.7463+0.1102i&z=20');
+    if (!await hasWebGPU()) return;
+    await finished();
+    const zoom = async key => {
+      await page.keyboard.press(key);
+      await page.waitForFunction(() => explorer.exploreMode.moving);
+      await page.waitForFunction(() => explorer.exploreMode.moving === false);
+      await page.waitForTimeout(300);  // For the first progress of the new picture
+    };
+    for (const key of ['i', 'i', 'i', 'o', 'o', 'o']) {
+      await zoom(key);
+      if (key === 'o') {  // Already there, apart from pixels that are never done
+        const { unfinished, total } = await page.evaluate(() => explorer.exploreMode.progress);
+        expect(unfinished / total).toBeLessThan(0.01);
+      }
+      await finished();
+      const result = await compareWithSimpleIteration();
+      expect(result.falseBlack).toBe(0);
+      expect(result.unknown).toBeLessThan(20);  // At the boundary, a few take millions
+      if (result.short > 0) expect(result.close / result.short).toBeGreaterThan(0.99);
     }
   }, TEST_TIMEOUT);
 

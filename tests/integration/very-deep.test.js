@@ -54,6 +54,44 @@ function exactCount({ re, im }, pixel, x, y, limit) {
   return 0;
 }
 
+// A double as a fixed-point number, also if it is tiny
+const toBig = (x, bits) => {
+  if (x === 0) return 0n;
+  if (Math.abs(x) < 2 ** -500) return toBig(x * 2 ** 500, bits - 500n);
+  const exponent = Math.floor(Math.log2(Math.abs(x))) - 52;
+  const shift = bits + BigInt(exponent), n = BigInt(x * 2 ** -exponent);
+  return shift >= 0n ? n << shift : n >> -shift;
+};
+
+// Follows a point exactly until |z| > 32. Returns null if that takes too long, and else its
+// smooth count, and how much that changes per pixel
+function exactEscape(cr, ci, bits, pixel, limit) {
+  // In two parts, because 2^bits may be too large for a double. Tiny numbers must stay exact:
+  // in a copy of the set, orbits come very near 0.
+  const half = bits / 2n, low = 2 ** -Number(half), high = 2 ** -Number(bits - half);
+  const toNumber = x => {
+    const top = Number(x >> half);
+    return Math.abs(top) > 2 ** 60 ? top * high : Number(x) * low * high;
+  };
+  let r = cr, i = ci;
+  let dr = 1, di = 0, exponent = 0;  // dz/dc is (dr, di) * 2^exponent
+  for (let n = 1; n < limit; n++) {
+    const x = toNumber(r), y = toNumber(i), size = Math.hypot(x, y);
+    if (size > 32) {
+      const change = 2 ** (Math.log2(Math.hypot(dr, di)) + exponent + Math.log2(pixel));
+      return { count: n - Math.log2(Math.log2(size)),
+        change: change / (size * Math.log(size) * Math.LN2) };
+    }
+    [dr, di] = [2 * (x * dr - y * di) + 2 ** -exponent, 2 * (x * di + y * dr)];
+    if (Math.hypot(dr, di) > 2 ** 200) {
+      [dr, di] = [dr * 2 ** -200, di * 2 ** -200];
+      exponent += 200;
+    }
+    [r, i] = [(r * r - i * i >> bits) + cr, (2n * r * i >> bits) + ci];
+  }
+  return null;
+}
+
 describe('Very deep views', () => {
   let browser, page;
 
@@ -74,14 +112,14 @@ describe('Very deep views', () => {
 
   // Most pixels must have the exact count. Some differ, because float32 rounding changes
   // orbits that stay near the boundary for long. No pixel may be black by mistake.
-  function expectExact(place, { values, width, height, pixel, corner }, limit, part) {
+  function expectExact(place, { values, width, height, pixel }, limit, part) {
     let right = 0, escaped = 0, inside = 0;
     for (let i = 11; i < values.length; i += Math.floor(values.length / 200)) {
       const value = Math.round(values[i]);
-      if (values[i] === 0 || values[i] < -1 && corner === 0.5) continue;  // Not known yet
+      if (values[i] === 0) continue;  // Not known yet
       if (value >= limit) continue;                          // Exact iteration would be slow
-      const count = exactCount(place, pixel, i % width + corner - width / 2,
-        height / 2 - Math.floor(i / width) - corner, limit);
+      const count = exactCount(place, pixel, i % width - width / 2,
+        height / 2 - Math.floor(i / width), limit);
       if (value < 0) {
         expect(count).toBe(0);
         inside++;
@@ -95,11 +133,44 @@ describe('Very deep views', () => {
     return inside;
   }
 
+  // Near the boundary, a tiny shift changes counts a lot, so comparing counts says little.
+  // Instead, each pixel must have exactly the count of some point within a small part of a
+  // pixel. Where counts change by more than 1 over that distance, all of them are near.
+  const MOST_SHIFT = 0.005;
+  function expectRight({ values, width, height, pixel, re, im }, limit) {
+    const bits = BigInt(Math.ceil(-Math.log2(pixel)) + 90);
+    const sum = parts => parts.reduce((all, x) => all + toBig(x, bits), 0n);
+    const centerRe = sum(re), centerIm = sum(im);
+    let escaped = 0, inside = 0;
+    const shifts = [];
+    for (let i = 11; i < values.length; i += Math.floor(values.length / 200)) {
+      const value = values[i];
+      if (value === 0 || value < -1 || value >= limit) continue;  // Not known yet, or slow
+      const exact = exactEscape(
+        centerRe + toBig((i % width + 0.5 - width / 2) * pixel, bits),
+        centerIm + toBig((height / 2 - Math.floor(i / width) - 0.5) * pixel, bits),
+        bits, pixel, limit);
+      if (value === -1) {
+        expect(exact).toBeNull();
+        inside++;
+      } else {
+        escaped++;
+        expect(exact).not.toBeNull();
+        const rounding = value * 2 ** -23;  // Of a float32
+        const difference = Math.max(0, Math.abs(value - exact.count) - rounding);
+        shifts.push(Math.min(1, difference) / exact.change);
+      }
+    }
+    expect(escaped).toBeGreaterThan(60);
+    expect(Math.max(...shifts)).toBeLessThan(MOST_SHIFT);
+    return inside;
+  }
+
   const readBoard = () => page.evaluate(() => {
     const view = explorer.grid.views[0];
     const { dimsWidth, dimsHeight } = view.config;
     return { values: [...view.nn], width: dimsWidth, height: dimsHeight,
-      pixel: view.size / dimsWidth, type: view.boardType, corner: 0 };
+      pixel: view.size / dimsWidth, type: view.boardType };
   });
   const boardIsDone = part => page.waitForFunction(part => {
     const view = window.explorer?.grid?.views?.[0];
@@ -114,8 +185,7 @@ describe('Very deep views', () => {
     }, part, { timeout: 30000 });
     return page.evaluate(() => new Promise(resolve => {
       const mode = explorer.exploreMode;
-      mode.onlayer = ({ values, width, height, pixel }) =>
-        resolve({ values: [...values], width, height, pixel, corner: 0.5 });
+      mode.onlayer = layer => resolve({ ...layer, values: [...layer.values] });
       mode.worker.postMessage({ type: 'readLayer' });
     }));
   };
@@ -125,7 +195,7 @@ describe('Very deep views', () => {
     if (!await hasWebGPU()) return;
     const layer = await readLayer(0.02);
     expect(layer.pixel / pixel).toBeLessThan(2);  // The region fits in the window
-    expectExact(BOUNDARY, layer, 50000, 0.8);
+    expectRight(layer, 50000);
   }, TEST_TIMEOUT);
 
   // The first view has the whole copy, and the second is at its edge, 100 times deeper
@@ -135,7 +205,7 @@ describe('Very deep views', () => {
       if (!await hasWebGPU()) return;
       // Nearly all of them. About 2% and 30% are black
       const layer = await readLayer(0.002);
-      expect(expectExact(place, layer, 300000, 0.5)).toBeGreaterThan(2);
+      expect(expectRight(layer, 300000)).toBeGreaterThan(2);
     }, TEST_TIMEOUT);
 
   test.each([1e-76, 1e-200, 1e-280])('click mode is right at pixels of %p', async pixel => {
@@ -195,7 +265,7 @@ describe('Very deep views', () => {
       await run(board, board => board.un < 20);
       return { middle: { un: first.un, loop: first.refOrbitLoop.enabled },
         board: { values: [...board.nn], width: dimsWidth, height: dimsHeight,
-          pixel: board.pixelSize, corner: 0, un: board.un } };
+          pixel: board.pixelSize, un: board.un } };
     }, COPY);
     expect(middle).toEqual({ un: 2400, loop: true });  // Nothing is finished so early
     expect(board.un).toBeLessThan(20);

@@ -26,24 +26,63 @@ It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have
 - **`ExploreMode`** (page): elements, input, the URL, and messages to the worker.
 - **`ExploreCamera`** (page): the visible region. The center is a quad-double, or a longer sum of float64 numbers for pixels below about 1e-45, see `coordinateFor()`.
 - **`ExploreColors`** (page): turns a histogram into a table of colors.
-- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Iterations shows the smallest count among unfinished pixels in the layer being computed. It is gray for a preview, because the finer layer that replaces it starts again from 0. Once all pixels finish, the panel shows the deepest iteration reached.
+- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Iterations shows the smallest count among the unfinished pixels on the screen. Once all pixels finish, the panel shows the deepest iteration reached.
 - **`ExplorePoint`** (page): what the point under the mouse does, and the maps, see below.
-- **`ExploreRenderer`** (worker): computes layers with WebGPU and draws them on the canvas.
+- **`ExploreRenderer`** (worker): computes tiles with WebGPU and draws them on the canvas.
+- **`ExploreFutures`** (worker): predicts where the user will look, from the last minute.
+- **`ExploreGrid`** (worker): where tiles are, exactly, at any depth.
+- **`ExploreTile`** and **`ExploreLayer`** (worker): how far an area is, and how soon more of it will be known. Layers are areas of any size, for maps and the movie.
+- **`StatePages`** (worker): memory for the pixels that are not finished yet.
 
 The renderer has a worker of its own, so a deep reference orbit never delays the mouse. The page tells it where the camera is, once per frame.
 
-## Layers
+## Tiles
 
-A *layer* is one computed picture: a smooth iteration count for each pixel, and where it is in the complex plane. There are six, and each frame draws the three that suit the camera best, moved and scaled to where the camera is now.
+The picture is made of *tiles* of 128 × 128 smooth iteration counts. They are on levels: the pixels of each level are half as wide as those of the one before. Each point of the screen shows the value from the level that suits the camera best among those that know it, so there is nearly always something to draw.
 
-- **While the camera moves**, the renderer computes coarse layers, one after the other, for where the camera will be in 100 ms. They get finer while the GPU keeps up. While it zooms out, they show up to 4 times as much as the screen, more when it is faster. Otherwise the edges would be black again before the next layer is ready, and flicker.
-- **When it rests**, it computes a layer with every pixel. It also computes margins for when the user starts to zoom out, 4 and 16 times as wide as the screen: first very coarse ones, then finer ones. The picture and the margins take turns, each with an `ExploreWorkspace` of its own. Margins get 0.3 s at the start, or 5% of the time if that is more, and all of it when the picture is done. The camera moves by less than a pixel so that this layer lines up with the previous full one. After a drag, the pixels that both have are copied, and only the new edges are computed.
+**Tiles are kept** for as long as you stay in explore mode, while there is room: for 8 times as many pixels as the screen has, at least 64 MB, and at most 384 MB or what the GPU allows. At most half of it is for what you may look at next. The rest keeps places where you were, so going back there needs no computing. When room is needed, the tiles that are least needed go first, and among those the ones that were not needed for the longest time. A change of the window's size clears them.
 
-Copying happens only between pixels at the *same point c*. Nothing is guessed from neighbors or from other zoom levels.
+**Values are used on other levels too.** Every point of a level is also a point of the next one. So a quarter of the pixels of a new tile are known if the tile above it is finished, and a finished tile fills a quarter of the one above it. Nothing is guessed from neighbors.
 
-Pixels that no layer knows yet get a guess: black, or the color of the number of iterations they did, as if they escaped right now. The shader adds up how much a small change of z grows along each orbit. Near an attracting cycle changes shrink, and outside the set they grow. In deep places all orbits grow at first, so a pixel counts as black until the growth is more than 0.5 times the doublings from the size of the view to the size of the set.
+### How Exact Is a Value?
 
-In a comparison with the final picture, at seven places from 300 to 1.8e20, this was right for 96% of the unknown pixels on average, and for 87% in the worst case. Letting the neighbors of a pixel vote did not make it better. Always guessing black, or always a color, can be wrong for all of them. While less than a tenth of a layer is known, it makes no guesses.
+Near the boundary of the set, counts are chaotic: a shift by a thousandth of a pixel can change them by thousands. So comparing them with exact iteration says little. A better question is how far away the nearest point is for which the count is exactly right. We measured this at eight places, with pixels down to 1e-76. It was at most 0.0015 of a pixel in ordinary deep views, and less than 0.0005 in tiny copies of the set and at their edges.
+
+That distance stays the same when a value is passed down to a finer level, but in pixels it doubles with each level. After nine levels, a thousandth of a pixel is half a pixel. So each tile computes its first pixel again. This is enough: points that are passed down more than 6 levels would be 128 pixels apart, and those are just the first pixels of the tiles. All others stay within 64 times the distance, so about a tenth of a pixel at most in what we measured.
+
+### What to Compute Next
+
+The goal is to have as many right pixels as possible on the screen at any moment from now on, for someone who goes on like in the last minute. There is no limit to the iterations. Instead, more of them compete with other tiles for the time of the GPU:
+
+1. **Futures.** `ExploreFutures` keeps the camera of the last minute. It replays parts of it from where the camera is now, for nine times from now up to 32 seconds ahead. Someone who lingered will probably go on to linger, and someone who zoomed in will be deeper soon, at the point under the mouse. What is needed later counts less. At first nothing is known, so it assumes that you most likely stay, with a little of each other move.
+2. **Need.** `findNeeds()` adds up over these futures how much of the screen each tile would cover, and how much sharper it would make it. It considers the sharpest level and three coarser ones, with pixels 4, 16 and 64 times as wide, which cover much area for little work.
+3. **Rate.** A tile's own history tells how many pixels the next steps will finish. This gets less the longer the rest of them take.
+4. **Priority** is need times rate, for the time it takes on the GPU. Each batch computes the tiles with the highest one together.
+
+So while you move a lot, the GPU works on tiles around and below the screen. While you linger in a place that needs many iterations, staying becomes likely, and the screen gets that part of the time before anything else. After a million iterations, pixels that are not known yet are shown in black, but they go on for as long as you stay. They use a quarter of the time of the GPU, and only a twentieth when no more of them get finished.
+
+At a new place, the level with pixels 4 times as wide comes first, until there is something to see.
+
+### How Well It Works
+
+We simulated someone who explores, and compared the screen at each moment with the finished picture of that place. This is the part of the pixels that were right, on average, with layers as before and with tiles:
+
+| Width of a pixel | 1e-20 | 1e-76 | 2e-13 |
+|---|---|---|---|
+| Zooming in, with pauses | 22 → 40% | 22 → 47% | 28 → 57% |
+| Zooming in steadily | 15 → 54% | 16 → 69% | 23 → 74% |
+| Resting after that | 26 → 84% | 43 → 93% | 51 → 96% |
+| Zooming out | 28 → 52% | 27 → 58% | 34 → 59% |
+| Dragging | 16 → 45% | 16 → 64% | 24 → 71% |
+| Resting after that | 17 → 97% | 17 → 97% | 25 → 94% |
+
+It has a price. Opening a deep place and only waiting takes 15 to 50% longer until all pixels are there, because tiles reach beyond the screen and some time goes to what is around it.
+
+## Best Guesses
+
+Pixels that no tile knows yet get a guess: black, or the color of the number of iterations they did, as if they escaped right now. The shader adds up how much a small change of z grows along each orbit. Near an attracting cycle changes shrink, and outside the set they grow. In deep places all orbits grow at first, so a pixel counts as black until the growth is more than 0.5 times the doublings from the size of the view to the size of the set.
+
+In a comparison with the final picture, at seven places from 300 to 1.8e20, this was right for 96% of the unknown pixels on average, and for 87% in the worst case. Letting the neighbors of a pixel vote did not make it better. Always guessing black, or always a color, can be wrong for all of them. While less than a tenth of a tile is known, it makes no guesses.
 
 ## The Point Under the Mouse
 
@@ -53,7 +92,7 @@ Pressing Alt, Cmd or Ctrl alone shows it, and hides it again. `LoneKey` ignores 
 
 Most of an orbit is off the screen when it is zoomed in. So there are up to three maps, of the whole set and in equal steps from there to the screen. They have the same zooms as the views in the grid after you leave. A rectangle on each map marks the next one, or the screen. It is a circle when the rectangle would be less than 1/50 of the map.
 
-The worker computes the maps in the workspace of the margins, in turns with the picture, and sends the iteration counts. The page colors them, with fractions of their own. A map is computed again when the camera rests and is zoomed by more than 2 or moved by 0.3 of the map.
+The worker computes the maps in turns with the tiles, and sends the iteration counts. The page colors them, with fractions of their own. A map is computed again when the camera rests and is zoomed by more than 2 or moved by 0.3 of the map.
 
 ## The Zoom Out
 
@@ -83,7 +122,7 @@ A pixel looks for short cycles only if small changes of `z` did not grow much si
 
 There are three variants of the shader. Below pixels of 1e-30, `dz` and `dc` do not fit in a float32, so each has an exponent of its own, and so do points of the reference orbit that are very near 0. The exponent of `dz` is in the higher 12 bits of `ref_iter`. This arithmetic is in `WGSL_SCALED`, which `GpuAdaptiveBoard` also uses. It takes up to 40% longer, so ordinary views do without. Forced on those, it gives equally accurate pictures.
 
-After a million iterations, pixels that are not known yet are shown in black, but the picture is not done. The renderer finishes the margins, and then goes on for as long as the camera rests, using the GPU a quarter of the time, and only a twentieth when no more pixels get finished. It stops while the tab is hidden. Pixels that escape later get their color. Previews, margins and the frames of a movie stop at a million.
+Everything but the tiles on the screen stops at a million iterations. The GPU rests while the browser tab is hidden.
 
 The reference orbit does stop at a million points, to limit memory. A pixel at its last point goes back to the earlier point that is nearest to it, and adds the difference between the two to its `dz`. That changes nothing about the orbit of the pixel, apart from rounding. In a copy of the set the reference orbit repeats, so the difference is almost 0. Elsewhere, `dz` is usually large by then. The boards do the same, but search only the last 12,000 points.
 
@@ -103,13 +142,11 @@ To prove that a copy is black, three more things are needed (`OrbitReturns.isInC
 
 Copies that fill the screen were 20 to 45% unfinished after 10 seconds. Now they are done in less than 2, at any depth down to 1e-249, and so are views of their edges. Their colors are more accurate too, because rounding errors do not add up along a long reference orbit.
 
-At a new place, a coarse picture with 1/36 of the pixels comes first. In deep places the full one can take many seconds.
-
 The GPU gets one batch at a time. A batch is a number of *steps* for each pixel, and skipping counts as one step, however many iterations it covers. So pixels get ahead of each other, and wait at the end of the reference orbit until it is longer.
 
-`BatchSizer` aims for 8 ms while the camera moves, 30 ms at rest, and 150 ms when a picture takes longer than a second or a movie is prepared. Every batch has some fixed cost, which is large while other pages use the GPU, so batches also have a least number of steps. With fewer, they would get almost nothing done.
+It aims for 8 ms while the camera moves, 30 ms at rest, and 150 ms when a picture takes longer than a second or a movie is prepared. Every batch has some fixed cost, which is large while other pages use the GPU, so batches also have a least number of steps. With fewer, they would get almost nothing done.
 
-The GPU runs threads in groups that take as long as their slowest pixel. In grainy places slow pixels are everywhere, so the renderer lists the unknown pixels again each time a tenth of them is done, and computes only that list. This made frames there more than three times as fast.
+The GPU runs threads in groups that take as long as their slowest pixel. In grainy places slow pixels are everywhere. So only unfinished pixels have a state, in pages of 256, and they are packed into fewer pages as others finish. One batch can contain hundreds of tiles with few pixels left.
 
 ## Colors Without Bands
 

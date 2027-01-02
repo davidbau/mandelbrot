@@ -229,6 +229,8 @@ of a page with four such views take at most about 0.5 GB, more than 1.2 GB befor
 - `GpuAdaptiveBoard` has exponents for its derivatives and checkpoints as well, and it compares an orbit with its checkpoint relative to the size of `dz`. In two deep copies of the set, 98% of the pixels are done 2 and 5 times as fast.
 - Without WebGPU, `BigZhuoranBoard` computes views below 1e-58 on the CPU.
 
+**January 2027: tiles.** Explore mode computes tiles instead of whole pictures, and keeps them, so going back to a place needs no computing. What it computes ahead depends on what you did in the last minute: zoom and drag a lot, and it prepares for that; linger, and the screen gets nearly all of the time. There still is no limit to the iterations. In simulated use at three deep places, 40 to 97% of the pixels were right at any moment, 15 to 51% before. Opening a deep place and only waiting takes 15 to 50% longer. Keeping tiles and working ahead are ideas from [mandelbrot-js](https://github.com/tiberiu02/mandelbrot-js) by Tiberiu Musat. See [Explore Mode](EXPLORE-MODE.md#tiles).
+
 Known limits: explore mode needs WebGPU. It was not tested on real touch screens or in Safari.
 
 ## Technical Milestones
