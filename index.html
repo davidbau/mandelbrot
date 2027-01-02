@@ -18450,7 +18450,7 @@ class ExploreRenderer {
   // Compute some steps of these areas. A step is one iteration, or many that are skipped at
   // once, so pixels get ahead of each other. The GPU never has more than one batch waiting.
   async runBatch(areas, numbers, values, steps, variant, pixels) {
-    const { device, buffers, orbit, tables } = this;
+    const { device, buffers, orbit, tables, pages } = this;
     const batchStart = performance.now(), targetMs = this.batchMs();
     this.batchRunning = true;
     // Pixels wait at the end of the reference orbit, so let it be far ahead of the slowest
@@ -18487,6 +18487,7 @@ class ExploreRenderer {
     buffers.progressRead.unmap();
     const now = performance.now();
     this.batchRunning = false;
+    if (pages !== this.pages) return;  // After a resize, its tiles and pages are gone
     let waiting = orbit.canGrow();
     const finished = [];
     areas.forEach((area, i) => {

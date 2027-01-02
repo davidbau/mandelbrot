@@ -627,6 +627,25 @@ describe('Explore mode', () => {
     }
   }, TEST_TIMEOUT);
 
+  test('pixels are right after the window changes its size during a batch', async () => {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await open('explore=1&c=-0.7463+0.1102i&z=20');
+    if (!await hasWebGPU()) return;
+    for (let k = 1; k <= 12; k++) {
+      await page.setViewportSize({ width: 160 + 10 * k, height: 120 });
+      await page.waitForTimeout(20 + 7 * k);  // At different moments of a batch
+    }
+    await page.waitForTimeout(300);
+    await finished();
+    const result = await compareWithSimpleIteration();
+    expect(errors).toEqual([]);
+    expect(result.falseBlack).toBe(0);
+    expect(result.unknown).toBeLessThan(20);
+    expect(result.short).toBeGreaterThan(1000);
+    expect(result.close / result.short).toBeGreaterThan(0.99);
+  }, TEST_TIMEOUT);
+
   test('the wheel zooms, the URL follows, and leaving makes a path of views to that place', async () => {
     await open('explore=1&c=-0.7463+0.1102i&z=100');
     if (!await hasWebGPU()) return;
