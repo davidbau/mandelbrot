@@ -144,7 +144,7 @@ The explorer has three GPU implementations, selected based on zoom depth:
 |-------|------------|-----------|---------------|----------|
 | **GpuBoard** | > 1e-5 | float32 | 4 bindings (52 bytes/pixel) | Shallow zoom (up to ~10^3×) |
 | **GpuZhuoranBoard** | 1e-30 to 1e-5 | float32 perturbation<br/>DD reference orbit | 6 bindings (80 bytes/pixel) | Deep zoom (10^3× to 10^30×) |
-| **GpuAdaptiveBoard** | < 1e-30 | float32 perturbation<br/>QD reference orbit<br/>Per-pixel scaling | 6 bindings (84 bytes/pixel) | Ultra-deep zoom (10^30×+) |
+| **GpuAdaptiveBoard** | < 1e-30 | float32 perturbation<br/>BigInt reference orbit<br/>Per-pixel scaling | 6 bindings (100 bytes/pixel) | Ultra-deep zoom (10^30×+) |
 
 The threshold of 1e-5 is where float32 rounding starts to show. Neighboring pixels stay distinct down to about 1e-7, but errors grow along the orbit: at a pixel size of 1e-6, direct iteration gets about a quarter of the iteration counts wrong in a detailed view, and perturbation under 8%. At extreme depths (> 10^30), GpuAdaptiveBoard uses QD-precision references and per-pixel adaptive scaling to handle coordinates that exceed float32's exponent range.
 
@@ -415,7 +415,7 @@ The struct definitions are in the shaders in `index.html`. All three boards keep
 | Position in the reference orbit, and of the checkpoint | | ✓ | ✓ |
 | Checkpoint iteration, tracking state, and two derivatives for the proof that a pixel is inside | ✓ | ✓ | ✓ |
 | Exponent of `δz` | | | ✓ |
-| Bytes per pixel | 52 | 80 | 84 |
+| Bytes per pixel | 52 | 80 | 100 |
 
 The bindings are:
 
@@ -423,7 +423,7 @@ The bindings are:
 |:---:|---|---|
 | 0 | Parameters | Parameters |
 | 1 | Pixels | Pixels |
-| 2 | Results | Reference orbit and its threads (20 bytes per iteration) |
+| 2 | Results | Reference orbit and its threads (20 bytes per iteration, 24 in GpuAdaptiveBoard) |
 | 3 | Lock | Results |
 | 4 | | Lock |
 | 5 | | Table for skipping iterations (32 bytes per block) |

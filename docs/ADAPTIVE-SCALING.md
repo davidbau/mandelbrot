@@ -135,10 +135,13 @@ The threshold 1e-13 prevents underflow when z² would be too small to represent.
 
 ## Reference Orbit Precision
 
-`GpuAdaptiveBoard` uses QD precision (quad-double) for reference orbits:
-- Reference orbit computed at view center in full QD precision (~62 decimal digits)
-- Stored as float64 quad-tuples for GPU upload
-- Sufficient precision for zooms to 10^60
+The reference orbit of `GpuAdaptiveBoard` is computed in fixed point with BigInt (`BigOrbit`), with 64 or more bits beyond the size of a pixel (`bitsFor()`). It is uploaded as float32. Points nearer to 0 than 1e-20 have an exponent, because near the center of a tiny copy of the set they can be as small as the square root of a pixel.
+
+## Scaled Numbers
+
+`WGSL_SCALED` has the arithmetic: a `Scaled` is a vector and an exponent. `dz`, the checkpoints, and the derivatives for the attraction certificate are of this type. Explore mode uses the same code for deep views.
+
+An orbit is near its checkpoint when it is within 10 pixels, or within 1/1000 of `dz`. In a tiny copy of the set, `dz` is far larger than a pixel for most of each period, and a few pixels are less than its rounding error. Being near only leads to the test for a cycle, which takes the rounding error into account.
 
 ## Comparison with Other Boards
 
@@ -146,8 +149,9 @@ The threshold 1e-13 prevents underflow when z² would be too small to represent.
 |-------|------------|-----------|-----|
 | GpuBoard | < 10^7 | float32 direct | Yes |
 | GpuZhuoranBoard | 10^7 - 10^30 | float32 perturbation, DD reference | Yes |
-| GpuAdaptiveBoard | > 10^30 | float32 perturbation, QD reference, adaptive scaling | Yes |
-| QDZhuoranBoard | > 10^30 | float64 perturbation, QD reference | No (CPU) |
+| GpuAdaptiveBoard | > 10^30 | float32 perturbation, BigInt reference, adaptive scaling | Yes |
+| QDZhuoranBoard | 10^30 - 10^58 | float64 perturbation, QD reference | No (CPU) |
+| BigZhuoranBoard | > 10^58 | float64 perturbation, BigInt reference | No (CPU) |
 
 ## Performance
 

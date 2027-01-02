@@ -32,8 +32,8 @@ URL options: ?grid=3           to select 3-column view,
                 &h=1,2         hide views by index (comma-separated),
        &pixelratio=2           subpixel resolution,
              &lang=es          language (en/es/zh/zh-tw/ar/id/pt/fr/ja/ru/de),
-            &board=gpuz        force algorithm (cpu/gpu/gpuz/ddz/qdz/
-                               adaptive/qdcpu),
+            &board=gpuz        force algorithm (cpu/gpu/gpuz/gpua/
+                               ddz/qdz/bigz/qdcpu),
            &inherit=0          disable parent-to-child inheritance,
              &debug=w,s        debug flags (w,s,n,t,b,r,inherit,nogpu,nogl),
           &explore=1           fill the window with one view to drag and pinch.
@@ -172,7 +172,7 @@ body.starting div#b_0:after { display: flex; position: absolute;
 #explore .explore-point { position: absolute; inset: 0; overflow: hidden; pointer-events: none;
   color: yellow; font-size: 14px; line-height: 1.4; }
 #explore .explore-point[hidden] { display: none; }
-#explore .explore-tip { position: absolute; left: 0; top: 0; max-width: 60%; padding: 6px 10px;
+#explore .explore-tip { position: absolute; left: 0; top: 0; max-width: calc(50% - 40px); padding: 6px 10px;
   border-radius: 8px; background: rgba(0, 0, 0, 0.75); color: white; white-space: pre-line;
   overflow-wrap: anywhere; font-variant-numeric: tabular-nums; text-align: start; }
 #explore .explore-tip[hidden] { display: none; }
@@ -338,9 +338,10 @@ href="#github-icon"/></svg></a></p>
 //    - CpuBoard: Basic CPU computation (shallow zoom)
 //    - DDZhuoranBoard: DD precision with perturbation theory (CPU, medium zoom)
 //    - QDZhuoranBoard: QD precision with perturbation theory (CPU, deep zoom)
+//    - BigZhuoranBoard: The same with a BigInt reference orbit (CPU, very deep zoom)
 //    - GpuBoard: WebGPU (shallow zoom)
 //    - GpuZhuoranBoard: WebGPU with DD perturbation (medium zoom)
-//    - GpuAdaptiveBoard: WebGPU with QD perturbation (deep zoom)
+//    - GpuAdaptiveBoard: WebGPU with a BigInt reference orbit (deep zoom)
 //
 // UPDATE CYCLE EXAMPLE:
 //
@@ -1504,7 +1505,9 @@ class View {
 
   initview(size, re, im) {
     // Store size as double (sufficient for scaling), coordinates as QD
-    this.sizesQD = [typeof size === 'number' ? size : qdToNumber(size), toQD(re), toQD(im)];
+    size = typeof size === 'number' ? size : qdToNumber(size);
+    const coordinate = x => coordinateFor(size / this.config.dimsWidth, x);
+    this.sizesQD = [size, coordinate(re), coordinate(im)];
     this.nn = new Int32Array(this.config.dimsArea);
     this.un = this.config.dimsArea;
     // For smooth colors, what to add to the iteration count of each escaped pixel
@@ -1624,8 +1627,7 @@ class View {
     // Use QD precision for scaling to preserve accuracy at deep zoom
     const rQD = toQDAdd(this.re, toQDScale(this.size, rFrac));
     const iQD = toQDAdd(this.im, toQDScale(this.size, jFrac / aspectRatio));
-    // Return QD complex format (8 elements: 4 real + 4 imaginary) for full precision
-    return [rQD[0], rQD[1], rQD[2], rQD[3], iQD[0], iQD[1], iQD[2], iQD[3]];
+    return [...rQD, ...iQD];  // See realPart()
   }
 
   currentz(j) {
@@ -1929,6 +1931,11 @@ class View {
   uninteresting() {
     // Boring: nothing computed, or done with less than 5 colors
     return this.di <= 0 || (this.unfinished() === 0 && this.hi.length <= 5);
+  }
+
+  // Whether the next view would be as small as numbers can describe
+  isDeepest() {
+    return this.size / this.config.zoomfactor / this.config.dimsWidth < MIN_PIXEL;
   }
 
   unfinished() {
@@ -3020,7 +3027,7 @@ class ZoomManager {
 
   zoomInAtCurrentPosition(hideCurrent) {
     let k = this.grid.views.length - 1;
-    if (this.grid.views[k].uninteresting()) { return; }
+    if (this.grid.views[k].uninteresting() || this.grid.views[k].isDeepest()) { return; }
     let oreQD = this.grid.views[k].re;
     let oimQD = this.grid.views[k].im;
     let rre = Config.CENTER_COORDINATE;
@@ -3040,7 +3047,7 @@ class ZoomManager {
   cellclick(k, m, hideCurrent) {
     // Only accept clicks on cells with something computed in them.
     if (k >= this.grid.views.length || this.grid.views[k].uninteresting() ||
-         this.grid.currentUpdateProcess) return;
+         this.grid.views[k].isDeepest() || this.grid.currentUpdateProcess) return;
     setTimeout(() => { this.cellclickdelay(k, m, hideCurrent); }, 1);
   }
 
@@ -3061,8 +3068,10 @@ class ZoomManager {
     const offsetX = (cx / this.config.dimsWidth) - 0.5;
     const offsetY = 0.5 - rectY;
     // Scale offsets by size to preserve accuracy at deep zoom (toQDScale handles conversion)
-    const nreQD = toQDAdd(ore, toQDScale(osize, offsetX));
-    const nimQD = toQDAdd(oim, toQDScale(osize, offsetY / this.config.aspectRatio));
+    const pixel = osize / this.config.zoomfactor / this.config.dimsWidth;
+    const nreQD = toQDAdd(coordinateFor(pixel, ore), toQDScale(osize, offsetX));
+    const nimQD = toQDAdd(
+      coordinateFor(pixel, oim), toQDScale(osize, offsetY / this.config.aspectRatio));
     document.body.className = '';
     this.openZoomedView(k, rectX, rectY, nreQD, nimQD, hideCurrent);
   }
@@ -3524,7 +3533,7 @@ class URLHandler {
         parse: (val, configUpdates) => {
           const boardType = val.toLowerCase();
           const validTypes = [
-            'cpu', 'ddz', 'qdz', 'gpu', 'gl', 'glz', 'gla', 'gpuz', 'gpua', 'qdcpu'
+            'cpu', 'ddz', 'qdz', 'bigz', 'gpu', 'gl', 'glz', 'gla', 'gpuz', 'gpua', 'qdcpu'
           ];
           if (validTypes.includes(boardType)) {
             configUpdates.forceBoard = boardType;
@@ -4883,19 +4892,18 @@ class MovieMode {
 // ExploreColors adapts the colors to what is visible. The computation and the drawing
 // happen in a separate worker (see ExploreRenderer).
 
-// The visible region: its center in quad-double, and the size of a pixel. Points on the
+// The visible region: its center, and the size of a pixel. Points on the
 // screen are given as pixels to the right of the center, and above it.
 class ExploreCamera {
-  static MIN_PIXEL = 1e-30;   // Smaller differences between pixels do not fit in a float32
   static ZOOM_MS = 70;        // Time in which most of a zoom step happens
   static GLIDE_MS = 250;      // Time in which most of the glide after a drag happens
   static MARGIN_MS = 300;     // While zooming out, show what will be visible after this time
   static MAX_MARGIN = Math.log(4);
 
   constructor(re, im, pixel, maxPixel) {
-    this.re = toQD(re);
-    this.im = toQD(im);
-    this.pixel = Math.max(ExploreCamera.MIN_PIXEL, pixel);
+    this.pixel = Math.max(MIN_PIXEL, pixel);
+    this.re = coordinateFor(this.pixel, re);
+    this.im = coordinateFor(this.pixel, im);
     this.maxPixel = maxPixel;
     this.measuredPixel = this.pixel;
     this.outSpeed = 0;        // How fast it zooms out: change of log(pixel) per ms
@@ -4915,10 +4923,10 @@ class ExploreCamera {
 
   // Zoom in by a factor, while the given point stays where it is on the screen.
   zoom(factor, right, up) {
-    const pixel = Math.min(this.maxPixel, Math.max(ExploreCamera.MIN_PIXEL, this.pixel / factor));
+    const pixel = Math.min(this.maxPixel, Math.max(MIN_PIXEL, this.pixel / factor));
     const change = this.pixel - pixel;
-    this.re = toQDAdd(this.re, right * change);
-    this.im = toQDAdd(this.im, up * change);
+    this.re = toQDAdd(coordinateFor(pixel, this.re), right * change);
+    this.im = toQDAdd(coordinateFor(pixel, this.im), up * change);
     this.pixel = pixel;
   }
 
@@ -5130,6 +5138,7 @@ class ExploreTour {
 class ExploreMode {
   static REST_MS = 120;       // The camera rests when it has not moved for this long
   static AHEAD_MS = 100;      // Compute for where the camera will be after this time
+  static LONGEST_PATH = 50;   // At most this many steps to the region when it ends
   static WHEEL_SPEED = 0.002; // Logarithm of the zoom factor per pixel of wheel movement
   static PINCH_SPEED = 0.01;  // The same for a pinch on a trackpad
   static TAP_ZOOM = 3;        // Zoom factor of a click or tap
@@ -5186,10 +5195,12 @@ class ExploreMode {
   }
 
   // Views that zoom in to a region in the same steps as clicks do. The first one is about
-  // as large as the whole set, but not exactly, so that all steps are equal.
+  // as large as the whole set, but not exactly, so that all steps are equal. Very deep paths
+  // have only the last part, because hundreds of views would take minutes to compute.
   pathTo([size, re, im]) {
     const { firstsize, zoomfactor } = this.config;
-    const steps = Math.max(0, Math.round(Math.log(firstsize / size) / Math.log(zoomfactor)));
+    const all = Math.max(0, Math.round(Math.log(firstsize / size) / Math.log(zoomfactor)));
+    const steps = Math.min(all, ExploreMode.LONGEST_PATH);
     return Array.from({ length: steps + 1 }, (_, i) => [size * zoomfactor ** (steps - i), re, im]);
   }
 
@@ -5536,40 +5547,37 @@ class PointOrbit {
   static NEAR = 1e-6;         // Distance from the checkpoint that suggests a cycle
   static LONGEST_CYCLE = 20000;  // It takes too long to find the shortest period of others
 
-  // c is [re0, re1, re2, re3, im0, im1, im2, im3]
+  // c is [re0, re1, re2, re3, im0, im1, im2, im3], or longer
   constructor(c, exponent) {
     this.c = c;
     this.exponent = exponent;
-    this.z = c.slice();
+    this.orbit = new BigOrbit(
+      realPart(c), imaginaryPart(c), exponent, Math.max(256, 53 * c.length / 2));
     this.iterations = 1;
     this.escaped = false;
     this.inside = false;
     this.cycle = null;        // { z, period } of an inside point
-    this.checkpoint = c;
     this.fibonacci = [1, 2];
     this.confirming = false;
     this.tracker = new AttractionTracker(1);
     this.tracker.tracking[0] = TRACKING;
-    this.tracker.moveCheckpoint(0, 1);
-    this.tt = new Array(24);
+    this.moveCheckpoint();
   }
 
   get done() { return this.escaped || this.inside; }
 
+  get z() {
+    const { re, im, bits } = this.orbit;
+    return [re, im].flatMap(x => bigToDoubles(x, bits, this.c.length / 2));
+  }
+
+  set z(z) {
+    this.orbit.re = doublesToBig(realPart(z), this.orbit.bits);
+    this.orbit.im = doublesToBig(imaginaryPart(z), this.orbit.bits);
+  }
+
   step() {
-    const { z, c, tt, exponent } = this;
-    // The power so far is at 0 (re) and 4 (im)
-    for (let i = 0; i < 8; i++) tt[i] = z[i];
-    for (let n = 1; n < exponent; n++) {
-      arQdMul(tt, 8, tt[0], tt[1], tt[2], tt[3], z[0], z[1], z[2], z[3]);
-      arQdMul(tt, 12, tt[4], tt[5], tt[6], tt[7], z[4], z[5], z[6], z[7]);
-      arQdMul(tt, 16, tt[0], tt[1], tt[2], tt[3], z[4], z[5], z[6], z[7]);
-      arQdMul(tt, 20, tt[4], tt[5], tt[6], tt[7], z[0], z[1], z[2], z[3]);
-      arQdAdd(tt, 0, tt[8], tt[9], tt[10], tt[11], -tt[12], -tt[13], -tt[14], -tt[15]);
-      arQdAdd(tt, 4, tt[16], tt[17], tt[18], tt[19], tt[20], tt[21], tt[22], tt[23]);
-    }
-    arQdAdd(z, 0, tt[0], tt[1], tt[2], tt[3], c[0], c[1], c[2], c[3]);
-    arQdAdd(z, 4, tt[4], tt[5], tt[6], tt[7], c[4], c[5], c[6], c[7]);
+    this.orbit.step();
     this.iterations++;
   }
 
@@ -5581,15 +5589,16 @@ class PointOrbit {
 
   // The certificate of AttractionTracker, but it never gives up without a proof
   stepAndJudge() {
-    const { z, tracker, checkpoint } = this;
-    if (z[0] * z[0] + z[4] * z[4] > 4) {
+    const { orbit, tracker, checkpoint } = this;
+    const re = bigToDouble(orbit.re, orbit.bits), im = bigToDouble(orbit.im, orbit.bits);
+    if (re * re + im * im > 4) {
       this.escaped = true;
       return;
     }
-    tracker.advance(0, z[0], z[4], this.exponent);
+    tracker.advance(0, re, im, this.exponent);
     this.step();
-    const distance = Math.hypot(
-      z[0] - checkpoint[0] + z[1] - checkpoint[1], z[4] - checkpoint[4] + z[5] - checkpoint[5]);
+    const distance = Math.hypot(bigToDouble(orbit.re - checkpoint.re, orbit.bits),
+      bigToDouble(orbit.im - checkpoint.im, orbit.bits));
     const { der, curv } = tracker;
     if (distance < PointOrbit.NEAR && isAttracting(distance, der[0], der[1], curv[0], curv[1])) {
       if (this.confirming) {
@@ -5609,7 +5618,7 @@ class PointOrbit {
   }
 
   moveCheckpoint() {
-    this.checkpoint = this.z.slice();
+    this.checkpoint = { re: this.orbit.re, im: this.orbit.im };
     this.tracker.moveCheckpoint(0, this.iterations);
   }
 
@@ -5715,7 +5724,7 @@ class ExplorePoint {
       const [right, up] = mode.point(mouse);
       const c = [...toQDAdd(re, right * pixel), ...toQDAdd(im, up * pixel)];
       const digits = Math.max(0, 1 - Math.floor(Math.log10(pixel)));
-      const [r, i] = [c.slice(0, 4), c.slice(4)].map(x => qdToDecimalString(x, digits));
+      const [r, i] = [realPart(c), imaginaryPart(c)].map(x => qdToDecimalString(x, digits));
       this.title = `c=${r}${i.startsWith('-') ? '' : '+'}${i}i`.replaceAll('-', '\u2212');
       this.orbit = new PointOrbit(c, mode.config.exponent);
       this.dots = new PointOrbit(c, mode.config.exponent);
@@ -5753,9 +5762,13 @@ class ExplorePoint {
   }
 
   drawDot(canvas, { re, im, pixel }, z, color, radius) {
-    const offset = (center, at) => (z[at] - center[0] + (z[at + 1] - center[1]) +
-      (z[at + 2] - center[2])) / pixel;
-    const x = canvas.width / 2 + offset(re, 0), y = canvas.height / 2 - offset(im, 4);
+    const offset = (at, center) => {
+      const near = (at[0] - center[0]) / pixel;
+      // Nearly all dots are far outside, and do not need the slow subtraction
+      return Math.abs(near) > 1e9 ? near : qdToNumber(toQDSub(at, center)) / pixel;
+    };
+    const x = canvas.width / 2 + offset(realPart(z), re);
+    const y = canvas.height / 2 - offset(imaginaryPart(z), im);
     if (x < 0 || y < 0 || x > canvas.width || y > canvas.height) return;
     const context = canvas.getContext('2d');
     context.fillStyle = color;
@@ -6399,27 +6412,28 @@ class OrbitComputer {
     if (view && j >= 0 && j < this.explorer.config.dimsArea) {
       let c = view.currentc(j);  // Returns QD complex format (8 elements)
       let z = view.currentz(j);  // Returns QD complex format (8 elements)
+      this.pointLength = c.length;
 
       // Calculate a further orbit beyond the old orbit.
       // Orbits now use 8 elements per point (QD complex format)
       let finished = Math.max(view.currentp(j) || 0, Math.abs(view.nn[j] || 0));
       let whole = Math.min(finished || Math.max(view.it, 8));
-      let more = Math.min(whole - oldOrb.length / 8, 53);
+      let more = Math.min(whole - oldOrb.length / c.length, 53);
       if (oldOrb.length) {
-        let s = oldOrb.slice(oldOrb.length - 8);
+        let s = oldOrb.slice(oldOrb.length - c.length);
         orb = this.suborbit(s, c, more + 1);
-        orb.splice(0, 8);
+        orb.splice(0, c.length);
       } else {
         orb = this.suborbit(c, c, more);
       }
-      if (!finished || (orb.length + oldOrb.length) / 8 < finished) {
+      if (!finished || (orb.length + oldOrb.length) / c.length < finished) {
         ongoing = true;
       }
       // Calculate a cycle and any messages
       // c is QD complex format: [r0, r1, r2, r3, i0, i1, i2, i3]
       // Use full QD precision (4 components each) to avoid discretization at deep zoom
       title = 'c=' +
-        formatcomplex(k, [c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]])
+        formatcomplex(k, realPart(c), imaginaryPart(c))
         .replaceAll('-', '\u2212');
       if (view.nn[j]) {
         if (view.nn[j] > 0) {
@@ -6471,32 +6485,22 @@ class OrbitComputer {
     this.orbittimeout = setTimeout(orbitonallboards, 1);
   }
 
+  // The next len points of the orbit from z, in one array. Each has the length of c.
   suborbit(z, c, len) {
-    // z and c are in QD complex format: [r0, r1, r2, r3, i0, i1, i2, i3]
-    let r = [z[0], z[1], z[2], z[3]];
-    let j = [z[4], z[5], z[6], z[7]];
-    const cr = [c[0], c[1], c[2], c[3]];
-    const cj = [c[4], c[5], c[6], c[7]];
-
-    // Result stores 8 elements per point (QD complex format)
-    let result = [r[0], r[1], r[2], r[3], j[0], j[1], j[2], j[3]];
-    while (result.length < len * 8) {
-      let j2 = toQDSquare(j);
-      let ja = toQDMul(toQDDouble(r), j);
-      let r2 = toQDSquare(r);
-      let ra = toQDSub(r2, j2);
-      for (let ord = 2; ord < this.explorer.config.exponent; ord++) {
-        let rt = toQDSub(toQDMul(r, ra), toQDMul(j, ja));
-        ja = toQDAdd(toQDMul(r, ja), toQDMul(j, ra));
-        ra = rt;
-      }
-      r = toQDAdd(ra, cr);
-      j = toQDAdd(ja, cj);
-      result.push(r[0], r[1], r[2], r[3], j[0], j[1], j[2], j[3]);
+    const count = c.length / 2, bits = LONG_BITS;
+    const orbit = new BigOrbit(
+      realPart(c), imaginaryPart(c), this.explorer.config.exponent, bits);
+    orbit.re = doublesToBig(realPart(z), bits);
+    orbit.im = doublesToBig(imaginaryPart(z), bits);
+    const result = [];
+    for (let i = 0; i < len; i++) {
+      if (i > 0) orbit.step();
+      result.push(...bigToDoubles(orbit.re, bits, count), ...bigToDoubles(orbit.im, bits, count));
     }
     return result;
   }
 
+  // seq has the points of an orbit in one array, with this.pointLength doubles for each
   showseq(k, seq, color) {
     if (k >= this.explorer.grid.views.length) { return; }
     const overlay = this.explorer.grid.overlay(k);
@@ -6508,10 +6512,9 @@ class OrbitComputer {
     const s = view.size;
     const crQD = view.re;
     const cjQD = view.im;
-    // seq is in QD complex format: 8 elements per point
-    for (let i = 0; i < seq.length; i += 8) {
-      let r = [seq[i], seq[i+1], seq[i+2], seq[i+3]];
-      let j = [seq[i+4], seq[i+5], seq[i+6], seq[i+7]];
+    for (let i = 0; i < seq.length; i += this.pointLength) {
+      const z = seq.slice(i, i + this.pointLength);
+      const r = realPart(z), j = imaginaryPart(z);
       let x = (qdToNumber(toQDSub(r, crQD)) / s + 0.5) * this.explorer.config.dimsWidth;
       const sHeight = s / this.explorer.config.aspectRatio;
       let y = (qdToNumber(toQDSub(cjQD, j)) / sHeight + 0.5) * this.explorer.config.dimsHeight;
@@ -7096,7 +7099,9 @@ class Board {
   constructor(k, size, re, im, config, id, inheritedData = null) {
     this.k = k;    // Number in explorer
     // Store size as double (sufficient for scaling), coordinates as QD
-    this.sizesQD = [typeof size === 'number' ? size : qdToNumber(size), toQD(re), toQD(im)];
+    size = typeof size === 'number' ? size : qdToNumber(size);
+    const coordinate = x => coordinateFor(size / config.dimsWidth, x);
+    this.sizesQD = [size, coordinate(re), coordinate(im)];
     this.id = id;  // Random ID
     this.config = config;  // Global config
 
@@ -7223,6 +7228,7 @@ class Board {
       ['QDCpuBoard', QDCpuBoard],
       ['DDZhuoranBoard', DDZhuoranBoard],
       ['QDZhuoranBoard', QDZhuoranBoard],
+      ['BigZhuoranBoard', BigZhuoranBoard],
       ['GpuBoard', GpuBoard],
       ['GlBoard', GlBoard],
       ['GlZhuoranBoard', GlZhuoranBoard],
@@ -7292,7 +7298,7 @@ class Board {
     const [cr, ci] = this.pointOf(index);
     if (this.inspike(cr, ci)) return 0;
     const zQD = toQDc(z);
-    const zr0 = qdToNumber(zQD.slice(0, 4)), zi0 = qdToNumber(zQD.slice(4, 8));
+    const [zr0, zi0] = complexToDoubles(zQD);
     if (hasAttractingCycle(zr0, zi0, cr, ci, period, exponent)) return 0;
 
     // The period may be wrong too, because rounding made the float32 orbit repeat. So take
@@ -7734,8 +7740,8 @@ class QDCpuBoard extends Board {
     // Use QD-precision values from getters
     // IMPORTANT: At deep zoom (z > 1e30), double precision cannot represent
     // the pixel size or offset accurately. Must use QD precision throughout.
-    const reQD = this.re;
-    const imQD = this.im;
+    const reQD = this.re.slice(0, 4);
+    const imQD = this.im.slice(0, 4);
     // Pre-compute size/aspectRatio in QD precision for y offsets
     // Use toQDMul instead of toQDScale to capture error terms at deep zoom
     const aspectRecipQD = toQD(1 / this.config.aspectRatio);
@@ -8156,6 +8162,80 @@ const WGSL_SKIP = `
   }
 `;
 
+// Numbers far outside the range of a float32, and a step for them. Shared by the board and the
+// shader of explore mode for deep views.
+const WGSL_SCALED = `
+  const LEAST_SCALE = -4095;  // Of numbers that are 0
+
+  // (Z + dz)^n - Z^n = dz * (sum of z^j Z^(n-1-j)), where z = Z + dz
+  fn step_difference(dz: vec2<f32>, z: vec2<f32>, z_ref: vec2<f32>,
+      exponent: u32) -> vec2<f32> {
+    var sum = vec2<f32>(1.0, 0.0);
+    var power = vec2<f32>(1.0, 0.0);
+    for (var j = 1u; j < exponent; j++) {
+      power = cmul(power, z_ref);
+      sum = cmul(sum, z) + power;
+    }
+    return cmul(dz, sum);
+  }
+
+  // A number that has an exponent of its own
+  struct Scaled {
+    v: vec2<f32>,
+    scale: i32,
+  }
+
+  // v * 2^scale, or some tiny or huge number if that is outside the range of a float32
+  fn times_power(v: vec2<f32>, scale: i32) -> vec2<f32> {
+    return ldexp(v, vec2<i32>(clamp(scale, -126, 100)));
+  }
+
+  fn add_scaled(a: Scaled, b: Scaled) -> Scaled {
+    let scale = max(a.scale, b.scale);
+    return Scaled(times_power(a.v, a.scale - scale) + times_power(b.v, b.scale - scale), scale);
+  }
+
+  // Keep v near 1
+  fn normalize_scaled(a: Scaled) -> Scaled {
+    let size = max(abs(a.v.x), abs(a.v.y));
+    if (size == 0.0) { return Scaled(a.v, LEAST_SCALE); }
+    if (size > 1e-4 && size < 16.0) { return a; }
+    let scale = max(a.scale + i32(floor(log2(size))), LEAST_SCALE);
+    return Scaled(ldexp(a.v, vec2<i32>(a.scale - scale)), scale);
+  }
+
+  // The same for the derivatives by which a cycle is proven, when z is in units of 2^unit
+  struct ScaledAttraction {
+    der: Scaled,
+    curv: Scaled,
+  }
+
+  fn scaled_attraction_at_checkpoint() -> ScaledAttraction {
+    return ScaledAttraction(
+      Scaled(vec2<f32>(1.0, 0.0), 0), Scaled(vec2<f32>(), LEAST_SCALE));
+  }
+
+  fn advance_scaled_attraction(
+      a: ScaledAttraction, z: vec2<f32>, unit: i32, exponent: u32) -> ScaledAttraction {
+    var zpow = vec2<f32>(1.0, 0.0);  // z^(exponent-2)
+    for (var k = 2u; k < exponent; k++) { zpow = cmul(zpow, z); }
+    let n = f32(exponent);
+    let f1 = n * cmul(zpow, z);
+    let f2 = n * (n - 1.0) * zpow;
+    let f2_scale = unit * i32(exponent - 2u);
+    let f1_scale = f2_scale + unit;
+    let bend = Scaled(cmul(f2, cmul(a.der.v, a.der.v)), f2_scale + 2 * a.der.scale);
+    return ScaledAttraction(
+      normalize_scaled(Scaled(cmul(f1, a.der.v), f1_scale + a.der.scale)),
+      normalize_scaled(add_scaled(bend, Scaled(cmul(f1, a.curv.v), f1_scale + a.curv.scale))));
+  }
+
+  // For judge_return(), with distances in units of 2^unit
+  fn attraction_in_units(a: ScaledAttraction, unit: i32) -> Attraction {
+    return Attraction(times_power(a.der.v, a.der.scale), times_power(a.curv.v, a.curv.scale + unit));
+  }
+`;
+
 // Threads link each point of the reference orbit to the next one that comes near it, at
 // most WINDOW steps later. They let a board notice that a pixel is back at its checkpoint
 // even when it has moved on to another part of the reference orbit.
@@ -8176,7 +8256,7 @@ class ReferenceOrbitThreading {
     this.difference = difference;
     this.length = 0;
     this.next = new Int32Array(4096);        // Linked point, or -1
-    this.delta = new Float32Array(2 * 4096); // This point minus the linked point
+    this.delta = new Float64Array(2 * 4096); // This point minus the linked point
     this.first = new Int32Array(1 << HASH_BITS).fill(-1);  // First point of each list
     this.after = new Int32Array(SLOTS);      // Following point in the same list
     this.key = new Int32Array(SLOTS);        // Which list a point is in, or -1
@@ -8249,7 +8329,7 @@ class ReferenceOrbitThreading {
     const { next, delta } = this;
     this.next = new Int32Array(next.length * 2);
     this.next.set(next);
-    this.delta = new Float32Array(delta.length * 2);
+    this.delta = new Float64Array(delta.length * 2);
     this.delta.set(delta);
   }
 
@@ -8401,9 +8481,7 @@ const DDReferenceOrbitMixin = (Base) => class extends Base {
   }
 };
 
-// Mixin that adds QD-precision reference orbit methods to any board class.
-// Used by both QDZhuoranBoard (CPU) and GpuAdaptiveBoard (GPU) to share
-// the reference orbit computation logic.
+// Mixin that adds QD-precision reference orbit methods to a board class, for QDZhuoranBoard.
 const QDReferenceOrbitMixin = (Base) => class extends Base {
   // Initialize QD reference orbit state. Call from constructor after super().
   initQDReferenceOrbit(refC_qd) {
@@ -8564,6 +8642,15 @@ const BigReferenceOrbitMixin = (Base) => class extends Base {
   getRefReal(point) { return point[0]; }
   getRefImag(point) { return point[1]; }
   getRefOrbit(iter) { return this.bigRefOrbit[iter]; }
+
+  // A point for the GPU: re, im and the exponent of their unit, which is 0 unless the point
+  // is so near 0 that a float32 may not hold it
+  scaledPoint(iter) {
+    const [re, im] = this.bigRefOrbit[iter];
+    const exponent = Math.hypot(re, im) < 1e-20 ? exponentOf(re, im) : 0;
+    return [re * 2 ** -exponent, im * 2 ** -exponent, exponent];
+  }
+
   getRefOrbitLength() { return this.bigRefOrbit.length; }
 
   // Reference point i minus point j, as doubles
@@ -8572,11 +8659,11 @@ const BigReferenceOrbitMixin = (Base) => class extends Base {
     return [bigToDouble(a[2] - b[2], bits), bigToDouble(a[3] - b[3], bits)];
   }
 
-  // z = ref + dz, as the quad-doubles [re0...re3, im0...im3]
+  // z = ref + dz, as [re0...re3, im0...im3], or longer for very deep views
   refDzNative(ref, dzr, dzi) {
     const { bits } = this.orbit;
     return [[ref[2], dzr], [ref[3], dzi]].flatMap(([z, dz]) =>
-      bigToDoubles(z + doubleToBig(dz, bits), bits, 4));
+      bigToDoubles(z + doubleToBig(dz, bits), bits, this.re.length));
   }
 
   extendReferenceOrbit() {
@@ -9051,8 +9138,8 @@ class QDZhuoranBoard extends QDReferenceOrbitMixin(CpuZhuoranBaseBoard) {
     this.effort = 480;  // Benchmarked: 21.0 ns/px-iter, 4.8× slower than CPU
 
     // Initialize QD reference orbit (refC_qd, qdRefOrbit, threading, etc.)
-    const refReQD = this.re.slice();
-    const refImQD = this.im.slice();
+    const refReQD = this.re.slice(0, 4);
+    const refImQD = this.im.slice(0, 4);
     this.initQDReferenceOrbit([...refReQD, ...refImQD]);
 
     this.initPixels();
@@ -9086,6 +9173,32 @@ class QDZhuoranBoard extends QDReferenceOrbitMixin(CpuZhuoranBaseBoard) {
     // Rebuild threading structure from restored reference orbit
     board.rebuildQDThreading();
 
+    return board;
+  }
+}
+
+// For views that are too deep for a quad-double reference orbit, without WebGPU. The
+// differences are doubles, which have room for the pixels of all views.
+class BigZhuoranBoard extends BigReferenceOrbitMixin(CpuZhuoranBaseBoard) {
+  constructor(k, size, re, im, config, id, inheritedData = null) {
+    super(k, size, re, im, config, id, inheritedData);
+    this.effort = 480;  // Like QDZhuoranBoard
+    this.initBigReferenceOrbit(this.re, this.im, this.pix);
+    this.initPixels();
+  }
+
+  getRefCReal() { return this.bigRefOrbit[1][0]; }
+  getRefCImag() { return this.bigRefOrbit[1][1]; }
+
+  async serialize() {
+    return { ...(await super.serialize()), bigRefOrbit: this.bigRefOrbit };
+  }
+
+  static fromSerialized(serialized) {
+    const { k, sizesQD, config, id } = serialized;
+    const board = new BigZhuoranBoard(k, ...sizesQD, config, id);
+    CpuZhuoranBaseBoard.restoreBaseState(board, serialized);
+    board.restoreReferenceOrbit(serialized);
     return board;
   }
 }
@@ -13562,7 +13675,7 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
     return board;
   }
 }
-// WebGL2 adaptive perturbation board using QD precision reference orbit
+// WebGL2 adaptive perturbation board using a BigInt reference orbit
 // For extreme deep zoom when DD precision is insufficient
 class GlAdaptiveBoard extends BigReferenceOrbitMixin(GlPerturbationBaseBoard) {
   constructor(k, size, re, im, config, id, inheritedData = null) {
@@ -15225,8 +15338,9 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
  * See docs/ADAPTIVE-SCALING.md for full mathematical derivation.
  */
 class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
-  static BYTES_PER_PIXEL = 84;  // The 21 fields of PixelState in the shader
-  static STRIDE = 21;           // i32/f32 fields per pixel
+  static BYTES_PER_PIXEL = 100;  // The 25 fields of PixelState in the shader
+  static BYTES_PER_POINT = 24;  // The 6 fields of IterState
+  static STRIDE = 25;           // i32/f32 fields per pixel
 
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
@@ -15249,7 +15363,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
   // Upload combined ref orbit + threading to iters buffer
   async uploadIters() {
-    const ITER_BYTES = 20;  // 5 f32 per iteration
+    const ITER_BYTES = GpuAdaptiveBoard.BYTES_PER_POINT;
     const { next, delta } = this.threading;
     const totalIters = this.refIterations + 1;
 
@@ -15271,18 +15385,13 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       const startIdx = ReferenceOrbitThreading.uploadStart(this.lastUploadedItersLength);
       const count = this.refIterations - startIdx + 1;
 
-      // IterState: [ref_re, ref_im, thread_next, thread_delta_re, thread_delta_im]
-      const itersF32 = new Float32Array(count * 5);
-      for (let i = 0; i < count; i++) {
-        const orbitIdx = startIdx + i;
-        const ref = this.bigRefOrbit[orbitIdx];
-
-        const idx = i * 5;
-        itersF32[idx + 0] = ref[0];                   // ref_re
-        itersF32[idx + 1] = ref[1];                   // ref_im
-        itersF32[idx + 2] = next[orbitIdx];           // thread_next
-        itersF32[idx + 3] = delta[orbitIdx * 2];      // thread_delta_re
-        itersF32[idx + 4] = delta[orbitIdx * 2 + 1];  // thread_delta_im
+      const itersF32 = new Float32Array(count * 6), itersI32 = new Int32Array(itersF32.buffer);
+      const perUnit = 2 ** -this.initialScale;
+      for (let i = startIdx, at = 0; i <= this.refIterations; i++, at += 6) {
+        [itersF32[at], itersF32[at + 1], itersI32[at + 2]] = this.scaledPoint(i);
+        itersF32[at + 3] = next[i];
+        itersF32[at + 4] = delta[i * 2] * perUnit;
+        itersF32[at + 5] = delta[i * 2 + 1] * perUnit;
       }
 
       this.device.queue.writeBuffer(this.buffers.iters, startIdx * ITER_BYTES, itersF32);
@@ -15355,9 +15464,9 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     // Consolidated 3-binding layout:
     // 0: params (uniform)
     // 1: pixels (PixelState): see the struct in the shader
-    // 2: iters (IterState): 5 f32 = 20 bytes per iteration (refOrbit + threading combined)
+    // 2: iters (IterState): the reference orbit and its threads
     const PIXEL_BYTES = GpuAdaptiveBoard.BYTES_PER_PIXEL;
-    const ITER_BYTES = 20;   // 5 × 4 bytes
+    const ITER_BYTES = GpuAdaptiveBoard.BYTES_PER_POINT;
 
     const precomputedCount = this.precomputed ? this.precomputed.getPrecomputedCount() : 0;
     const activePixelCount = dimsArea - precomputedCount;
@@ -15465,7 +15574,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     //   dz: per-pixel adaptive scale
     //   bb, checkpoint_bb, dc: global initialScale (Option C)
     // Lazy threading: bb gets modified by thread deltas, checkpoint_bb stores original for reset
-    const shaderCode = WGSL_ATTRACTION + WGSL_SKIP + `
+    const shaderCode = WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED + `
       struct Params {
         dims_width: u32,
         dims_height: u32,
@@ -15481,7 +15590,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         loop_jump: u32,
         initial_scale: i32,    // Global scale for dc, bb, threaded_delta
         near_checkpoint: f32,  // Distance that suggests a cycle, in units of 2^initial_scale
-        sigma: f32,            // Scale of distances in the attraction test
+        loop_scale: i32,       // Exponent of loop_delta
         loop_delta_r: f32,
         loop_delta_i: f32,
       }
@@ -15512,6 +15621,10 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         der_i: f32,
         curv_r: f32,
         curv_i: f32,
+        bb_scale: i32,    // Exponents of bb, ckpt_bb, der and curv
+        ckpt_scale: i32,
+        der_scale: i32,
+        curv_scale: i32,
       }
 
       // Results buffer with 32-byte header matching staging shader expectations
@@ -15532,18 +15645,13 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         records: array<PixelState>,
       }
 
-      // Per-iteration state (reference orbit + threading): 5 f32 = 20 bytes
-      // Layout (f32 view):
-      //   [0] ref_re: f32
-      //   [1] ref_im: f32
-      //   [2] thread_next: f32
-      //   [3] thread_delta_re: f32
-      //   [4] thread_delta_im: f32
+      // A point of the reference orbit, and its thread
       struct IterState {
         ref_re: f32,
         ref_im: f32,
+        ref_scale: i32,         // Their exponent: 0, except for points very near 0
         thread_next: f32,
-        thread_delta_re: f32,
+        thread_delta_re: f32,   // In units of 2^initial_scale
         thread_delta_im: f32,
       }
 
@@ -15561,18 +15669,6 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       @group(0) @binding(2) var<storage, read> iters: array<IterState>;
       @group(0) @binding(3) var<storage, read_write> results: Results;
       @group(0) @binding(4) var<storage, read_write> lockBuf: LockBuffer;
-
-      fn getThread(idx: u32) -> vec3<f32> {
-        if (idx >= params.ref_orbit_length) { return vec3<f32>(-1.0, 0.0, 0.0); }
-        let iter_data = iters[idx];
-        return vec3<f32>(iter_data.thread_next,
-          iter_data.thread_delta_re, iter_data.thread_delta_im);
-      }
-
-      fn getRefOrbit(idx: u32) -> vec2<f32> {
-        if (idx >= params.ref_orbit_length) { return vec2<f32>(0.0, 0.0); }
-        return vec2<f32>(iters[idx].ref_re, iters[idx].ref_im);
-      }
 
       @compute @workgroup_size(64)
       fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -15600,87 +15696,59 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         if (status != 0) { return; }
 
         var iter = u32(pixels[index].iter);
-        var scale = pixels[index].scale;
         var base_iter = u32(pixels[index].base_iter);
         var ref_iter = u32(pixels[index].ref_iter);
         var checkpoint_refidx = u32(pixels[index].ckpt_refidx);
         var pending_checkpoint_refidx = u32(pixels[index].pending_refidx);
 
-        // Read float state (all checkpoint-related values in initialScale)
-        var dzr = pixels[index].dzr;
-        var dzi = pixels[index].dzi;
-        var bbr = pixels[index].bbr;
-        var bbi = pixels[index].bbi;
-        var checkpoint_bb_r = pixels[index].ckpt_bbr;
-        var checkpoint_bb_i = pixels[index].ckpt_bbi;
-        let dcr = pixels[index].dcr;
-        let dci = pixels[index].dci;
-        var tracking = pixels[index].tracking;
-        var attraction = Attraction(
-          vec2<f32>(pixels[index].der_r, pixels[index].der_i),
-          vec2<f32>(pixels[index].curv_r, pixels[index].curv_i));
+        let pixel = pixels[index];
+        var dz = Scaled(vec2<f32>(pixel.dzr, pixel.dzi), pixel.scale);
+        var bb = Scaled(vec2<f32>(pixel.bbr, pixel.bbi), pixel.bb_scale);
+        var checkpoint_bb = Scaled(vec2<f32>(pixel.ckpt_bbr, pixel.ckpt_bbi), pixel.ckpt_scale);
+        let dc = Scaled(vec2<f32>(pixel.dcr, pixel.dci), params.initial_scale);
+        var tracking = pixel.tracking;
+        var attraction = ScaledAttraction(
+          Scaled(vec2<f32>(pixel.der_r, pixel.der_i), pixel.der_scale),
+          Scaled(vec2<f32>(pixel.curv_r, pixel.curv_i), pixel.curv_scale));
         var finished = false;
         var fib = fibonacci_checkpoints(iter);
-        // Distances below are in units of 2^initial_scale
-        let distance_scale = ldexp(1.0 / params.sigma, params.initial_scale);
 
         for (var batch_iter = 0u; batch_iter < params.iterations_per_batch; batch_iter++) {
-          if (pixels[index].status != 0) { break; }
-
           if (ref_iter >= params.ref_orbit_length) { break; }
 
-          let ref_orbit = getRefOrbit(ref_iter);
-          var refr = ref_orbit.x;
-          var refi = ref_orbit.y;
-
-          // Compute actual delta and position: z = Z_ref + δ_actual
-          var dzr_actual = 0.0;
-          var dzi_actual = 0.0;
-          if (scale >= -126) {
-            dzr_actual = ldexp(dzr, scale);
-            dzi_actual = ldexp(dzi, scale);
+          // z = z_ref + dz. All three are in units of 2^unit, which is only less than 1 when
+          // all of them are tiny
+          let point = iters[ref_iter];
+          var unit = 0;
+          var z_ref = vec2<f32>(point.ref_re, point.ref_im);
+          if (point.ref_scale != 0) {
+            unit = max(dz.scale, point.ref_scale);
+            z_ref = times_power(z_ref, point.ref_scale - unit);
           }
-          var zr = refr + dzr_actual;
-          var zi = refi + dzi_actual;
+          let dz_unit = times_power(dz.v, dz.scale - unit);
+          let z = z_ref + dz_unit;
 
           // === ESCAPE CHECK ===
           // Check BEFORE rebasing to match QDZhuoranBoard behavior
-          let z_mag_sq = zr * zr + zi * zi;
-          // Check divergence (escape radius 2, or NaN/Infinity from numerical errors)
-          if (z_mag_sq > 4.0 || !(z_mag_sq <= 1e38)) {  // NaN/Inf check: !(x <= large) catches both
+          let size2 = ldexp(dot(z, z), clamp(2 * unit, -126, 100));
+          if (!(size2 <= 4.0)) {  // Also when it is not a number
             pixels[index].status = 1;
             finished = true;
             break;
           }
 
           // === REBASING ===
-          let z_norm = max(abs(zr), abs(zi));
-          let dz_norm = max(abs(dzr_actual), abs(dzi_actual));
+          let z_norm = max(abs(z.x), abs(z.y));
+          let dz_norm = max(abs(dz_unit.x), abs(dz_unit.y));
           if (ref_iter > 0u && z_norm < dz_norm * 2.0) {
-            let new_log2 = floor(log2(z_norm));
-            let new_scale = max(i32(new_log2), params.initial_scale);
-            dzr = ldexp(zr, -new_scale);
-            dzi = ldexp(zi, -new_scale);
-            scale = new_scale;
+            dz = normalize_scaled(Scaled(z, unit));
+            z_ref = vec2<f32>();
             ref_iter = 0u;
 
             // Reset lazy threading state after rebase
             pending_checkpoint_refidx = checkpoint_refidx;
-            bbr = checkpoint_bb_r;
-            bbi = checkpoint_bb_i;
-
-            let ref0 = getRefOrbit(0u);
-            refr = ref0.x;
-            refi = ref0.y;
-            dzr_actual = ldexp(dzr, scale);
-            dzi_actual = ldexp(dzi, scale);
-            zr = refr + dzr_actual;
-            zi = refi + dzi_actual;
+            bb = checkpoint_bb;
           }
-
-          // The checkpoint and the threads are in units of 2^initial_scale
-          let dzr_scaled = ldexp(dzr, scale - params.initial_scale);
-          let dzi_scaled = ldexp(dzi, scale - params.initial_scale);
 
           // === CONVERGENCE DETECTION ===
           var action = KEEP_CHECKPOINT;
@@ -15693,19 +15761,24 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             // each link, shift bb so that dz - bb is still z - checkpoint.
             if (pending_checkpoint_refidx >= 2584u &&
                 pending_checkpoint_refidx < params.ref_orbit_length) {
-              let thread = getThread(pending_checkpoint_refidx);
-              if (thread.x >= 0.0 && u32(thread.x) == ref_iter) {
-                bbr -= ldexp(thread.y, -params.initial_scale);
-                bbi -= ldexp(thread.z, -params.initial_scale);
+              let thread = iters[pending_checkpoint_refidx];
+              if (thread.thread_next >= 0.0 && u32(thread.thread_next) == ref_iter) {
+                bb = add_scaled(bb, Scaled(
+                  -vec2<f32>(thread.thread_delta_re, thread.thread_delta_im), params.initial_scale));
                 pending_checkpoint_refidx = ref_iter;
               }
             }
             if (ref_iter == pending_checkpoint_refidx) {
-              let distance = abs(dzr_scaled - bbr) + abs(dzi_scaled - bbi);
-              if (distance <= params.near_checkpoint) {
-                let rounding = FLOAT_ERROR * (abs(dzr_scaled) + abs(dzi_scaled));
-                let verdict = judge_return(attraction, tracking,
-                  distance * distance_scale, rounding * distance_scale, iter, base_iter);
+              let difference = add_scaled(dz, Scaled(-bb.v, bb.scale));
+              let larger = difference.scale - params.initial_scale;
+              let distance = norm1(times_power(difference.v, larger));
+              // In a tiny copy of the set dz can be far larger than a pixel for most of each
+              // period. Then a few pixels are less than its rounding error
+              let size = norm1(times_power(dz.v, dz.scale - params.initial_scale));
+              if (larger < 60 && distance <= max(params.near_checkpoint, 1e-3 * size)) {
+                let rounding = FLOAT_ERROR * size;
+                let verdict = judge_return(attraction_in_units(attraction, params.initial_scale),
+                  tracking, distance, rounding, iter, base_iter);
                 action = verdict.x;
                 tracking = verdict.y;
               }
@@ -15717,18 +15790,15 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             break;
           }
           if (action == MOVE_CHECKPOINT) {
-            bbr = dzr_scaled;
-            bbi = dzi_scaled;
-            checkpoint_bb_r = bbr;  // Unshifted copy, restored after each rebase
-            checkpoint_bb_i = bbi;
+            bb = dz;
+            checkpoint_bb = dz;  // Unshifted copy, restored after each rebase
             checkpoint_refidx = ref_iter;
             pending_checkpoint_refidx = ref_iter;
             base_iter = iter;
-            attraction = attraction_at_checkpoint();
+            attraction = scaled_attraction_at_checkpoint();
           }
           if (tracking != NOT_TRACKING) {
-            attraction = advance_attraction(
-              attraction, vec2<f32>(zr, zi), params.exponent, params.sigma);
+            attraction = advance_scaled_attraction(attraction, z, unit, params.exponent);
           }
 
           // === SKIP ===
@@ -15740,134 +15810,30 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             room = stop_at(room, ref_iter, pending_checkpoint_refidx);
             if (pending_checkpoint_refidx >= 2584u &&
                 pending_checkpoint_refidx < params.ref_orbit_length) {
-              let next = getThread(pending_checkpoint_refidx).x;
+              let next = iters[pending_checkpoint_refidx].thread_next;
               if (next >= 0.0) { room = stop_at(room, ref_iter, u32(next)); }
             }
             if (params.loop_enabled != 0u) {
               room = stop_at(room, ref_iter, params.loop_threshold);
             }
             // The norm is at most sqrt(2) times the largest part
-            let log2_dz = log2(max(max(abs(dzr), abs(dzi)), 1e-38)) + f32(scale) + 0.5;
+            let log2_dz = log2(max(max(abs(dz.v.x), abs(dz.v.y)), 1e-38)) + f32(dz.scale) + 0.5;
             skip = find_skip(ref_iter, room, log2_dz, params.ref_orbit_length - 1u);
           }
 
           // === PERTURBATION ITERATION ===
-          // Binomial expansion: (Z+δz)^n - Z^n = Σ C(n,k)·Z^(n-k)·δz^k
-          // All terms computed in scaled coordinates to avoid float32 overflow
-          var new_dzr: f32;
-          var new_dzi: f32;
-          var new_scale = scale;
-          let scale_diff = params.initial_scale - scale;
-          let dc_r = ldexp(dcr, scale_diff);
-          let dc_i = ldexp(dci, scale_diff);
-
           if (skip.length > 0u) {
-            // A * dz + B * dc, in the scale of the larger term
-            let block = skip_blocks[skip.block];
-            let a_dz = complex_multiply(block.a, vec2<f32>(dzr, dzi));
-            let b_dc = complex_multiply(block.b, vec2<f32>(dcr, dci));
-            let a_scale = scale + i32(block.a_exponent);
-            let b_scale = params.initial_scale + i32(block.b_exponent);
-            new_scale = max(a_scale, b_scale);
-            let a_shift = max(a_scale - new_scale, -126);
-            let b_shift = max(b_scale - new_scale, -126);
-            new_dzr = ldexp(a_dz.x, a_shift) + ldexp(b_dc.x, b_shift);
-            new_dzi = ldexp(a_dz.y, a_shift) + ldexp(b_dc.y, b_shift);
-          } else if (params.exponent == 2u) {
-            // z² + c: 2·Z·δz + δz²
-            let linear_r = 2.0 * (refr * dzr - refi * dzi);
-            let linear_i = 2.0 * (refr * dzi + refi * dzr);
-            let dz2_r = ldexp(dzr * dzr - dzi * dzi, scale);
-            let dz2_i = ldexp(2.0 * dzr * dzi, scale);
-            new_dzr = linear_r + dz2_r + dc_r;
-            new_dzi = linear_i + dz2_i + dc_i;
-          } else if (params.exponent == 3u) {
-            // z³ + c: 3·Z²·δz + 3·Z·δz² + δz³
-            let ref2_r = refr * refr - refi * refi;
-            let ref2_i = 2.0 * refr * refi;
-            let t1_r = 3.0 * (ref2_r * dzr - ref2_i * dzi);
-            let t1_i = 3.0 * (ref2_r * dzi + ref2_i * dzr);
-            let dz2_r = dzr * dzr - dzi * dzi;
-            let dz2_i = 2.0 * dzr * dzi;
-            let t2_r = ldexp(3.0 * (refr * dz2_r - refi * dz2_i), scale);
-            let t2_i = ldexp(3.0 * (refr * dz2_i + refi * dz2_r), scale);
-            let dz3_r = dzr * dz2_r - dzi * dz2_i;
-            let dz3_i = dzr * dz2_i + dzi * dz2_r;
-            let t3_r = ldexp(dz3_r, scale + scale);
-            let t3_i = ldexp(dz3_i, scale + scale);
-            new_dzr = t1_r + t2_r + t3_r + dc_r;
-            new_dzi = t1_i + t2_i + t3_i + dc_i;
-          } else if (params.exponent == 4u) {
-            // z⁴ + c: 4·Z³·δz + 6·Z²·δz² + 4·Z·δz³ + δz⁴
-            let ref2_r = refr * refr - refi * refi;
-            let ref2_i = 2.0 * refr * refi;
-            let ref3_r = refr * ref2_r - refi * ref2_i;
-            let ref3_i = refr * ref2_i + refi * ref2_r;
-            let t1_r = 4.0 * (ref3_r * dzr - ref3_i * dzi);
-            let t1_i = 4.0 * (ref3_r * dzi + ref3_i * dzr);
-            let dz2_r = dzr * dzr - dzi * dzi;
-            let dz2_i = 2.0 * dzr * dzi;
-            let t2_r = ldexp(6.0 * (ref2_r * dz2_r - ref2_i * dz2_i), scale);
-            let t2_i = ldexp(6.0 * (ref2_r * dz2_i + ref2_i * dz2_r), scale);
-            let dz3_r = dzr * dz2_r - dzi * dz2_i;
-            let dz3_i = dzr * dz2_i + dzi * dz2_r;
-            let t3_r = ldexp(4.0 * (refr * dz3_r - refi * dz3_i), scale + scale);
-            let t3_i = ldexp(4.0 * (refr * dz3_i + refi * dz3_r), scale + scale);
-            let dz4_r = dz2_r * dz2_r - dz2_i * dz2_i;
-            let dz4_i = 2.0 * dz2_r * dz2_i;
-            let t4_r = ldexp(dz4_r, scale + scale + scale);
-            let t4_i = ldexp(dz4_i, scale + scale + scale);
-            new_dzr = t1_r + t2_r + t3_r + t4_r + dc_r;
-            new_dzi = t1_i + t2_i + t3_i + t4_i + dc_i;
+            let block = skip_blocks[skip.block];  // A * dz + B * dc
+            dz = add_scaled(
+              Scaled(complex_multiply(block.a, dz.v), i32(block.a_exponent) + dz.scale),
+              Scaled(complex_multiply(block.b, dc.v), i32(block.b_exponent) + dc.scale));
           } else {
-            // Higher exponents: use direct computation (less efficient)
-            let dzr_actual = ldexp(dzr, scale);
-            let dzi_actual = ldexp(dzi, scale);
-            var zr = refr + dzr_actual;
-            var zi = refi + dzi_actual;
-            var zn_r = zr;
-            var zn_i = zi;
-            for (var p = 1u; p < params.exponent; p++) {
-              let temp_r = zn_r * zr - zn_i * zi;
-              zn_i = zn_r * zi + zn_i * zr;
-              zn_r = temp_r;
-            }
-            var refn_r = refr;
-            var refn_i = refi;
-            for (var p = 1u; p < params.exponent; p++) {
-              let temp_r = refn_r * refr - refn_i * refi;
-              refn_i = refn_r * refi + refn_i * refr;
-              refn_r = temp_r;
-            }
-            new_dzr = (zn_r - refn_r) + dc_r;
-            new_dzi = (zn_i - refn_i) + dc_i;
+            dz = add_scaled(
+              Scaled(step_difference(dz.v, z, z_ref, params.exponent),
+                dz.scale + unit * i32(params.exponent - 1u)),
+              dc);
           }
-
-          // === ADAPTIVE RESCALING ===
-          let dz_mag = max(abs(new_dzr), abs(new_dzi));
-          if (dz_mag > 0.0 && dz_mag < 1e30) {  // Guard against Infinity/NaN
-            let log2_mag = floor(log2(dz_mag));
-            if (log2_mag >= 1.0) {
-              let steps = i32(log2_mag);
-              // Clamp scale to prevent overflow (max scale ~100, min scale ~initial_scale)
-              if (new_scale + steps <= 100) {
-                new_dzr = ldexp(new_dzr, -steps);
-                new_dzi = ldexp(new_dzi, -steps);
-                new_scale = new_scale + steps;
-              }
-            } else if (log2_mag < -1.0 && new_scale > params.initial_scale) {
-              let steps = min(i32(-log2_mag) - 1, new_scale - params.initial_scale);
-              if (steps > 0) {
-                new_dzr = ldexp(new_dzr, steps);
-                new_dzi = ldexp(new_dzi, steps);
-                new_scale = new_scale - steps;
-              }
-            }
-          }
-
-          dzr = new_dzr;
-          dzi = new_dzi;
-          scale = new_scale;
+          dz = normalize_scaled(dz);
           let steps_done = max(skip.length, 1u);
           ref_iter += steps_done;
           iter += steps_done;
@@ -15875,38 +15841,37 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
           // At the end of the reference orbit, jump back to a nearby point
           if (params.loop_enabled != 0u && ref_iter >= params.loop_threshold) {
-            // Use a scale that fits both dz and the delta, which may be far larger
-            let delta_norm = max(abs(params.loop_delta_r), abs(params.loop_delta_i));
-            var loop_scale = scale;
-            if (delta_norm > 0.0) { loop_scale = max(scale, i32(floor(log2(delta_norm)))); }
-            dzr = ldexp(dzr, scale - loop_scale) + ldexp(params.loop_delta_r, -loop_scale);
-            dzi = ldexp(dzi, scale - loop_scale) + ldexp(params.loop_delta_i, -loop_scale);
-            scale = loop_scale;
+            dz = normalize_scaled(add_scaled(dz,
+              Scaled(vec2<f32>(params.loop_delta_r, params.loop_delta_i), params.loop_scale)));
             ref_iter -= params.loop_jump;
           }
         }
 
         // Write back integer state
         pixels[index].iter = i32(iter);
-        pixels[index].scale = scale;
         pixels[index].ref_iter = i32(ref_iter);
         pixels[index].ckpt_refidx = i32(checkpoint_refidx);
         pixels[index].pending_refidx = i32(pending_checkpoint_refidx);
         pixels[index].base_iter = i32(base_iter);
 
         // Write back float state
-        pixels[index].dzr = dzr;
-        pixels[index].dzi = dzi;
-        pixels[index].bbr = bbr;
-        pixels[index].bbi = bbi;
-        pixels[index].ckpt_bbr = checkpoint_bb_r;
-        pixels[index].ckpt_bbi = checkpoint_bb_i;
+        pixels[index].dzr = dz.v.x;
+        pixels[index].dzi = dz.v.y;
+        pixels[index].scale = dz.scale;
+        pixels[index].bbr = bb.v.x;
+        pixels[index].bbi = bb.v.y;
+        pixels[index].bb_scale = bb.scale;
+        pixels[index].ckpt_bbr = checkpoint_bb.v.x;
+        pixels[index].ckpt_bbi = checkpoint_bb.v.y;
+        pixels[index].ckpt_scale = checkpoint_bb.scale;
 
         pixels[index].tracking = tracking;
-        pixels[index].der_r = attraction.der.x;
-        pixels[index].der_i = attraction.der.y;
-        pixels[index].curv_r = attraction.curv.x;
-        pixels[index].curv_i = attraction.curv.y;
+        pixels[index].der_r = attraction.der.v.x;
+        pixels[index].der_i = attraction.der.v.y;
+        pixels[index].der_scale = attraction.der.scale;
+        pixels[index].curv_r = attraction.curv.v.x;
+        pixels[index].curv_i = attraction.curv.v.y;
+        pixels[index].curv_scale = attraction.curv.scale;
 
         if (finished) {
           let outIndex = atomicAdd(&results.count, 1u);
@@ -16052,9 +16017,10 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       paramsU32[11] = loop.jumpAmount || 0;
       paramsI32[12] = this.initialScale;
       paramsF32[13] = this.epsilon2 * Math.pow(2, -this.initialScale);
-      paramsF32[14] = this.sigma;
-      paramsF32[15] = loop.deltaR || 0;
-      paramsF32[16] = loop.deltaI || 0;
+      const loopScale = loop.enabled ? exponentOf(loop.deltaR, loop.deltaI) : 0;
+      paramsI32[14] = loopScale;
+      paramsF32[15] = (loop.deltaR || 0) * 2 ** -loopScale;
+      paramsF32[16] = (loop.deltaI || 0) * 2 ** -loopScale;
 
       this.device.queue.writeBuffer(this.buffers.params, 0, paramsBuffer);
 
@@ -16240,6 +16206,7 @@ const forcedBoardTypes = {
     'cpu': CpuBoard,
     'ddz': DDZhuoranBoard,
     'qdz': QDZhuoranBoard,
+    'bigz': BigZhuoranBoard,
     'gpu': GpuBoard,
     'gl': GlBoard,
     'glz': GlZhuoranBoard,
@@ -16264,6 +16231,9 @@ function isGlBoardAvailable() {
 // iteration of a quarter of the pixels in a detailed view, and perturbation of under 8%.
 const FLOAT32_PIXEL = 1e-5;
 
+// Smallest pixel for quad-doubles, which have about 62 digits, and for GlAdaptiveBoard
+const QD_PIXEL = 1e-58;
+
 function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
   if (forceBoard) {
     if (forceBoard in forcedBoardTypes) {
@@ -16285,7 +16255,7 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
     // Select board type based on zoom level and float32 precision limits
     // Shallow zooms (z < ~1e3): GpuBoard with simple float32 iteration
     // Medium zooms (z ~1e3 to ~1e30): GpuZhuoranBoard with quad-precision reference
-    // Deep zooms (z > ~1e30): GpuAdaptiveBoard with QD-precision reference
+    // Deep zooms (z > ~1e30): GpuAdaptiveBoard with a BigInt reference
     //   orbit and adaptive per-pixel scaling for correct escape detection
     const GpuBoardClass = (
         (pixelSize > FLOAT32_PIXEL) ? GpuBoard :
@@ -16314,8 +16284,8 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
     if (pixelSize > 1e-30 && GlZhuoranBoard.isAvailable()) {
       return GlZhuoranBoard;
     }
-    // Deep zooms: GlAdaptiveBoard with QD-precision reference orbit
-    if (GlAdaptiveBoard.isAvailable()) {
+    // Deep zooms: GlAdaptiveBoard with a BigInt reference orbit
+    if (pixelSize > QD_PIXEL && GlAdaptiveBoard.isAvailable()) {
       return GlAdaptiveBoard;
     }
   }
@@ -16327,7 +16297,8 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
 function selectCpuBoardClass(pixelSize) {
   return (pixelSize > 1e-15) ? CpuBoard :
     (pixelSize > 1e-30) ? DDZhuoranBoard :
-    QDZhuoranBoard;
+    (pixelSize > QD_PIXEL) ? QDZhuoranBoard :
+    BigZhuoranBoard;
 }
 
 
@@ -16829,7 +16800,6 @@ class FractalWorker {
 class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
   static MAX_POINTS = (1 << 20) - 1;
   static LEAST_JUMP = 1 << 16;  // A short way back would leave no room to skip iterations
-  static NEGLIGIBLE = 1e-37;    // Less than a float32 can tell from 0 in the deepest view
 
   constructor(exponent, re, im, pixel) {
     super();
@@ -16860,10 +16830,11 @@ class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
   // from rounding, so the nearer the better. When the orbit repeats, the first point that is
   // the same leaves most room to skip.
   findJump() {
-    const { LEAST_JUMP, NEGLIGIBLE } = ExploreOrbit;
+    const { LEAST_JUMP } = ExploreOrbit;
+    const negligible = 2 ** (40 - this.orbit.bits);  // Far less than a pixel, see bitsFor()
     const last = this.refIterations, [re, im] = this.getRefOrbit(last);
     let nearest = null, least = Infinity;
-    for (let to = 1; to <= last - LEAST_JUMP && least > NEGLIGIBLE; to++) {
+    for (let to = 1; to <= last - LEAST_JUMP && least > negligible; to++) {
       const z = this.getRefOrbit(to);
       // Doubles are enough to rule out nearly all points
       if (Math.abs(re - z[0]) > least + 1e-15 || Math.abs(im - z[1]) > least + 1e-15) continue;
@@ -16992,13 +16963,17 @@ const WGSL_EXPLORE_VALUES = `
 // A dispatch can have at most 65535 groups in one direction, so they are in rows
 const EXPLORE_GROUPS_PER_ROW = 256;
 
-const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES + `
+// Differences from the reference orbit can be far smaller than a float32, so each pixel has an
+// exponent for its dz. The pixels of ordinary views do without, which is faster.
+const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
+    WGSL_EXPLORE_VALUES + `
+  const DEEP = ${deep};
   const BAILOUT = 1024.0;     // |z|^2. Larger than 4, so that smooth counts are accurate
   const EXACT_STEPS = 64u;    // After a new checkpoint, look for short cycles without skipping
 
   struct Params {
-    offset: vec2<f32>,        // From the reference point to the center of the layer
-    pixel: f32,
+    offset: vec2<f32>,        // From the reference point to the center of the layer...
+    pixel: f32,               // ...and the size of a pixel, both in units of 2^scale
     near_checkpoint: f32,     // Distance that suggests a cycle
     width: u32,
     height: u32,
@@ -17008,7 +16983,9 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
     orbit_escaped: u32,
     max_iterations: u32,
     jump_to: u32,             // Where to go from the last reference point, or 0 to wait there
-    jump_delta: vec2<f32>,    // The last point minus that one
+    jump_delta: vec2<f32>,    // The last point minus that one, in units of 2^jump_scale
+    scale: i32,               // 0 if not DEEP, like jump_scale
+    jump_scale: i32,
   }
   struct Progress {
     unfinished: atomic<u32>,
@@ -17016,7 +16993,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
     deepest: atomic<u32>,     // Most iterations of a pixel
   }
   struct Pixel {
-    dz: vec2<f32>,
+    dz: vec2<f32>,            // In units of 2^-(the 12 higher bits of ref_iter)
     checkpoint: vec2<f32>,
     der: vec2<f32>,
     curv: vec2<f32>,
@@ -17038,8 +17015,8 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
   struct ReferencePoint {
     z: vec2<f32>,
     anchor_block: u32,        // The block of an AnchorTable that starts here...
-    anchor_length: u32,       // ...and its iterations, or 0 if there is none
-  }
+    anchor_length: u32,       // ...and its iterations, or 0 if there is none. Then
+  }                           // anchor_block is the exponent of z, for points very near 0
 
   struct PixelList {
     count: u32,
@@ -17049,17 +17026,6 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
   var<workgroup> unfinished_here: atomic<u32>;
   var<workgroup> before_max_here: atomic<u32>;
   var<workgroup> deepest_here: atomic<u32>;
-
-  // (Z + dz)^n - Z^n = dz * (sum of z^j Z^(n-1-j)), where z = Z + dz
-  fn step_difference(dz: vec2<f32>, z: vec2<f32>, z_ref: vec2<f32>) -> vec2<f32> {
-    var sum = vec2<f32>(1.0, 0.0);
-    var power = vec2<f32>(1.0, 0.0);
-    for (var j = 1u; j < params.exponent; j++) {
-      power = cmul(power, z_ref);
-      sum = cmul(sum, z) + power;
-    }
-    return cmul(dz, sum);
-  }
 
   // advance_attraction() for all iterations of a block
   fn skip_attraction(a: Attraction, block: SkipBlock) -> Attraction {
@@ -17093,7 +17059,14 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
   fn iterate(index: u32, dc: vec2<f32>) -> f32 {
     var p = pixels[index];
     if (p.iter == 0u) {
-      p = Pixel(dc, vec2<f32>(), vec2<f32>(), vec2<f32>(), 1u, 1u, 0u, NOT_TRACKING);
+      p = Pixel(dc, vec2<f32>(), vec2<f32>(), vec2<f32>(),
+        1u, 1u | (u32(-params.scale) << 20u), 0u, NOT_TRACKING);
+    }
+    // While one of the exponents is always 0, the compiler can leave out what it is for
+    var scale = 0;
+    if (DEEP) {
+      scale = -i32(p.ref_iter >> 20u);
+      p.ref_iter &= 0xfffffu;
     }
     var attraction = Attraction(p.der, p.curv);
     var fib = fibonacci_checkpoints(p.iter);
@@ -17102,7 +17075,8 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
     var value = 0.0;
     var growth = growth_of(values[index]);
     if (p.iter == 1u) {
-      growth = FIRST_GROWTH * min(0.0, log2(params.pixel) + log2(0.5 * f32(params.width)));
+      growth = FIRST_GROWTH * min(0.0,
+        log2(params.pixel) + f32(params.scale) + log2(0.5 * f32(params.width)));
     }
     var change = 1.0;         // Square of the factor that is not in growth yet
 
@@ -17112,15 +17086,34 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
       var at_end = p.ref_iter == params.orbit_end;
       if (at_end && params.orbit_escaped == 0u) {
         if (params.jump_to == 0u) { break; }
-        p.dz += params.jump_delta;
+        if (DEEP) {
+          let moved = normalize_scaled(add_scaled(
+            Scaled(p.dz, scale), Scaled(params.jump_delta, params.jump_scale)));
+          p.dz = moved.v;
+          scale = moved.scale;
+        } else {
+          p.dz += params.jump_delta;
+        }
         p.ref_iter = params.jump_to;
         at_end = false;
       }
 
       let reference = orbit[p.ref_iter];
-      let z_ref = reference.z;
-      let z = z_ref + p.dz;
+      // z_ref, dz and z, in units of 2^unit. It is only less than 0 if all of them are tiny
+      var unit = 0;
+      var z_ref = reference.z;
+      var dz = p.dz;
+      if (reference.anchor_length == 0u && reference.anchor_block != 0u) {
+        let ref_scale = bitcast<i32>(reference.anchor_block);
+        if (DEEP) { unit = max(scale, ref_scale); }
+        z_ref = times_power(z_ref, ref_scale - unit);
+      }
+      if (DEEP) { dz = times_power(dz, scale - unit); }
+      let z_unit = z_ref + dz;
+      var z = z_unit;
+      if (DEEP) { z = times_power(z, unit); }
       let size2 = dot(z, z);
+      let size2_unit = dot(z_unit, z_unit);
       if (!(size2 <= BAILOUT)) {
         value = smooth_count(p.iter, size2);
         break;
@@ -17154,8 +17147,13 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
 
       // Rebase: measure from the start of the reference orbit when z is nearer to that
       var from_ref = z_ref;
-      if (at_end || size2 < dot(p.dz, p.dz)) {
-        p.dz = z;
+      if (at_end || size2_unit < dot(dz, dz)) {
+        p.dz = z_unit;
+        if (DEEP) {
+          let near = normalize_scaled(Scaled(z_unit, unit));
+          p.dz = near.v;
+          scale = near.scale;
+        }
         p.ref_iter = 0u;
         from_ref = vec2<f32>();
       }
@@ -17170,7 +17168,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
       } else {
         room = 0u;
       }
-      let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-38)) + 0.5;
+      let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-38)) + f32(scale) + 0.5;
       var done = 0u;
       var block: SkipBlock;
       if (p.ref_iter > 0u && reference.anchor_length > 0u && reference.anchor_length <= room) {
@@ -17194,12 +17192,30 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
       }
       if (done > 0u) {
         growth += log2(max(length(block.a), 1e-38)) + block.a_exponent;
-        p.dz = ldexp(complex_multiply(block.a, p.dz), vec2<i32>(i32(block.a_exponent))) +
-          ldexp(complex_multiply(block.b, dc), vec2<i32>(i32(block.b_exponent)));
+        let a_dz = Scaled(complex_multiply(block.a, p.dz), i32(block.a_exponent) + scale);
+        let b_dc = Scaled(complex_multiply(block.b, dc), i32(block.b_exponent) + params.scale);
+        if (DEEP) {
+          let sum = normalize_scaled(add_scaled(a_dz, b_dc));
+          p.dz = sum.v;
+          scale = sum.scale;
+        } else {
+          p.dz = ldexp(a_dz.v, vec2<i32>(a_dz.scale)) + ldexp(b_dc.v, vec2<i32>(b_dc.scale));
+        }
       } else {
-        p.dz = step_difference(p.dz, z, from_ref) + dc;
+        p.dz = step_difference(p.dz, z_unit, from_ref, params.exponent);
+        if (DEEP) {
+          // All factors of dz are in units of 2^unit
+          let factors = unit * i32(params.exponent - 1u);
+          let sum = normalize_scaled(add_scaled(
+            Scaled(p.dz, scale + factors), Scaled(dc, params.scale)));
+          p.dz = sum.v;
+          scale = sum.scale;
+          growth += f32(factors);
+        } else {
+          p.dz += dc;
+        }
         done = 1u;
-        for (var j = 1u; j < params.exponent; j++) { change *= size2; }
+        for (var j = 1u; j < params.exponent; j++) { change *= size2_unit; }
         change *= f32(params.exponent * params.exponent);
         if (change < 1e-12 || change > 1e12) {  // A logarithm for each step would be slow
           growth += 0.5 * log2(max(change, 1e-38));
@@ -17210,6 +17226,10 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
       p.ref_iter += done;
     }
 
+    if (DEEP) {
+      p.dz = times_power(p.dz, max(scale, 0));
+      p.ref_iter |= u32(-min(scale, 0)) << 20u;
+    }
     p.tracking = tracking | (period << 2u);
     p.der = attraction.der;
     p.curv = attraction.curv;
@@ -17489,6 +17509,7 @@ class ExploreWorkspace {
 
 class ExploreRenderer {
   static PIXEL_BYTES = 48;
+  static DEEP_PIXEL = 1e-30;  // With smaller ones, dz needs an exponent, see exploreComputeShader
   static COLOR_COUNT = 4096;
   static LAYERS = 6;          // The picture, a coarse one before it, and the margins. While a
                               // finer margin is computed, the one before it is still there
@@ -17575,7 +17596,8 @@ class ExploreRenderer {
       layout: 'auto',
       compute: { module: device.createShaderModule({ code }), entryPoint: 'main' }
     });
-    this.computePipeline = compute(EXPLORE_COMPUTE_SHADER);
+    this.computePipeline = compute(exploreComputeShader(false));
+    this.deepPipeline = compute(exploreComputeShader(true));
     this.startPipeline = compute(EXPLORE_START_SHADER);
     this.listPipeline = compute(EXPLORE_LIST_SHADER);
     this.histogramPipeline = compute(EXPLORE_HISTOGRAM_SHADER);
@@ -17938,10 +17960,10 @@ class ExploreRenderer {
     }
     if (this.uploadedPoints <= end) {
       const points = new Float32Array((end + 1 - this.uploadedPoints) * 4);
+      const exponents = new Int32Array(points.buffer);
       for (let i = this.uploadedPoints, at = 0; i <= end; i++, at += 4) {
-        const z = orbit.getRefOrbit(i);
-        points[at] = orbit.getRefReal(z);
-        points[at + 1] = orbit.getRefImag(z);
+        // No anchor starts at a point that is very near 0, so there is room for an exponent
+        [points[at], points[at + 1], exponents[at + 2]] = orbit.scaledPoint(i);
       }
       device.queue.writeBuffer(buffers.orbit, this.uploadedPoints * 16, points);
       this.uploadedPoints = end + 1;
@@ -18006,19 +18028,26 @@ class ExploreRenderer {
 
     this.batchRunning = true;
     const params = new ArrayBuffer(64);
+    const deep = work.pixel < ExploreRenderer.DEEP_PIXEL;
+    const unit = (...numbers) => deep ? exponentOf(...numbers) : 0;
+    const scale = unit(work.pixel), jump = orbit.jump?.delta ?? [0, 0];
+    const jumpScale = unit(...jump);
     new Float32Array(params).set([
-      qdToNumber(toQDSub(work.re, orbit.re)), qdToNumber(toQDSub(work.im, orbit.im)),
-      work.pixel, Math.max(10 * work.pixel, 1e-6)]);
+      qdToNumber(toQDSub(work.re, orbit.re)) * 2 ** -scale,
+      qdToNumber(toQDSub(work.im, orbit.im)) * 2 ** -scale,
+      work.pixel * 2 ** -scale, Math.max(10 * work.pixel, 1e-6)]);
     new Uint32Array(params).set([work.width, work.height, steps, this.exponent,
       orbit.refIterations, orbit.refOrbitEscaped ? 1 : 0, work.maxIterations,
       orbit.jump?.to ?? 0], 4);
-    new Float32Array(params).set(orbit.jump?.delta ?? [0, 0], 12);
+    new Float32Array(params).set(jump.map(x => x * 2 ** -jumpScale), 12);
+    new Int32Array(params).set([scale, jumpScale], 14);
     device.queue.writeBuffer(buffers.params, 0, params);
     const encoder = device.createCommandEncoder();
     if (work.unfinished < 0.9 * work.listed) this.listPixels(encoder, space);
     encoder.clearBuffer(buffers.progress);
     const groups = Math.ceil(work.listed / 64);
-    this.dispatch(encoder, this.computePipeline, [buffers.params, space.pixels, work.buffer,
+    const pipeline = deep ? this.deepPipeline : this.computePipeline;
+    this.dispatch(encoder, pipeline, [buffers.params, space.pixels, work.buffer,
       buffers.progress, buffers.orbit, space.skipBlocks, space.list, space.anchorBlocks],
       Math.min(groups, EXPLORE_GROUPS_PER_ROW), Math.ceil(groups / EXPLORE_GROUPS_PER_ROW));
     encoder.copyBufferToBuffer(buffers.progress, 0, buffers.progressRead, 0, 12);
@@ -18238,7 +18267,9 @@ function packResults(changeList, fractions = null) {
     escaped += nn.length;
     inside += vv.length;
     // Usually all z of a board have the same precision. If not, use the highest.
-    for (const { z } of vv) if (z.length !== zSize) zSize = zSize === 0 ? z.length : 8;
+    for (const { z } of vv) {
+      if (z.length !== zSize) zSize = zSize === 0 ? z.length : Math.max(8, zSize, z.length);
+    }
   }
   const packed = {
     zSize,
@@ -18259,7 +18290,7 @@ function packResults(changeList, fractions = null) {
     escaped += nn.length;
     for (const { index, z, p } of vv) {
       packed.inside[inside] = index;
-      packed.z.set(z.length === zSize ? z : toQDc(z), inside * zSize);
+      packed.z.set(z.length === zSize ? z : lengthen(toQDc(z), zSize), inside * zSize);
       packed.p[inside++] = p;
     }
   });
@@ -18315,7 +18346,7 @@ function toDDAdd(a, b) {
 // Handles: float64 pair [r, i], DDc [r_hi, r_lo, i_hi, i_lo], QDc [r0..r3, i0..i3]
 function toQDc(c) {
   if (!c) return null;
-  if (c.length === 8) return c;  // Already QDc
+  if (c.length >= 8) return c;  // Already QDc, or longer
   if (c.length === 4) {
     // DDc format: [r_hi, r_lo, i_hi, i_lo]
     return [c[0], c[1], 0, 0, c[2], c[3], 0, 0];
@@ -18328,34 +18359,64 @@ function toQDc(c) {
 }
 
 // Oct helpers for both main thread and workers (via mathCode)
+//
+// The coordinates of very deep views are sums of more than four doubles, see coordinateFor().
+// The functions below work on those too, and then compute in fixed point.
 function toQD(x) {
   if (!Array.isArray(x)) return [x, 0, 0, 0];
-  if (x.length >= 4) return [x[0], x[1], x[2], x[3]];
+  if (x.length >= 4) return x.slice();
   if (x.length === 3) return [x[0], x[1], x[2], 0];
   return [x[0], x[1] || 0, 0, 0];
 }
 
-function toQDScale(a, s) {
-  const o = toQD(a);
-  return [o[0] * s, o[1] * s, o[2] * s, o[3] * s];
+const MIN_PIXEL = 1e-290;     // The sizes of views are doubles, which end near 1e-308
+const LONG_BITS = 1100;       // Enough for differences down to MIN_PIXEL
+
+// Apply a function to long sums of doubles in fixed point
+function computeLong(f, ...terms) {
+  const length = Math.max(...terms.map(x => x.length));
+  return bigToDoubles(f(...terms.map(x => doublesToBig(x, LONG_BITS))), LONG_BITS, length);
 }
+
+// A coordinate with enough doubles for a view whose pixels have this size
+function coordinateFor(pixel, x) {
+  const length = Math.max(4, Math.ceil((64 - Math.log2(pixel)) / 53));
+  const doubles = toQD(x).slice(0, length);
+  return doubles.concat(new Array(length - doubles.length).fill(0));
+}
+
+// The parts of a complex number in one array: [re, im], [re0, ...re3, im0, ...im3] or longer
+function realPart(z) { return z.slice(0, z.length / 2); }
+function imaginaryPart(z) { return z.slice(z.length / 2); }
+
+// The same complex number with at least this many elements
+function lengthen(z, length) {
+  if (z.length >= length) return z;
+  const zeros = new Array((length - z.length) / 2).fill(0);
+  return [...realPart(z), ...zeros, ...imaginaryPart(z), ...zeros];
+}
+
+function toQDScale(a, s) { return toQD(a).map(x => x * s); }
 
 function toQDAdd(a, b) {
   const aa = toQD(a);
   const bb = toQD(b);
+  if (aa.length > 4 || bb.length > 4) return computeLong((x, y) => x + y, aa, bb);
   const out = new Array(4);
   arQdAdd(out, 0, aa[0], aa[1], aa[2], aa[3], bb[0], bb[1], bb[2], bb[3]);
   return out;
 }
 
 function toQDSub(a, b) {
-  const bb = toQD(b);
-  return toQDAdd(a, [-bb[0], -bb[1], -bb[2], -bb[3]]);
+  return toQDAdd(a, toQD(b).map(x => -x));
 }
 
 function toQDMul(a, b) {
   const aa = toQD(a);
   const bb = toQD(b);
+  if (aa.length > 4 || bb.length > 4) {
+    return computeLong((x, y) => x * y >> BigInt(LONG_BITS), aa, bb);
+  }
   const out = new Array(4);
   arQdMul(out, 0, aa[0], aa[1], aa[2], aa[3], bb[0], bb[1], bb[2], bb[3]);
   return out;
@@ -18363,19 +18424,18 @@ function toQDMul(a, b) {
 
 function toQDSquare(a) {
   const aa = toQD(a);
+  if (aa.length > 4) return toQDMul(aa, aa);
   const out = new Array(4);
   arQdSquare(out, 0, aa[0], aa[1], aa[2], aa[3]);
   return out;
 }
 
 function toQDDouble(a) {
-  const aa = toQD(a);
-  return [aa[0] * 2, aa[1] * 2, aa[2] * 2, aa[3] * 2];
+  return toQDScale(a, 2);
 }
 
 function qdToNumber(o) {
-  const v = toQD(o);
-  return v[0] + v[1] + v[2] + v[3];
+  return toQD(o).reduce((sum, x) => sum + x);
 }
 
 function qdToDD(o) {
@@ -18405,6 +18465,12 @@ function bigToDouble(n, bits) {
   const x = Number(n);
   if (!isFinite(x)) return bigToDouble(n >> 500n, bits - 500);
   return x * 2 ** -500 * 2 ** (500 - bits);  // 2^-bits may not fit in a double
+}
+
+// The power of 2 that is the unit for numbers of this size
+function exponentOf(...numbers) {
+  const size = Math.max(...numbers.map(Math.abs));
+  return Math.max(-1000, Math.floor(Math.log2(size)));  // Also for 0
 }
 
 // A sum of doubles, like a quad-double
@@ -18496,6 +18562,12 @@ function decimalToQD(decimalString) {
     n = n * (BigInt(10) ** BigInt(-scale));
     scale = 0;
   }
+  // Quad-doubles have about 62 digits. With more of them, use as many doubles as needed
+  if (scale > 62) {
+    const length = Math.ceil(scale * Math.log2(10) / 53) + 1;
+    const big = (n << BigInt(LONG_BITS)) / 10n ** BigInt(scale);
+    return bigToDoubles(big, LONG_BITS, length);
+  }
   // Use internal scale of 60 decimal places for exact float64 representation
   const internalScale = 60;
   if (scale < internalScale) {
@@ -18561,9 +18633,9 @@ function parseComplexToQD(coordString) {
 // Convert QD value to decimal string with exact BigInt arithmetic.
 function qdToDecimalString(qd, digits) {
   const o = Array.isArray(qd) ? qd : [qd, 0, 0, 0];
-  const internalScale = 60;
+  const internalScale = Math.max(60, digits + 10);
   let total = 0n;
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < o.length; i++) {
     if (o[i] !== 0) {
       total += float64ToBigIntScaled(o[i], internalScale);
     }
@@ -18635,20 +18707,16 @@ function ddSub(a, b) {
 
 
 function qdCompare(a, b) {
-  if (a[0] < b[0]) return -1;
-  if (a[0] > b[0]) return 1;
-  if (a[1] < b[1]) return -1;
-  if (a[1] > b[1]) return 1;
-  if (a[2] < b[2]) return -1;
-  if (a[2] > b[2]) return 1;
-  if (a[3] < b[3]) return -1;
-  if (a[3] > b[3]) return 1;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? 0, y = b[i] ?? 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
   return 0;
 }
 
 
 function qdEq(a, s) {
-  return a[0] === s && a[1] === 0 && a[2] === 0 && a[3] === 0;
+  return a.every((x, i) => x === (i === 0 ? s : 0));
 }
 
 
@@ -19007,22 +19075,22 @@ class AttractionTracker {
 }
 
 // Complex numbers for the cycle functions below are either [re, im] in float64 or
-// quad-double with 8 elements, so that shallow views are fast and deep ones exact.
+// quad-double with 8 elements, or longer, so that shallow views are fast and deep ones exact.
 function complexAdd(z, re, im) {
   if (z.length === 2) return [z[0] + re, z[1] + im];
-  return [...toQDAdd(z.slice(0, 4), toQD(re)), ...toQDAdd(z.slice(4, 8), toQD(im))];
+  return [...toQDAdd(realPart(z), re), ...toQDAdd(imaginaryPart(z), im)];
 }
 
 function complexToDoubles(z) {
   if (z.length === 2) return z;
-  return [qdToNumber(z.slice(0, 4)), qdToNumber(z.slice(4, 8))];
+  return [qdToNumber(realPart(z)), qdToNumber(imaginaryPart(z))];
 }
 
 // a - b as doubles
 function complexDifference(a, b) {
   if (a.length === 2) return [a[0] - b[0], a[1] - b[1]];
-  return [qdToNumber(toQDSub(a.slice(0, 4), b.slice(0, 4))),
-          qdToNumber(toQDSub(a.slice(4, 8), b.slice(4, 8)))];
+  return [qdToNumber(toQDSub(realPart(a), realPart(b))),
+          qdToNumber(toQDSub(imaginaryPart(a), imaginaryPart(b)))];
 }
 
 // z^exponent + c
@@ -19032,13 +19100,13 @@ function mandelbrotStep(z, c, exponent) {
     for (let k = 1; k < exponent; k++) [r, i] = [r * z[0] - i * z[1], r * z[1] + i * z[0]];
     return [r + c[0], i + c[1]];
   }
-  const zr = z.slice(0, 4), zi = z.slice(4, 8);
+  const zr = realPart(z), zi = imaginaryPart(z);
   let r = zr, i = zi;
   for (let k = 1; k < exponent; k++) {
     [r, i] = [toQDSub(toQDMul(r, zr), toQDMul(i, zi)),
               toQDAdd(toQDMul(r, zi), toQDMul(i, zr))];
   }
-  return [...toQDAdd(r, c.slice(0, 4)), ...toQDAdd(i, c.slice(4, 8))];
+  return [...toQDAdd(r, realPart(c)), ...toQDAdd(i, imaginaryPart(c))];
 }
 
 // Follow z once around a cycle: F(z) = the result of `period` steps of
@@ -19109,6 +19177,7 @@ function hasAttractingCycle(zr, zi, cr, ci, period, exponent) {
 // is proven to be inside before its orbit has settled, so its last z is only near
 // the cycle. Returns null if there is no attracting cycle nearby.
 function refineCycle(z, c, period, exponent) {
+  z = lengthen(z, c.length);
   for (let step = 0; step < 20; step++) {
     const around = goAroundCycle(z, c, period, exponent);
     const [r, i] = [1 - around.dz[0], -around.dz[1]];

@@ -218,7 +218,14 @@ whole set shows 95% of the pixels in about 0.9 s, 1.5 to 2.1 s before. The JavaS
 of a page with four such views take at most about 0.5 GB, more than 1.2 GB before. Chrome allows
 4 GB for a page and its workers together, and closes the page beyond that.
 
-Known limits: explore mode needs WebGPU, and stops at pixels of 1e-30. It was not tested on real touch screens or in Safari.
+**January 2027: depth.** Both modes now go down to pixels of 1e-290. Before, explore mode stopped at 1e-30, and the grid was limited to the 62 digits of quad-doubles.
+
+- The reference orbit of deep views is computed in fixed point with BigInt, which is 4 times as fast as our quad-doubles and as precise as the pixels need.
+- Coordinates have as many float64 numbers as the zoom needs.
+- `GpuAdaptiveBoard` has exponents for its derivatives and checkpoints as well, and it compares an orbit with its checkpoint relative to the size of `dz`. In two deep copies of the set, 98% of the pixels are done 2 and 5 times as fast.
+- Without WebGPU, `BigZhuoranBoard` computes views below 1e-58 on the CPU.
+
+Known limits: explore mode needs WebGPU. It was not tested on real touch screens or in Safari.
 
 ## Technical Milestones
 
@@ -230,6 +237,7 @@ Known limits: explore mode needs WebGPU, and stops at pixels of 1e-30. It was no
 | 2024 | Double-double (DD) precision (~31 digits), perturbation, movie preview, web workers |
 | 2025 | WebGPU acceleration, quad-double (QD) precision (~62 digits), MP4 export, i18n, fullscreen |
 | 2026 | Proven black pixels, bilinear approximation, explore mode, smooth colors |
+| 2027 | BigInt reference orbits, pixels down to 1e-290 |
 
 ## The Philosophy
 

@@ -53,8 +53,8 @@ describe('ReferenceOrbitThreading', () => {
     expect(expected.some(j => j >= 0)).toBe(true);
     expected.forEach((j, i) => {
       if (j < 0) return;
-      expect(threading.delta[i * 2]).toBe(Math.fround(points[i][0] - points[j][0]));
-      expect(threading.delta[i * 2 + 1]).toBe(Math.fround(points[i][1] - points[j][1]));
+      expect(threading.delta[i * 2]).toBe(points[i][0] - points[j][0]);
+      expect(threading.delta[i * 2 + 1]).toBe(points[i][1] - points[j][1]);
     });
   });
 
@@ -64,7 +64,7 @@ describe('ReferenceOrbitThreading', () => {
     const threading = new ReferenceOrbitThreading(1e-25, (i, j) => [offset[i] - offset[j], 0]);
     for (const [re, im] of points) threading.addPoint(re, im);
     expect(Array.from(threading.next.subarray(0, 3))).toEqual([2, -1, -1]);
-    expect(threading.delta[0]).toBe(Math.fround(-1e-26));
+    expect(threading.delta[0]).toBe(-1e-26);
   });
 
   test('an upload starts early enough to include links found since the last one', () => {

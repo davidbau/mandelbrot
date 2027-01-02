@@ -17,14 +17,14 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 
 It starts at the most zoomed-in visible view, and when you leave, the grid shows a path of views to where you ended, each zoomed in 5 times as far as the one before. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
 
-It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have them. It stops zooming in when a pixel is 1e-30 wide, because differences between pixels are kept as float32. The regular views go much deeper.
+It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have them. It stops zooming in when a pixel is 1e-290 wide, like the regular views, because the sizes of views are float64.
 
 **M** starts a movie: a smooth zoom from where you are out to the whole set. **M** again turns around. Dragging or zooming stops it at any place. When you leave during the movie, the grid shows the path to where it started.
 
 ## Structure
 
 - **`ExploreMode`** (page): elements, input, the URL, and messages to the worker.
-- **`ExploreCamera`** (page): the visible region. The center is in quad-double precision.
+- **`ExploreCamera`** (page): the visible region. The center is a quad-double, or a longer sum of float64 numbers for pixels below about 1e-45, see `coordinateFor()`.
 - **`ExploreColors`** (page): turns a histogram into a table of colors.
 - **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Iterations shows the smallest count among unfinished pixels in the layer being computed. It is gray for a preview, because the finer layer that replaces it starts again from 0. Once all pixels finish, the panel shows the deepest iteration reached.
 - **`ExplorePoint`** (page): what the point under the mouse does, and the maps, see below.
@@ -49,7 +49,7 @@ In a comparison with the final picture, at seven places from 300 to 1.8e20, this
 
 Pressing Alt, Cmd or Ctrl alone shows it, and hides it again. `LoneKey` ignores the key when it is part of a shortcut, or held with a click. In the grid, the same keys hide the yellow boxes and orbits.
 
-`PointOrbit` follows the point on the page, in quad-double, for 5 ms per frame. So what it says does not depend on float32 or on how far the picture is. It calls a point inside only with the same certificate as the boards, and never gives up. A second one follows at 16 steps per frame and draws the yellow dots. When there is a cycle of up to 20,000 points, it is drawn in red.
+`PointOrbit` follows the point on the page, in fixed point with `BigOrbit`, for 5 ms per frame. So what it says does not depend on float32 or on how far the picture is. It calls a point inside only with the same certificate as the boards, and never gives up. A second one follows at 16 steps per frame and draws the yellow dots. When there is a cycle of up to 20,000 points, it is drawn in red.
 
 Most of an orbit is off the screen when it is zoomed in. So from 3x there is a map of the whole set, and from 1000x a second one, halfway on a logarithmic scale: at 1e20, it shows 1e10. A rectangle on each map marks the next one, or the screen. It is a circle when the rectangle would be less than 1/50 of the map.
 
@@ -69,7 +69,9 @@ Frames are kept until the next movie, so the way back needs no computing.
 
 ## Computing a Pixel
 
-The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a quad-double reference orbit, rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points, so inside tiny deep copies of the set, black pixels may never be proven. Those are followed for as long as the view stays. And short cycles are found by not skipping for 64 iterations after each checkpoint.
+The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a reference orbit in fixed point (`BigOrbit`), rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points, so inside tiny deep copies of the set, black pixels may never be proven. Those are followed for as long as the view stays. And short cycles are found by not skipping for 64 iterations after each checkpoint.
+
+There are two variants of the shader. Below pixels of 1e-30, `dz` and `dc` do not fit in a float32, so each has an exponent of its own, and so do points of the reference orbit that are very near 0. The exponent of `dz` is in the higher 12 bits of `ref_iter`. This arithmetic is in `WGSL_SCALED`, which `GpuAdaptiveBoard` also uses. It takes up to 40% longer, so ordinary views do without. Forced on those, it gives equally accurate pictures.
 
 After a million iterations, pixels that are not known yet are shown in black, but the picture is not done. The renderer finishes the margins, and then goes on for as long as the camera rests, using the GPU a quarter of the time, and only a twentieth when no more pixels get finished. It stops while the tab is hidden. Pixels that escape later get their color. Previews, margins and the frames of a movie stop at a million.
 

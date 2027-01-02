@@ -144,13 +144,14 @@ and debugging the different computation engines.
 ?board=ddz       # DDZhuoranBoard (CPU DD precision with rebasing)
 ?board=gpuz      # GpuZhuoranBoard (GPU DD precision with rebasing)
 ?board=qdz       # QDZhuoranBoard (CPU QD precision with rebasing)
-?board=gpua      # GpuAdaptiveBoard (GPU QD precision with adaptive scaling)
+?board=bigz      # BigZhuoranBoard (the same with a BigInt reference, for any depth)
+?board=gpua      # GpuAdaptiveBoard (GPU, BigInt reference, adaptive scaling)
 ?board=qdcpu     # QDCpuBoard (CPU QD precision, no perturbation; for testing)
 ```
 
 **When to use each board (auto-selection heuristics):**
 - GPU path (if available): `gpu` for shallow (pixel size > ~1e-5), `gpuz` for medium (pixel size > ~1e-30), `gpua` for ultra-deep (pixel size <= ~1e-30).
-- CPU fallback: `cpu` for shallow (pixel size > ~1e-15), `ddz` for medium (pixel size > ~1e-30), `qdz` for ultra-deep (pixel size <= ~1e-30).
+- CPU fallback: `cpu` for shallow (pixel size > ~1e-15), `ddz` for medium (pixel size > ~1e-30), `qdz` for ultra-deep (pixel size > ~1e-58), `bigz` below.
 - `qdcpu` is not auto-selected; use only when you want direct QD iteration (slower, stricter epsilon) for testing.
 
 ### `inherit` - Parent-to-Child Inheritance

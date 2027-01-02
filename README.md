@@ -18,6 +18,7 @@ Written by David Bau as a Javascript example in 2009; updated in 2020
 to handle high device pixel ratios, show orbits, and calculate
 periodicity. Updated again in 2024 to add double-double (DD) precision for zooms to 10^30.
 Updated in 2025 to add GPU support and quad-double (QD) precision for zooms beyond 10^60.
+Updated in 2027 to zoom to 10^290, with BigInt reference orbits.
 
 This project is an experiment in
 [vibe coding](https://davidbau.com/archives/2025/12/16/vibe_coding.html), using

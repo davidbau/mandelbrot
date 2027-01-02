@@ -13,6 +13,9 @@ const { smoothFraction, packResults, packedBuffers, unpackChanges, CycleStore } 
   ${part(/^function packedBuffers[\s\S]*?^\}/m)}
   ${part(/^function unpackChanges[\s\S]*?^\}/m)}
   ${part(/^function toQDc[\s\S]*?^\}/m)}
+  ${part(/^function realPart.*$/m)}
+  ${part(/^function imaginaryPart.*$/m)}
+  ${part(/^function lengthen[\s\S]*?^\}/m)}
   ${part(/^class CycleStore[\s\S]*?^\}/m)}
   return { smoothFraction, packResults, packedBuffers, unpackChanges, CycleStore };`)();
 

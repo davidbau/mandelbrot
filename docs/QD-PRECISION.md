@@ -4,6 +4,8 @@ While double-double (DD) precision (~31 decimal digits) handles zooms up to 10^3
 
 This implementation follows the naming conventions of Hida, Li, and Bailey's QD library.
 
+Coordinates of views with pixels below about 1e-45 have more than four doubles (`coordinateFor()`). The `toQD` functions accept those, and then compute in fixed point with BigInt. The reference orbits of `GpuAdaptiveBoard`, `GlAdaptiveBoard` and explore mode are in fixed point at any depth, because that is about 4 times as fast. `QDZhuoranBoard` keeps quad-doubles, as an independent check.
+
 ## When QD Precision Is Needed
 
 The explorer automatically selects the appropriate board type based on zoom level:
@@ -12,7 +14,8 @@ The explorer automatically selects the appropriate board type based on zoom leve
 |------------|------------------|------------------|-----------|
 | z < 10^7   | GpuBoard         | CpuBoard         | float32/64 direct |
 | 10^7 - 10^30 | GpuZhuoranBoard | PerturbationBoard | float32/64 perturbation, DD reference |
-| > 10^30   | GpuAdaptiveBoard | QDZhuoranBoard  | float32/64 perturbation, QD reference (~62 digits) |
+| > 10^30   | GpuAdaptiveBoard | QDZhuoranBoard  | float32/64 perturbation, BigInt (GPU) or QD (CPU) reference |
+| > 10^58   | GpuAdaptiveBoard | BigZhuoranBoard | float32/64 perturbation, BigInt reference |
 
 ## The Quad-Double Representation
 

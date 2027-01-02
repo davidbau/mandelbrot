@@ -8,11 +8,11 @@ const path = require('path');
 const source = fs.readFileSync(path.join(__dirname, '../../index.html'), 'utf8');
 const part = pattern => source.match(pattern)[0];
 const math = source.match(/^<script id="mathCode">([\s\S]*?)<\/script>/m)[1];
-const { ExploreCamera, ExploreColors, toQDSub, qdToNumber } = new Function(`
+const { ExploreCamera, ExploreColors, MIN_PIXEL, toQDSub, qdToNumber } = new Function(`
   ${math}
   ${part(/^class ExploreCamera[\s\S]*?^\}/m)}
   ${part(/^class ExploreColors[\s\S]*?^\}/m)}
-  return { ExploreCamera, ExploreColors, toQDSub, qdToNumber };`)();
+  return { ExploreCamera, ExploreColors, MIN_PIXEL, toQDSub, qdToNumber };`)();
 
 const difference = (a, b) => qdToNumber(toQDSub(a, b));
 
@@ -52,13 +52,13 @@ describe('ExploreCamera', () => {
   });
 
   test('zoom stops at both limits', () => {
-    const camera = new ExploreCamera(0, 0, 1e-29, 0.01);
+    const camera = new ExploreCamera(0, 0, 1e-289, 0.01);
     camera.zoom(1e6, 100, 100);
-    expect(camera.pixel).toBe(ExploreCamera.MIN_PIXEL);
+    expect(camera.pixel).toBe(MIN_PIXEL);
     const { re } = camera;
     camera.zoom(2, 100, 100);
     expect(camera.re).toEqual(re);  // It does not drift at the limit
-    camera.zoom(1e-40, 0, 0);
+    camera.zoom(1e-300, 0, 0);
     expect(camera.pixel).toBe(0.01);
   });
 
