@@ -201,13 +201,13 @@ describe('A frame of the zoom-out movie', () => {
 describe('The end of the reference orbit', () => {
   const ExploreOrbit = new Function(`
     ${math}
-    ${part(/^const QDReferenceOrbitMixin[\s\S]*?^\};/m)}
+    ${part(/^const BigReferenceOrbitMixin[\s\S]*?^\};/m)}
     ${part(/^class ExploreOrbit[\s\S]*?^\}/m)}
     return ExploreOrbit;`)();
   const LEAST_JUMP = ExploreOrbit.LEAST_JUMP;
   const fill = (re, im) => {
     ExploreOrbit.MAX_POINTS = LEAST_JUMP + 5000;  // To save time
-    const orbit = new ExploreOrbit(2, [re, 0, 0, 0], [im, 0, 0, 0]);
+    const orbit = new ExploreOrbit(2, [re, 0, 0, 0], [im, 0, 0, 0], 1e-20);
     orbit.extend(1e9, Infinity);
     return orbit;
   };
@@ -224,8 +224,8 @@ describe('The end of the reference orbit', () => {
     const orbit = fill(0, 1e-3 + 0.999);  // Near i, until rounding makes it leave or not
     const wandering = fill(-1.9, 0);      // Chaotic
     for (const { jump, refIterations: last, ...rest } of [orbit, wandering]) {
-      const o = rest.qdRefOrbit;
-      const distance = i => Math.hypot(...[0, 4].map(at => o[last][at] - o[i][at]));
+      const o = rest.bigRefOrbit;
+      const distance = i => Math.hypot(...[0, 1].map(at => o[last][at] - o[i][at]));
       let least = Infinity;
       for (let i = 1; i <= last - LEAST_JUMP; i++) least = Math.min(least, distance(i));
       expect(Math.abs(distance(jump.to) - least)).toBeLessThan(1e-15);

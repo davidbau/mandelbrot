@@ -221,7 +221,6 @@ describe('Board Serialization', () => {
         groundTruth: groundTruthState,
         restored: restoredState,
         comparison,
-        serializedSize: JSON.stringify(serialized).length,
       };
     }, { typeName: boardTypeName, loc: TEST_LOCATION, dims: SMALL_GRID, totalIters: TOTAL_ITERATIONS, serializeAt: SERIALIZE_AT });
   }
@@ -674,7 +673,6 @@ describe('Board Serialization', () => {
             bigMismatches,
             mismatchDetails,
           },
-          serializedSize: JSON.stringify(serialized).length,
           hasGpuPixelData: !!serialized.gpuPixelData,
         };
       }, { gpuTypeName: boardTypeName, cpuTypeName: cpuEquivalentName, loc: TEST_LOCATION, dims: SMALL_GRID, totalIters: TOTAL_ITERATIONS, serializeAt: SERIALIZE_AT });
@@ -884,7 +882,7 @@ describe('Board Serialization', () => {
       expect(result.refOrbitLength).toBeGreaterThan(0);
     }, TEST_TIMEOUT);
 
-    test('GpuAdaptiveBoard serialized data contains QD reference orbit', async () => {
+    test('GpuAdaptiveBoard serialized data contains the reference orbit', async () => {
       const result = await page.evaluate(async ({ loc, dims }) => {
         const config = {
           dimsWidth: dims.width,
@@ -923,12 +921,9 @@ describe('Board Serialization', () => {
 
         return {
           hasGpuPixelData: 'gpuPixelData' in serialized,
-          hasQdRefOrbit: 'qdRefOrbit' in serialized,
-          hasRefC_qd: 'refC_qd' in serialized,
-          hasRefIterations: 'refIterations' in serialized,
           hasInitialScale: 'initialScale' in serialized,
           type: serialized.type,
-          qdRefOrbitLength: serialized.qdRefOrbit?.length,
+          refOrbitLength: serialized.bigRefOrbit?.length,
         };
       }, { loc: TEST_LOCATION, dims: SMALL_GRID });
 
@@ -939,12 +934,9 @@ describe('Board Serialization', () => {
 
       expect(result.error).toBeUndefined();
       expect(result.hasGpuPixelData).toBe(true);
-      expect(result.hasQdRefOrbit).toBe(true);
-      expect(result.hasRefC_qd).toBe(true);
-      expect(result.hasRefIterations).toBe(true);
       expect(result.hasInitialScale).toBe(true);
       expect(result.type).toBe('GpuAdaptiveBoard');
-      expect(result.qdRefOrbitLength).toBeGreaterThan(0);
+      expect(result.refOrbitLength).toBeGreaterThan(0);
     }, TEST_TIMEOUT);
   });
 });

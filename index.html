@@ -8527,6 +8527,72 @@ const QDReferenceOrbitMixin = (Base) => class extends Base {
   }
 };
 
+// The same in fixed point, as precise as the pixels need. Used by the deep boards on the GPU,
+// and by explore mode. QDZhuoranBoard does not, so that it can check them.
+const BigReferenceOrbitMixin = (Base) => class extends Base {
+  initBigReferenceOrbit(re, im, pixel) {
+    this.orbit = new BigOrbit(re, im, this.config.exponent, bitsFor(pixel));
+    this.refOrbitEscaped = false;
+    this.refIterations = 1;
+    // Each point is [re, im] as doubles, and then in fixed point
+    this.bigRefOrbit = [[0, 0, 0n, 0n], this.newPoint()];
+    this.rebuildThreading();
+  }
+
+  newPoint() {
+    const { re, im, bits } = this.orbit;
+    return [bigToDouble(re, bits), bigToDouble(im, bits), re, im];
+  }
+
+  // For a board that moved to another worker
+  restoreReferenceOrbit({ bigRefOrbit, refOrbitEscaped }) {
+    this.bigRefOrbit = bigRefOrbit;
+    this.refIterations = bigRefOrbit.length - 1;
+    this.refOrbitEscaped = refOrbitEscaped;
+    [, , this.orbit.re, this.orbit.im] = bigRefOrbit.at(-1);
+    this.rebuildThreading();
+  }
+
+  rebuildThreading() {
+    this.threading = new ReferenceOrbitThreading(
+      10000 * this.epsilon, (i, j) => this.refDifference(i, j));
+    for (const point of this.bigRefOrbit) this.addThreadingPoint(point);
+  }
+
+  addThreadingPoint(point) { this.threading.addPoint(point[0], point[1]); }
+
+  getRefReal(point) { return point[0]; }
+  getRefImag(point) { return point[1]; }
+  getRefOrbit(iter) { return this.bigRefOrbit[iter]; }
+  getRefOrbitLength() { return this.bigRefOrbit.length; }
+
+  // Reference point i minus point j, as doubles
+  refDifference(i, j) {
+    const { bits } = this.orbit, a = this.bigRefOrbit[i], b = this.bigRefOrbit[j];
+    return [bigToDouble(a[2] - b[2], bits), bigToDouble(a[3] - b[3], bits)];
+  }
+
+  // z = ref + dz, as the quad-doubles [re0...re3, im0...im3]
+  refDzNative(ref, dzr, dzi) {
+    const { bits } = this.orbit;
+    return [[ref[2], dzr], [ref[3], dzi]].flatMap(([z, dz]) =>
+      bigToDoubles(z + doubleToBig(dz, bits), bits, 4));
+  }
+
+  extendReferenceOrbit() {
+    const [re, im] = this.bigRefOrbit[this.refIterations];
+    if (re * re + im * im > 1e10) {
+      this.refOrbitEscaped = true;
+      return;
+    }
+    this.orbit.step();
+    const point = this.newPoint();
+    this.bigRefOrbit.push(point);
+    this.refIterations++;
+    this.addThreadingPoint(point);
+  }
+};
+
 // Base class for CPU-based Zhuoran perturbation boards (DD and QD precision)
 // Subclasses implement precision-specific reference orbit computation
 class CpuZhuoranBaseBoard extends Board {
@@ -8979,7 +9045,6 @@ class DDZhuoranBoard extends DDReferenceOrbitMixin(CpuZhuoranBaseBoard) {
 
 // QD-precision implementation of CpuZhuoranBaseBoard
 // Provides higher precision (~212 bits) reference for very deep zooms
-// Uses QDReferenceOrbitMixin for reference orbit computation
 class QDZhuoranBoard extends QDReferenceOrbitMixin(CpuZhuoranBaseBoard) {
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
@@ -13499,14 +13564,11 @@ class GlZhuoranBoard extends DDReferenceOrbitMixin(GlPerturbationBaseBoard) {
 }
 // WebGL2 adaptive perturbation board using QD precision reference orbit
 // For extreme deep zoom when DD precision is insufficient
-class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
+class GlAdaptiveBoard extends BigReferenceOrbitMixin(GlPerturbationBaseBoard) {
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
 
-    // Initialize QD reference orbit
-    const refReQD = toQD(re);
-    const refImQD = toQD(im);
-    this.initQDReferenceOrbit([...refReQD, ...refImQD]);
+    this.initBigReferenceOrbit(re, im, this.pix);
 
     // Initialize per-pixel perturbation data with adaptive scaling
     this.initPixels(size, re, im);
@@ -13961,13 +14023,12 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
     const firstIter = startRow * texWidth / 2;
     const data = new Float32Array(texWidth * (rowsNeeded - startRow) * 4);
     for (let i = firstIter; i < refLen; i++) {
-      const orbit = this.qdRefOrbit[i];
+      const point = this.bigRefOrbit[i];
       const texelIdx = (i - firstIter) * 2;
 
       const dataIdx1 = texelIdx * 4;
-      // Sum QD components to get f32 value for ref orbit
-      data[dataIdx1 + 0] = orbit ? orbit[0] + orbit[1] + orbit[2] + orbit[3] : 0;
-      data[dataIdx1 + 1] = orbit ? orbit[4] + orbit[5] + orbit[6] + orbit[7] : 0;
+      data[dataIdx1 + 0] = point[0];
+      data[dataIdx1 + 1] = point[1];
       data[dataIdx1 + 2] = next[i];
       data[dataIdx1 + 3] = delta[i * 2];
 
@@ -13990,8 +14051,8 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
     const base = await super.serialize();
     return {
       ...base,
-      refC_qd: this.refC_qd,
-      qdRefOrbit: this.qdRefOrbit,
+      bigRefOrbit: this.bigRefOrbit,
+      refOrbitEscaped: this.refOrbitEscaped,
       initialScale: this.initialScale,
       pixelScale: Array.from(this.pixelScale)
     };
@@ -14022,13 +14083,7 @@ class GlAdaptiveBoard extends QDReferenceOrbitMixin(GlPerturbationBaseBoard) {
       board.cMaxRe = serialized.cMaxRe;
       board.cMaxIm = serialized.cMaxIm;
 
-      if (serialized.refC_qd) {
-        board.refC_qd = serialized.refC_qd;
-      }
-      if (serialized.qdRefOrbit) {
-        board.qdRefOrbit = serialized.qdRefOrbit;
-        board.refIterations = serialized.qdRefOrbit.length;
-      }
+      board.restoreReferenceOrbit(serialized);
       if (serialized.initialScale !== undefined) {
         board.initialScale = serialized.initialScale;
       }
@@ -15169,8 +15224,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
  *
  * See docs/ADAPTIVE-SCALING.md for full mathematical derivation.
  */
-// Uses QDReferenceOrbitMixin for reference orbit computation
-class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
+class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   static BYTES_PER_PIXEL = 84;  // The 21 fields of PixelState in the shader
   static STRIDE = 21;           // i32/f32 fields per pixel
 
@@ -15178,10 +15232,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     super(k, size, re, im, config, id, inheritedData);
     this.effort = 20;  // Doubled to reduce batch sizes after GPU readback improvements
 
-    // Initialize QD reference orbit (refC_qd, qdRefOrbit, threading, etc.)
-    const refReQD = toQD(re);
-    const refImQD = toQD(im);
-    this.initQDReferenceOrbit([...refReQD, ...refImQD]);
+    this.initBigReferenceOrbit(re, im, this.pixelSize);
 
     // Initialize per-pixel perturbation data (sets initialScale and pixelScale)
     this.initPixels(size, re, im);
@@ -15194,7 +15245,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   }
 
   // get it(), set it() inherited from GpuZhuoranBaseBoard
-  // extendReferenceOrbit() inherited from QDReferenceOrbitMixin
+  // extendReferenceOrbit() inherited from BigReferenceOrbitMixin
 
   // Upload combined ref orbit + threading to iters buffer
   async uploadIters() {
@@ -15224,12 +15275,11 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       const itersF32 = new Float32Array(count * 5);
       for (let i = 0; i < count; i++) {
         const orbitIdx = startIdx + i;
-        const ref = this.qdRefOrbit[orbitIdx];
+        const ref = this.bigRefOrbit[orbitIdx];
 
         const idx = i * 5;
-        // Sum QD components to get f32 value for ref orbit
-        itersF32[idx + 0] = ref ? ref[0] + ref[1] + ref[2] + ref[3] : 0;  // ref_re
-        itersF32[idx + 1] = ref ? ref[4] + ref[5] + ref[6] + ref[7] : 0;  // ref_im
+        itersF32[idx + 0] = ref[0];                   // ref_re
+        itersF32[idx + 1] = ref[1];                   // ref_im
         itersF32[idx + 2] = next[orbitIdx];           // thread_next
         itersF32[idx + 3] = delta[orbitIdx * 2];      // thread_delta_re
         itersF32[idx + 4] = delta[orbitIdx * 2 + 1];  // thread_delta_im
@@ -15405,7 +15455,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   readZ(pixelU32, pixelF32, record) {
     const refIter = pixelU32[record + 4];
     const unit = Math.pow(2, new Int32Array(pixelU32.buffer)[record + 15]);
-    const ref = this.qdRefOrbit[Math.min(refIter, this.qdRefOrbit.length - 1)];
+    const ref = this.bigRefOrbit[Math.min(refIter, this.refIterations)];
     return this.refDzNative(ref, pixelF32[record + 7] * unit, pixelF32[record + 8] * unit);
   }
 
@@ -16102,10 +16152,7 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
     return {
       ...(await super.serialize()),
       gpuPixelData: gpuPixelData ? new Uint8Array(gpuPixelData) : null,
-      // QD reference orbit state
-      qdRefOrbit: this.qdRefOrbit,
-      refC_qd: this.refC_qd,
-      refIterations: this.refIterations,
+      bigRefOrbit: this.bigRefOrbit,
       refOrbitEscaped: this.refOrbitEscaped,
       refOrbitLoop: this.refOrbitLoop,
       // Per-pixel adaptive scaling
@@ -16156,20 +16203,13 @@ class GpuAdaptiveBoard extends QDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         await board.writePixelBuffer(pixelData);
       }
 
-      // Restore QD reference orbit state
-      board.qdRefOrbit = serialized.qdRefOrbit || [];
-      board.refC_qd = serialized.refC_qd || new Array(8).fill(0);
-      board.refIterations = serialized.refIterations || 1;
-      board.refOrbitEscaped = serialized.refOrbitEscaped || false;
+      board.restoreReferenceOrbit(serialized);
       board.refOrbitLoop = serialized.refOrbitLoop;
 
       // Restore per-pixel adaptive scaling
       if (serialized.initialScale !== undefined) {
         board.initialScale = serialized.initialScale;
       }
-
-      // Rebuild threading structure from restored reference orbit
-      board.rebuildQDThreading();
 
       // Restore Board state
       board.it = serialized.it;
@@ -16492,16 +16532,12 @@ class FractalWorker {
         `pixel=${pixelSize.toExponential(3)}`
       );
 
-      // Log refC_qd at full precision for deep zoom boards
+      // Log the center at full precision for deep zoom boards
       // to debug click vs URL differences
-      if (board.refC_qd && pixelSize < 1e-45) {
-        const refReQD = [board.refC_qd[0], board.refC_qd[1],
-          board.refC_qd[2], board.refC_qd[3]];
-        const refImQD = [board.refC_qd[4], board.refC_qd[5],
-          board.refC_qd[6], board.refC_qd[7]];
+      if (pixelSize < 1e-45) {
         const digits = Math.ceil(-Math.log10(pixelSize)) + 3;
-        console.log(`  refC_qd: (${qdToDecimalString(refReQD, digits)}, ` +
-          `${qdToDecimalString(refImQD, digits)})`);
+        console.log(`  center: (${qdToDecimalString(board.re, digits)}, ` +
+          `${qdToDecimalString(board.im, digits)})`);
       }
 
         // Send board type info once on creation
@@ -16790,21 +16826,21 @@ class FractalWorker {
 //
 // It has at most MAX_POINTS. Pixels that still need more go from the last point back to an
 // earlier one that is almost the same, so they have no such limit.
-class ExploreOrbit extends QDReferenceOrbitMixin(Object) {
+class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
   static MAX_POINTS = (1 << 20) - 1;
   static LEAST_JUMP = 1 << 16;  // A short way back would leave no room to skip iterations
   static NEGLIGIBLE = 1e-37;    // Less than a float32 can tell from 0 in the deepest view
 
-  constructor(exponent, re, im) {
+  constructor(exponent, re, im, pixel) {
     super();
     this.jump = null;           // Once it is full: the point to go to, and the difference
     this.config = { exponent };
     this.re = re;
     this.im = im;
-    this.initQDReferenceOrbit([...re, ...im]);
+    this.initBigReferenceOrbit(re, im, pixel);
   }
 
-  rebuildQDThreading() {}
+  rebuildThreading() {}
   addThreadingPoint() {}
 
   // Whether pixels at the last point must wait for the next one
@@ -16825,12 +16861,12 @@ class ExploreOrbit extends QDReferenceOrbitMixin(Object) {
   // the same leaves most room to skip.
   findJump() {
     const { LEAST_JUMP, NEGLIGIBLE } = ExploreOrbit;
-    const last = this.refIterations, [re, , , , im] = this.getRefOrbit(last);
+    const last = this.refIterations, [re, im] = this.getRefOrbit(last);
     let nearest = null, least = Infinity;
     for (let to = 1; to <= last - LEAST_JUMP && least > NEGLIGIBLE; to++) {
       const z = this.getRefOrbit(to);
-      // The first double of each is enough to rule out nearly all points
-      if (Math.abs(re - z[0]) > least + 1e-15 || Math.abs(im - z[4]) > least + 1e-15) continue;
+      // Doubles are enough to rule out nearly all points
+      if (Math.abs(re - z[0]) > least + 1e-15 || Math.abs(im - z[1]) > least + 1e-15) continue;
       const delta = this.refDifference(last, to);
       const distance = Math.hypot(...delta);
       if (distance < least) {
@@ -17873,14 +17909,15 @@ class ExploreRenderer {
     });
   }
 
-  // Keep the reference orbit while it is near enough, because a deep one is slow to compute.
+  // Keep the reference orbit while it is near and precise enough, because a deep one is slow
+  // to compute.
   prepareReference(space, layer) {
     const radius = Math.hypot(layer.width, layer.height) / 2 * layer.pixel;
     const distance = this.orbit ? Math.hypot(
       qdToNumber(toQDSub(layer.re, this.orbit.re)),
       qdToNumber(toQDSub(layer.im, this.orbit.im))) : Infinity;
-    if (distance > 3 * radius) {
-      this.orbit = new ExploreOrbit(this.exponent, layer.re, layer.im);
+    if (distance > 3 * radius || this.orbit.orbit.bits < bitsFor(layer.pixel)) {
+      this.orbit = new ExploreOrbit(this.exponent, layer.re, layer.im, layer.pixel);
       this.uploadedPoints = 0;
       this.picture.forgetReference();
       this.margin.forgetReference();
@@ -18344,6 +18381,66 @@ function qdToNumber(o) {
 function qdToDD(o) {
   const v = toQD(o);
   return [v[0], v[1] + v[2] + v[3]];
+}
+
+// Fixed-point numbers: a BigInt n with some number of bits stands for n / 2^bits. JavaScript
+// multiplies them about five times as fast as quad-doubles, and they can be as long as needed.
+
+// Bits for an orbit whose neighbors are this far apart. Its rounding errors grow as fast as
+// the differences between pixels, so they stay 2^64 times smaller.
+function bitsFor(pixel) {
+  return Math.max(256, 64 * Math.ceil(1 - Math.log2(pixel) / 64));
+}
+
+function doubleToBig(x, bits) {
+  if (x === 0) return 0n;
+  if (Math.abs(x) < 2 ** -500) return doubleToBig(x * 2 ** 500, bits - 500);
+  const exponent = Math.floor(Math.log2(Math.abs(x))) - 53;
+  const mantissa = BigInt(x * 2 ** -exponent);  // Exact, since it has 54 bits
+  const shift = bits + exponent;
+  return shift >= 0 ? mantissa << BigInt(shift) : mantissa >> BigInt(-shift);
+}
+
+function bigToDouble(n, bits) {
+  const x = Number(n);
+  if (!isFinite(x)) return bigToDouble(n >> 500n, bits - 500);
+  return x * 2 ** -500 * 2 ** (500 - bits);  // 2^-bits may not fit in a double
+}
+
+// A sum of doubles, like a quad-double
+function doublesToBig(doubles, bits) {
+  return doubles.reduce((sum, x) => sum + doubleToBig(x, bits), 0n);
+}
+
+function bigToDoubles(n, bits, count) {
+  return Array.from({ length: count }, () => {
+    const x = bigToDouble(n, bits);
+    n -= doubleToBig(x, bits);
+    return x;
+  });
+}
+
+// The orbit z -> z^exponent + c, starting at z = c, in fixed point
+class BigOrbit {
+  // re and im are doubles, or sums of them as arrays
+  constructor(re, im, exponent, bits) {
+    this.exponent = exponent;
+    this.bits = bits;
+    this.shift = BigInt(bits);
+    this.re = this.cRe = doublesToBig([re].flat(), bits);
+    this.im = this.cIm = doublesToBig([im].flat(), bits);
+  }
+
+  step() {
+    const { re, im, shift } = this;
+    let powerRe = (re + im) * (re - im) >> shift, powerIm = 2n * re * im >> shift;
+    for (let n = 2; n < this.exponent; n++) {
+      [powerRe, powerIm] = [
+        powerRe * re - powerIm * im >> shift, powerRe * im + powerIm * re >> shift];
+    }
+    this.re = powerRe + this.cRe;
+    this.im = powerIm + this.cIm;
+  }
 }
 
 // Convert a float64 to its exact BigInt representation, scaled by 10^scale.
