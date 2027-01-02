@@ -241,6 +241,48 @@ describe('The end of the reference orbit', () => {
   });
 });
 
+describe('PointOrbit', () => {
+  const PointOrbit = new Function(`
+    ${math}
+    ${part(/^class PointOrbit[\s\S]*?^\}/m)}
+    return PointOrbit;`)();
+  const follow = (re, im, exponent = 2, steps = 200000) => {
+    const orbit = new PointOrbit([re, 0, 0, 0, im, 0, 0, 0], exponent);
+    while (!orbit.done && steps-- > 0) orbit.stepAndJudge();
+    return orbit;
+  };
+
+  test('counts the iterations until it escapes', () => {
+    for (const [re, im, exponent] of [[1, 1, 2], [0.3, 0.02, 2], [0.7, 0.7, 3], [3, 0, 2]]) {
+      let r = re, j = im, count = 1;
+      while (r * r + j * j <= 4) {
+        let [pr, pj] = [r, j];
+        for (let n = 1; n < exponent; n++) [pr, pj] = [pr * r - pj * j, pr * j + pj * r];
+        [r, j] = [pr + re, pj + im];
+        count++;
+      }
+      const orbit = follow(re, im, exponent);
+      expect(orbit.escaped).toBe(true);
+      expect(orbit.iterations).toBe(count);
+    }
+  });
+
+  test('finds the shortest period of a point inside', () => {
+    for (const [re, im, period] of [[-0.1, 0.1, 1], [-1.05, 0.05, 2], [-0.12, 0.75, 3],
+      [-1.31, 0, 4], [-1.7549, 0, 3], [0.282, 0.53, 4]]) {
+      const orbit = follow(re, im);
+      expect(orbit.inside).toBe(true);
+      expect(orbit.cycle.period).toBe(period);
+    }
+  });
+
+  test('takes no point as inside without a proof', () => {
+    // Just outside 1/4 it takes pi / sqrt(1e-9) iterations to escape, and looks like a cycle
+    expect(follow(0.25 + 1e-9, 0).iterations / (Math.PI / Math.sqrt(1e-9))).toBeCloseTo(1, 2);
+    expect(follow(-2, 0).done).toBe(false);
+  });
+});
+
 describe('The layers of explore mode', () => {
   const { ExploreRenderer, ExploreLayer } = new Function(`
     ${math}

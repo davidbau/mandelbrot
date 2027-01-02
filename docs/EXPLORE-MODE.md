@@ -12,6 +12,7 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 | Zoom out to the whole set, and back | **M** |
 | See the center, the iterations and how much is finished, or copy a link | Point at the zoom in the corner, or tap it |
 | Change colors | **T** (Shift-**T** for reverse) |
+| See the point under the mouse, its orbit, and maps of where you are | Press **Alt**, **Cmd** or **Ctrl** alone, or **C** |
 | Leave | **Esc**, **Enter** or the × (on touch screens, anywhere near it) |
 
 It starts at the most zoomed-in visible view, and when you leave, the grid shows a path of views to where you ended, each zoomed in 5 times as far as the one before. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
@@ -26,6 +27,7 @@ It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have
 - **`ExploreCamera`** (page): the visible region. The center is in quad-double precision.
 - **`ExploreColors`** (page): turns a histogram into a table of colors.
 - **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Iterations shows the smallest count among unfinished pixels in the layer being computed. It is gray for a preview, because the finer layer that replaces it starts again from 0. Once all pixels finish, the panel shows the deepest iteration reached.
+- **`ExplorePoint`** (page): what the point under the mouse does, and the maps, see below.
 - **`ExploreRenderer`** (worker): computes layers with WebGPU and draws them on the canvas.
 
 The renderer has a worker of its own, so a deep reference orbit never delays the mouse. The page tells it where the camera is, once per frame.
@@ -42,6 +44,16 @@ Copying happens only between pixels at the *same point c*. Nothing is guessed fr
 Pixels that no layer knows yet get a guess: black, or the color of the number of iterations they did, as if they escaped right now. The shader adds up how much a small change of z grows along each orbit. Near an attracting cycle changes shrink, and outside the set they grow. In deep places all orbits grow at first, so a pixel counts as black until the growth is more than 0.5 times the doublings from the size of the view to the size of the set.
 
 In a comparison with the final picture, at seven places from 300 to 1.8e20, this was right for 96% of the unknown pixels on average, and for 87% in the worst case. Letting the neighbors of a pixel vote did not make it better. Always guessing black, or always a color, can be wrong for all of them. While less than a tenth of a layer is known, it makes no guesses.
+
+## The Point Under the Mouse
+
+Pressing Alt, Cmd or Ctrl alone shows it, and hides it again. `LoneKey` ignores the key when it is part of a shortcut, or held with a click. In the grid, the same keys hide the yellow boxes and orbits.
+
+`PointOrbit` follows the point on the page, in quad-double, for 5 ms per frame. So what it says does not depend on float32 or on how far the picture is. It calls a point inside only with the same certificate as the boards, and never gives up. A second one follows at 16 steps per frame and draws the yellow dots. When there is a cycle of up to 20,000 points, it is drawn in red.
+
+Most of an orbit is off the screen when it is zoomed in. So from 3x there is a map of the whole set, and from 1000x a second one, halfway on a logarithmic scale: at 1e20, it shows 1e10. A rectangle on each map marks the next one, or the screen. It is a circle when the rectangle would be less than 1/50 of the map.
+
+The worker computes the maps in the workspace of the margins, in turns with the picture, and sends the iteration counts. The page colors them, with fractions of their own. A map is computed again when the camera rests and is zoomed by more than 2 or moved by 0.3 of the map.
 
 ## The Zoom Out
 

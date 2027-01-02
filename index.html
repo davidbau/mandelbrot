@@ -78,6 +78,7 @@ canvas { vertical-align:bottom; cursor:crosshair; user-select: none; }
   user-select: none; }
 .zoomnum[href]:hover { text-decoration: underline; }
 body.hidemarks .overlay { opacity: 0; }
+.plain .rect, .plain .overlay { opacity: 0; }  /* See LoneKey */
 body.hidemarks #grid .zoomnum { opacity: 0; }
 body.hidemarks #grid .closebox { opacity: 0; }
 div a div.status { /* tooltips */
@@ -155,7 +156,7 @@ body.starting div#b_0:after { display: flex; position: absolute;
   transition: opacity 0.15s, transform 0.15s; pointer-events: auto; }
 #explore .explore-info dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px;
   margin: 0 0 8px; }
-#explore:has(.explore-open) .explore-hint { visibility: hidden; }
+#explore:has(.explore-open, .explore-point:not([hidden])) .explore-hint:not(.explore-waiting) { visibility: hidden; }
 #explore .explore-info dt { opacity: 0.65; }
 #explore .explore-info dd { margin: 0; direction: ltr; white-space: pre-line;
   overflow-wrap: anywhere; font-variant-numeric: tabular-nums; user-select: text; -webkit-user-select: text; }
@@ -167,6 +168,26 @@ body.starting div#b_0:after { display: flex; position: absolute;
   margin: 0 100px 0 -4px; padding: 2px 8px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, 0.15);
   color: white; font: inherit; cursor: pointer; }
 #explore .explore-info button:hover { background: rgba(255, 255, 255, 0.3); }
+/* The point under the mouse: its orbit, a label, and maps of where it is */
+#explore .explore-point { position: absolute; inset: 0; overflow: hidden; pointer-events: none;
+  color: yellow; font-size: 14px; line-height: 1.4; }
+#explore .explore-point[hidden] { display: none; }
+#explore .explore-tip { position: absolute; left: 0; top: 0; max-width: 60%; padding: 6px 10px;
+  border-radius: 8px; background: rgba(0, 0, 0, 0.75); color: white; white-space: pre-line;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums; text-align: start; }
+#explore .explore-tip[hidden] { display: none; }
+#explore .explore-maps { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 12px;
+  direction: ltr; }
+#explore .explore-map { position: relative; overflow: hidden; background: black;
+  outline: 1px solid rgba(255, 255, 255, 0.5); }
+#explore .explore-map[hidden] { display: none; }
+#explore .explore-map canvas { position: absolute; inset: 0; }
+#explore .explore-map div { position: absolute; box-sizing: border-box; border: 1px solid yellow;
+  box-shadow: 0 0 3px 1px black, inset 0 0 3px 1px black; transform: translate(-50%, -50%); }
+#explore .explore-map div.circle { border-radius: 50%; width: 18px; height: 18px;
+  border-width: 2px; }
+#explore .explore-map span { position: absolute; right: 4px; bottom: 1px;
+  text-shadow: 0 0 3px black; }
 #explore .closebox { right: 10px; top: 4px; color: white; text-shadow: 0 0 3px black;
   opacity: 0.6; }
 #explore .closebox:hover { opacity: 1; }
@@ -255,6 +276,7 @@ increased to create more precise displays</span>.
 <b>H</b> shrinks and <b>G</b> grows each window;
 <b>R</b> reopens midway windows;
 <b>C</b> recenters all;
+<b mac="&#8984;">Alt</b> alone hides or shows the yellow boxes and orbits;
 <b>T</b> changes color theme;
 <b>S</b> smooths the color bands;
 <b>P</b> replays how the picture filled in, <b>[</b> slower or <b>]</b> faster;
@@ -3757,6 +3779,32 @@ class URLHandler {
   }
 }
 
+// Calls a function when Alt, Cmd or Ctrl is pressed shortly and alone. Together with another
+// key or with the mouse, it is something else.
+class LoneKey {
+  static KEYS = ['Alt', 'Meta', 'Control'];
+  static TAP_MS = 400;
+
+  constructor(action) {
+    let pressed = null;
+    const on = (type, listener) =>
+      window.addEventListener(type, listener, { capture: true, passive: type === 'wheel' });
+    on('keydown', e => {
+      if (e.repeat) return;
+      const modifiers = e.altKey + e.metaKey + e.ctrlKey + e.shiftKey;
+      pressed = LoneKey.KEYS.includes(e.key) && modifiers === 1 ? e : null;
+    });
+    on('keyup', e => {
+      const tapped = pressed?.key === e.key && e.timeStamp - pressed.timeStamp < LoneKey.TAP_MS;
+      pressed = null;
+      if (!tapped) return;
+      e.preventDefault();  // In Windows, Alt opens a menu
+      action();
+    });
+    for (const type of ['pointerdown', 'wheel', 'blur']) on(type, () => { pressed = null; });
+  }
+}
+
 // Handles mouse clicks, keyboard commands, and touch events.
 class EventHandler {
   constructor(explorer) {
@@ -3770,6 +3818,11 @@ class EventHandler {
     document.onmousemove = this.onmousemove.bind(this);
     document.onmouseup = this.onmouseup.bind(this);
     document.body.onkeydown = this.onkeydown.bind(this);
+    new LoneKey(() => {
+      const { exploreMode } = this.explorer;
+      if (exploreMode.active) exploreMode.pointInfo.toggle();
+      else document.documentElement.classList.toggle('plain');
+    });
     document.body.onmouseover = this.onmouseover.bind(this);
   }
 
@@ -4929,6 +4982,12 @@ class ExploreColors {
   static OCTAVES = 24;        // The table covers log2(1 + iterations) from 0 to this
   static EASE_MS = 250;
 
+  // Where a smooth iteration count is in the table. The same as color_position() in WGSL.
+  static position(value) {
+    const { COUNT, OCTAVES } = ExploreColors;
+    return Math.min(Math.log2(value + 1) * COUNT / OCTAVES, COUNT - 1.001);
+  }
+
   constructor() {
     this.fractions = null;    // Per color, the fraction of escaped pixels up to it
     this.target = null;       // What fractions should become
@@ -5139,7 +5198,8 @@ class ExploreMode {
     this.element.innerHTML = `<canvas></canvas><div class="explore-hint"></div>
       <div class="closebox"></div>`;
     this.info = new ExploreInfo(() => this.url());
-    this.element.append(this.info.element);
+    this.pointInfo = new ExplorePoint(this);
+    this.element.append(this.pointInfo.element, this.info.element);
     document.body.append(this.element);
     this.canvas = this.element.querySelector('canvas');
     this.hint = this.element.querySelector('.explore-hint');
@@ -5148,6 +5208,7 @@ class ExploreMode {
 
     this.canvas.onpointerdown = e => this.onpointerdown(e);
     this.canvas.onpointermove = e => this.onpointermove(e);
+    this.canvas.onpointerleave = () => this.pointInfo.setMouse(null);
     this.canvas.onpointerup = this.canvas.onpointercancel = e => this.onpointerup(e);
     this.element.addEventListener('wheel', e => this.onwheel(e), { passive: false });
     // Safari reports a pinch on a trackpad this way. A pinch on a touch screen also has
@@ -5196,6 +5257,7 @@ class ExploreMode {
         break;
       case 'tourProgress': if (this.tour) Object.assign(this.tour, data.progress); break;
       case 'layer': this.onlayer?.(data.layer); break;
+      case 'map': this.pointInfo.setMap(data); break;
       case 'failed': this.fail(data.message); break;
     }
   }
@@ -5271,6 +5333,7 @@ class ExploreMode {
     this.camera = new ExploreCamera(
       re, im, this.pixelFor(size), 4 * this.pixelFor(this.config.firstsize));
     this.cameraChanged = true;
+    this.pointInfo.resize();
   }
 
   // A view of the grid fits inside the screen. Its size is its width.
@@ -5308,6 +5371,7 @@ class ExploreMode {
     const theme = this.config.colorThemesRGBA[this.config.theme];
     const colors = this.colors.advance(ms, theme, this.currentRegion()[0]);
     if (colors) this.worker.postMessage({ type: 'colors', colors }, [colors.buffer]);
+    this.pointInfo.update();
   }
 
   sendCamera(moving) {
@@ -5374,6 +5438,7 @@ class ExploreMode {
 
   // One pointer drags. With two, their middle drags, and the distance between them zooms.
   onpointermove(e) {
+    if (e.pointerType === 'mouse') this.pointInfo.setMouse(e);
     if (!this.pointers.has(e.pointerId)) return;
     if (this.tap) {
       const { x, y } = this.tap;
@@ -5444,6 +5509,7 @@ class ExploreMode {
       const direction = { arrowleft: [-1, 0], arrowright: [1, 0],
         arrowup: [0, 1], arrowdown: [0, -1] }[key];
       if (key === 'm' && !e.repeat) this.toggleTour();
+      if (key === 'c' && !e.repeat) this.pointInfo.toggle();
       if (!zoom && !direction) return;
       e.preventDefault();
       this.stopTour();
@@ -5457,6 +5523,347 @@ class ExploreMode {
   onfullscreenchange() {
     if (this.wasFullscreen && !document.fullscreenElement) this.stop();
     this.wasFullscreen = !!document.fullscreenElement;
+  }
+}
+
+// Follows one point c exactly, in quad-double, until it escapes or is proven to be inside.
+class PointOrbit {
+  static NEAR = 1e-6;         // Distance from the checkpoint that suggests a cycle
+  static LONGEST_CYCLE = 20000;  // It takes too long to find the shortest period of others
+
+  // c is [re0, re1, re2, re3, im0, im1, im2, im3]
+  constructor(c, exponent) {
+    this.c = c;
+    this.exponent = exponent;
+    this.z = c.slice();
+    this.iterations = 1;
+    this.escaped = false;
+    this.inside = false;
+    this.cycle = null;        // { z, period } of an inside point
+    this.checkpoint = c;
+    this.fibonacci = [1, 2];
+    this.confirming = false;
+    this.tracker = new AttractionTracker(1);
+    this.tracker.tracking[0] = TRACKING;
+    this.tracker.moveCheckpoint(0, 1);
+    this.tt = new Array(24);
+  }
+
+  get done() { return this.escaped || this.inside; }
+
+  step() {
+    const { z, c, tt, exponent } = this;
+    // The power so far is at 0 (re) and 4 (im)
+    for (let i = 0; i < 8; i++) tt[i] = z[i];
+    for (let n = 1; n < exponent; n++) {
+      arQdMul(tt, 8, tt[0], tt[1], tt[2], tt[3], z[0], z[1], z[2], z[3]);
+      arQdMul(tt, 12, tt[4], tt[5], tt[6], tt[7], z[4], z[5], z[6], z[7]);
+      arQdMul(tt, 16, tt[0], tt[1], tt[2], tt[3], z[4], z[5], z[6], z[7]);
+      arQdMul(tt, 20, tt[4], tt[5], tt[6], tt[7], z[0], z[1], z[2], z[3]);
+      arQdAdd(tt, 0, tt[8], tt[9], tt[10], tt[11], -tt[12], -tt[13], -tt[14], -tt[15]);
+      arQdAdd(tt, 4, tt[16], tt[17], tt[18], tt[19], tt[20], tt[21], tt[22], tt[23]);
+    }
+    arQdAdd(z, 0, tt[0], tt[1], tt[2], tt[3], c[0], c[1], c[2], c[3]);
+    arQdAdd(z, 4, tt[4], tt[5], tt[6], tt[7], c[4], c[5], c[6], c[7]);
+    this.iterations++;
+  }
+
+  advance(deadline) {
+    while (!this.done && performance.now() < deadline) {
+      for (let i = 0; i < 100 && !this.done; i++) this.stepAndJudge();
+    }
+  }
+
+  // The certificate of AttractionTracker, but it never gives up without a proof
+  stepAndJudge() {
+    const { z, tracker, checkpoint } = this;
+    if (z[0] * z[0] + z[4] * z[4] > 4) {
+      this.escaped = true;
+      return;
+    }
+    tracker.advance(0, z[0], z[4], this.exponent);
+    this.step();
+    const distance = Math.hypot(
+      z[0] - checkpoint[0] + z[1] - checkpoint[1], z[4] - checkpoint[4] + z[5] - checkpoint[5]);
+    const { der, curv } = tracker;
+    if (distance < PointOrbit.NEAR && isAttracting(distance, der[0], der[1], curv[0], curv[1])) {
+      if (this.confirming) {
+        this.inside = true;
+        this.findCycle(this.iterations - tracker.baseIter[0]);
+      } else {
+        this.confirming = true;
+        this.moveCheckpoint();
+      }
+    } else if (this.iterations >= this.fibonacci[1]) {
+      this.confirming = false;
+      this.moveCheckpoint();
+    }
+    while (this.fibonacci[1] <= this.iterations) {
+      this.fibonacci = [this.fibonacci[1], this.fibonacci[0] + this.fibonacci[1]];
+    }
+  }
+
+  moveCheckpoint() {
+    this.checkpoint = this.z.slice();
+    this.tracker.moveCheckpoint(0, this.iterations);
+  }
+
+  findCycle(period) {
+    if (period > PointOrbit.LONGEST_CYCLE) return;
+    this.cycle = shortestCycle(this.z, this.c, period, this.exponent);
+  }
+}
+
+// What explore mode shows about the point under the mouse: a label, the orbit as yellow dots,
+// and its cycle in red. Most of an orbit is outside the screen when it is zoomed in, so there
+// are also small maps: of the whole set, and halfway between that and the screen.
+class ExplorePoint {
+  static MAP_WIDTH = 220;     // In CSS pixels, at most...
+  static MAP_PART = 0.28;     // ...and this part of the screen
+  static WHOLE_FROM = 3;      // Zoom from which there is a map of the whole set...
+  static HALFWAY_FROM = 1000; // ...and one halfway
+  static CIRCLE_FROM = 50;    // Mark a place that is so much smaller than a map with a circle
+  static WALK_MS = 5;         // Time per frame to find out what happens to the point
+  static DOTS = 16;           // Steps of the orbit to draw per frame
+
+  constructor(mode) {
+    this.mode = mode;
+    this.mouse = null;        // Where the mouse is, as { clientX, clientY }
+    this.orbit = null;        // Goes ahead to find out what happens
+    this.dots = null;         // Follows it, as fast as is nice to see
+    this.element = document.createElement('div');
+    this.element.className = 'explore-point';
+    this.element.hidden = true;
+    this.element.innerHTML = '<canvas></canvas><div class="explore-maps"></div>' +
+      '<div class="explore-tip" hidden></div>';
+    this.canvas = this.element.querySelector('canvas');
+    this.tip = this.element.querySelector('.explore-tip');
+    this.maps = ['whole', 'halfway'].map(id => this.createMap(id));
+  }
+
+  createMap(id) {
+    const element = document.createElement('div');
+    element.className = `explore-map explore-${id}`;
+    element.hidden = true;
+    element.innerHTML = '<canvas></canvas><canvas></canvas><div></div><span></span>';
+    this.element.querySelector('.explore-maps').append(element);
+    const [picture, canvas] = element.querySelectorAll('canvas');
+    // camera is of the picture, and asked of the one that the worker computes
+    return { id, element, picture, canvas, mark: element.querySelector('div'),
+      label: element.querySelector('span'), camera: null, asked: null, values: null };
+  }
+
+  isOpen() { return !this.element.hidden; }
+
+  toggle() {
+    this.element.hidden = this.isOpen();
+    this.restart();
+  }
+
+  setMouse(mouse) {
+    this.mouse = mouse && { clientX: mouse.clientX, clientY: mouse.clientY };
+    this.restart();
+  }
+
+  // Forget the orbit. The next update() starts another one.
+  restart() {
+    if (!this.orbit) return;
+    this.orbit = this.dots = null;
+    for (const { canvas } of [this, ...this.maps]) {
+      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }
+
+  resize() {
+    const { width, height, ratio } = this.mode;
+    const { MAP_WIDTH, MAP_PART } = ExplorePoint;
+    this.restart();
+    this.canvas.width = width;
+    this.canvas.height = height;
+    const cssWidth = Math.min(MAP_WIDTH, MAP_PART * width / ratio);
+    const mapRatio = Math.min(2, ratio);
+    for (const map of this.maps) {
+      Object.assign(map, { camera: null, asked: null, values: null });
+      map.width = Math.round(cssWidth * mapRatio);
+      map.height = Math.round(cssWidth * mapRatio * height / width);
+      for (const canvas of [map.picture, map.canvas]) {
+        canvas.width = map.width;
+        canvas.height = map.height;
+      }
+      map.element.style.width = `${cssWidth}px`;
+      map.element.style.height = `${cssWidth * height / width}px`;
+    }
+  }
+
+  // Once per frame
+  update() {
+    if (!this.isOpen()) return;
+    const { mode } = this;
+    const moving = mode.moving !== false || mode.pointers.size > 0;
+    if (moving) this.restart();
+    this.updateMaps(moving);
+    const { mouse } = this;
+    this.tip.hidden = moving || !mouse;
+    if (this.tip.hidden) return;
+    if (!this.orbit) {
+      const { re, im, pixel } = mode.camera;
+      const [right, up] = mode.point(mouse);
+      const c = [...toQDAdd(re, right * pixel), ...toQDAdd(im, up * pixel)];
+      const digits = Math.max(0, 1 - Math.floor(Math.log10(pixel)));
+      const [r, i] = [c.slice(0, 4), c.slice(4)].map(x => qdToDecimalString(x, digits));
+      this.title = `c=${r}${i.startsWith('-') ? '' : '+'}${i}i`.replaceAll('-', '\u2212');
+      this.orbit = new PointOrbit(c, mode.config.exponent);
+      this.dots = new PointOrbit(c, mode.config.exponent);
+      this.draw(c, 'yellow');
+    }
+    this.followOrbit();
+    this.showTip();
+  }
+
+  followOrbit() {
+    const { orbit, dots } = this;
+    const wasInside = orbit.inside;
+    orbit.advance(performance.now() + ExplorePoint.WALK_MS);
+    for (let i = 0; i < ExplorePoint.DOTS && dots.iterations < orbit.iterations; i++) {
+      dots.step();
+      this.draw(dots.z, 'yellow');
+    }
+    if (!orbit.cycle || wasInside) return;
+    const around = new PointOrbit(orbit.c, orbit.exponent);
+    around.z = [...orbit.cycle.z];
+    for (let i = 0; i < orbit.cycle.period; i++) {
+      this.draw(around.z, 'red');
+      around.step();
+    }
+  }
+
+  // A dot at z, on the screen and on the maps
+  draw(z, color) {
+    const { camera, ratio } = this.mode;
+    this.drawDot(this.canvas, camera, z, color, 1.5 * ratio);
+    for (const { canvas, element, camera, width } of this.maps) {
+      if (element.hidden || !camera) continue;
+      this.drawDot(canvas, camera, z, color, 0.8 * width / parseFloat(element.style.width));
+    }
+  }
+
+  drawDot(canvas, { re, im, pixel }, z, color, radius) {
+    const offset = (center, at) => (z[at] - center[0] + (z[at + 1] - center[1]) +
+      (z[at + 2] - center[2])) / pixel;
+    const x = canvas.width / 2 + offset(re, 0), y = canvas.height / 2 - offset(im, 4);
+    if (x < 0 || y < 0 || x > canvas.width || y > canvas.height) return;
+    const context = canvas.getContext('2d');
+    context.fillStyle = color;
+    context.beginPath();
+    context.arc(x, y, radius, 0, 2 * Math.PI);
+    context.fill();
+  }
+
+  // Next to the mouse, on the side with more room
+  showTip() {
+    const { orbit, tip, mouse } = this;
+    const count = formatLargeInt(orbit.iterations);
+    const period = orbit.cycle?.period;
+    this.tip.textContent = this.title + (
+      orbit.escaped ? MSG.diverges_in_ + count :
+      !orbit.inside ? `\n${count}${MSG.iters}…` :
+      period > 1 ? MSG.after_ + count + MSG.period_ + formatLargeInt(period) :
+      MSG.converges_after_ + count);
+    const box = this.element.getBoundingClientRect();
+    const x = mouse.clientX - box.left, y = mouse.clientY - box.top;
+    const left = x > box.width / 2, above = y > box.height / 2;
+    tip.style.transform = `translate(${x + (left ? -16 : 16)}px, ${y + (above ? -16 : 16)}px)
+      translate(${left ? -100 : 0}%, ${above ? -100 : 0}%)`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Maps
+
+  updateMaps(moving) {
+    const { camera, config, width } = this.mode;
+    const [whole, halfway] = this.maps;
+    // What the screen shows, if it were a map
+    const here = { re: camera.re, im: camera.im, pixel: camera.pixel * width / whole.width };
+    const all = { re: config.firstrQD, im: config.firstjQD,
+      pixel: this.mode.pixelFor(config.firstsize) * width / whole.width };
+    const zoom = all.pixel / here.pixel;
+    const middle = { ...here, pixel: all.pixel / Math.sqrt(zoom) };
+    this.show(whole, zoom >= ExplorePoint.WHOLE_FROM, all, moving);
+    this.show(halfway, zoom >= ExplorePoint.HALFWAY_FROM, middle, moving);
+    this.markPlace(halfway, here);
+    this.markPlace(whole, halfway.element.hidden ? here : halfway.camera ?? middle);
+  }
+
+  // Where a place is on a map, in map pixels right of the center and above it
+  offset(map, camera, place) {
+    return [qdToNumber(toQDSub(toQD(place.re), toQD(camera.re))) / camera.pixel,
+      qdToNumber(toQDSub(toQD(place.im), toQD(camera.im))) / camera.pixel];
+  }
+
+  // A map stays while it suits the place about as well as a new one would
+  suits(map, camera, wanted) {
+    if (!camera) return false;
+    const [right, up] = this.offset(map, camera, wanted);
+    return Math.abs(Math.log2(camera.pixel / wanted.pixel)) < 1 &&
+      Math.abs(right) < 0.3 * map.width && Math.abs(up) < 0.3 * map.height;
+  }
+
+  show(map, visible, wanted, moving) {
+    map.element.hidden = !visible;
+    if (!visible) return;
+    if (!moving && !this.suits(map, map.asked, wanted)) {
+      map.asked = { re: toQD(wanted.re), im: toQD(wanted.im), pixel: wanted.pixel };
+      this.mode.worker.postMessage({ type: 'map', id: map.id, camera: map.asked,
+        width: map.width, height: map.height });
+    }
+    if (map.values && map.theme !== this.mode.config.theme) this.paint(map);
+  }
+
+  // The size and place of a region that the map contains
+  markPlace(map, place) {
+    const { mark, camera } = map;
+    mark.hidden = map.element.hidden || !camera;
+    if (mark.hidden) return;
+    const [right, up] = this.offset(map, camera, place);
+    const scale = camera.pixel / place.pixel;
+    const circle = scale > ExplorePoint.CIRCLE_FROM;
+    mark.className = circle ? 'circle' : '';
+    const size = circle ? '' : `${100 / scale}%`;
+    Object.assign(mark.style, { width: size, height: size,
+      left: `${50 + 100 * right / map.width}%`, top: `${50 - 100 * up / map.height}%` });
+  }
+
+  // From the worker
+  setMap({ id, camera, values }) {
+    const map = this.maps.find(map => map.id === id);
+    if (values.length !== map.width * map.height) return;  // Resized in the meantime
+    map.camera = camera;
+    map.values = values;
+    const { firstsize } = this.mode.config;
+    const zoom = this.mode.pixelFor(firstsize) * this.mode.width / map.width / camera.pixel;
+    map.label.textContent = zoom > 1.01 ? formatScale(zoom) : '';
+    this.paint(map);
+    this.restart();  // Draw the orbit on it from the start
+  }
+
+  paint(map) {
+    const { config } = this.mode;
+    map.theme = config.theme;
+    const colors = new ExploreColors();
+    const positions = map.values.map(value => value > 0 ? ExploreColors.position(value) : -1);
+    const counts = new Uint32Array(ExploreColors.COUNT);
+    for (const position of positions) if (position >= 0) counts[Math.floor(position)]++;
+    colors.setHistogram(counts);
+    const size = map.camera.pixel * map.width;
+    const table = colors.advance(0, config.colorThemesRGBA[config.theme], size);
+    const context = map.picture.getContext('2d');
+    const image = context.createImageData(map.width, map.height);
+    positions.forEach((position, i) => {
+      const at = Math.floor(position) * 4;
+      if (table && position >= 0) image.data.set(table.subarray(at, at + 4), i * 4);
+      image.data[i * 4 + 3] = 255;
+    });
+    context.putImageData(image, 0, 0);
   }
 }
 
@@ -6938,9 +7345,6 @@ class Board {
   }
 }
 
-// What to do when an orbit comes back near its checkpoint.
-const KEEP_CHECKPOINT = 0, MOVE_CHECKPOINT = 1, CERTIFIED = 2;
-
 // Spreads black from pixels that are proven to be inside to their neighbors.
 //
 // Within a component of the set, the attracting cycle moves continuously with c. So
@@ -7090,72 +7494,6 @@ class InteriorFlood {
       if (!(Math.abs(dr) + Math.abs(di) < 4)) return null;
     }
     return null;
-  }
-}
-
-// How closely an orbit is being followed. Every real c in the spike is inside the
-// set, though most orbits there are chaotic: these need no proof, only a return.
-// CONFIRMING means tracking, and one return has passed the attraction test since
-// the last Fibonacci checkpoint.
-const NOT_TRACKING = 0, TRACKING = 1, KNOWN_INSIDE = 2, CONFIRMING = 3;
-
-// Follows each pixel's orbit from its checkpoint, for the CPU boards.
-// Derivatives are only computed once a pixel has come back near its checkpoint,
-// because most pixels never do.
-class AttractionTracker {
-  constructor(area) {
-    this.baseIter = new Float64Array(area);  // Iteration of the checkpoint, 0 = none
-    this.tracking = new Uint8Array(area);    // NOT_TRACKING, TRACKING, ...
-    this.der = new Float64Array(area * 2);   // dz/dbase
-    this.curv = new Float64Array(area * 2);  // d2z/dbase2
-  }
-
-  moveCheckpoint(m, iter) {
-    this.baseIter[m] = iter;
-    this.der[m * 2] = 1;
-    this.der[m * 2 + 1] = 0;
-    this.curv[m * 2] = this.curv[m * 2 + 1] = 0;
-  }
-
-  restartConfirmation(m) {
-    if (this.tracking[m] === CONFIRMING) this.tracking[m] = TRACKING;
-  }
-
-  // The orbit is within `distance` of its checkpoint: is it caught in a cycle?
-  judgeReturn(m, distance, iter) {
-    if (this.tracking[m] === KNOWN_INSIDE) return CERTIFIED;
-    if (this.tracking[m] === NOT_TRACKING) {
-      this.tracking[m] = TRACKING;
-      return MOVE_CHECKPOINT;
-    }
-    const derR = this.der[m * 2], derI = this.der[m * 2 + 1];
-    if (isOnBoundary(distance, derR, derI, iter, this.baseIter[m])) return CERTIFIED;
-    if (isAttracting(distance, derR, derI, this.curv[m * 2], this.curv[m * 2 + 1])) {
-      if (this.tracking[m] === CONFIRMING) return CERTIFIED;
-      this.tracking[m] = CONFIRMING;
-      return MOVE_CHECKPOINT;
-    }
-    // Keep the checkpoint, because a longer cycle may be the attracting one
-    return KEEP_CHECKPOINT;
-  }
-
-  // Apply the chain rule for one step z -> z^exponent + c.
-  advance(m, zr, zi, exponent) {
-    if (this.tracking[m] === NOT_TRACKING) return;
-    const m2 = m * 2, m2i = m2 + 1;
-    let pr = 1, pi = 0;  // z^(exponent-2)
-    for (let k = 2; k < exponent; k++) {
-      [pr, pi] = [pr * zr - pi * zi, pr * zi + pi * zr];
-    }
-    const f1r = exponent * (pr * zr - pi * zi), f1i = exponent * (pr * zi + pi * zr);
-    const f2r = exponent * (exponent - 1) * pr, f2i = exponent * (exponent - 1) * pi;
-    const dr = this.der[m2], di = this.der[m2i];
-    const cr = this.curv[m2], ci = this.curv[m2i];
-    const sr = dr * dr - di * di, si = 2 * dr * di;
-    this.curv[m2] = f2r * sr - f2i * si + f1r * cr - f1i * ci;
-    this.curv[m2i] = f2r * si + f2i * sr + f1r * ci + f1i * cr;
-    this.der[m2] = f1r * dr - f1i * di;
-    this.der[m2i] = f1r * di + f1i * dr;
   }
 }
 
@@ -17133,6 +17471,8 @@ class ExploreRenderer {
   static FRAME_MS = 6000;     // Longest time to compute one, once many pixels are known...
   static EMPTY_FRAME_MS = 40000;  // ...and before that
   static PREVIEW_STRIDE = 6;  // Of the first picture of a new place
+  static MAP_PIXELS = 1 << 18;  // At most, for a map
+  static MAP_MS = 5000;       // Longest time to compute one, once it has a picture
 
   static async create(canvas, exponent, send) {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
@@ -17149,6 +17489,9 @@ class ExploreRenderer {
   constructor(canvas, exponent, send, device) {
     this.canvas = canvas;
     this.pauseUntil = 0;
+    this.maps = new Map();      // Small pictures that the page asked for, by id
+    this.map = null;            // The one in work, in the workspace of the margins
+    this.turn = null;           // Workspace of the latest batch
     this.exponent = exponent;
     this.send = send;
     this.device = device;
@@ -17226,7 +17569,9 @@ class ExploreRenderer {
     this.canvas.height = height;
     this.picture.resize(width * height);
     const { stride } = ExploreRenderer.MARGINS.at(-1);
-    this.margin.resize(Math.ceil(width / stride) * Math.ceil(height / stride));
+    this.margin.resize(Math.max(ExploreRenderer.MAP_PIXELS,
+      Math.ceil(width / stride) * Math.ceil(height / stride)));
+    this.maps.clear();
     this.startTour([]);
     this.touring = false;
     for (const layer of this.layers) layer.buffer.destroy();
@@ -17278,6 +17623,7 @@ class ExploreRenderer {
     const space = this.isMarginsTurn() ? this.margin : this.picture;
     // The last few pixels may take forever, so leave the GPU idle half of the time
     if (space.layer?.looksDone() && performance.now() < this.pauseUntil) return;
+    this.turn = space;
     if (space.layer) this.runBatch(space);
   }
 
@@ -17285,6 +17631,7 @@ class ExploreRenderer {
     const { picture, margin } = this;
     const { MARGIN_START_MS, MARGIN_PART } = ExploreRenderer;
     if (!margin.layer || !picture.layer) return !!margin.layer;
+    if (this.map) return this.turn === picture;
     if (picture.layer.looksDone()) return true;
     return picture.layer.stride === 1 &&
       margin.spentMs < Math.max(MARGIN_START_MS, MARGIN_PART * picture.spentMs);
@@ -17341,9 +17688,46 @@ class ExploreRenderer {
     this.picture.spentMs = this.margin.spentMs = 0;
   }
 
+  // Maps come before the margins, and after the preview. Returns whether there is one to
+  // compute.
+  chooseMap() {
+    const { map, margin, picture } = this;
+    const busy = this.moving || this.touring || picture.layer?.stride > 1;
+    if (map) {
+      const { layer } = map;
+      const stopped = busy || margin.layer !== layer;
+      const late = layer.hasPicture() &&
+        performance.now() - layer.startTime > ExploreRenderer.MAP_MS;
+      if (!stopped && !layer.looksDone() && !layer.settles() && !late) return true;
+      if (!stopped) {
+        if (this.maps.get(map.id) === map.request) this.maps.delete(map.id);
+        this.sendMap(map);
+      } else {
+        layer.buffer.destroy();
+      }
+      this.map = margin.layer = null;
+    }
+    if (busy) return false;
+    const [request] = this.maps.values();
+    if (!request) return false;
+    const { id, camera, width, height } = request;
+    const layer = new ExploreLayer(this.device.createBuffer({
+      size: width * height * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC }));
+    this.startLayer(margin, layer, 1, camera, null, request);
+    this.map = { id, layer, request };
+    return true;
+  }
+
+  async sendMap({ id, layer, request }) {
+    const values = await this.readValues(layer);
+    layer.buffer.destroy();
+    this.send({ type: 'map', id, camera: request.camera, values });
+  }
+
   // Margins are what surrounds the picture, so that the edges are not black when the user
   // starts to zoom out.
   chooseMargin() {
+    if (this.chooseMap()) return;
     const { margin } = this, { layer } = margin;
     const resting = !this.moving && !this.touring;
     const camera = this.layerCamera(this.camera);
@@ -17446,9 +17830,9 @@ class ExploreRenderer {
   }
 
   // Pixels are copied from the earlier layer, if there is one.
-  startLayer(space, layer, stride, camera, earlier) {
-    const { device, canvas } = this;
-    layer.start(++this.layersStarted, stride, camera, canvas.width, canvas.height);
+  startLayer(space, layer, stride, camera, earlier, { width, height } = this.canvas) {
+    const { device } = this;
+    layer.start(++this.layersStarted, stride, camera, width, height);
     this.prepareReference(space, layer);
     space.layer = layer;
     space.batchSizer = new BatchSizer();
@@ -17718,9 +18102,7 @@ class ExploreRenderer {
     this.send({ type: 'histogram', counts });
   }
 
-  // For tests: the values of the latest full layer, and where it is
-  async readLayer() {
-    const layer = this.latestFullLayer();
+  async readValues(layer) {
     const size = layer.width * layer.height * 4;
     const copy = this.device.createBuffer({
       size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
@@ -17730,6 +18112,13 @@ class ExploreRenderer {
     await copy.mapAsync(GPUMapMode.READ);
     const values = new Float32Array(copy.getMappedRange().slice(0));
     copy.destroy();
+    return values;
+  }
+
+  // For tests: the values of the latest full layer, and where it is
+  async readLayer() {
+    const layer = this.latestFullLayer();
+    const values = await this.readValues(layer);
     const { width, height, pixel, re, im, done } = layer;
     return { width, height, pixel, re, im, done, values };
   }
@@ -17756,6 +18145,7 @@ self.onmessage = async ({ data }) => {
       case 'tour': exploreRenderer.startTour(data.frames); break;
       case 'endTour': exploreRenderer.endTour(); break;
       case 'colors': exploreRenderer.setColors(data.colors); break;
+      case 'map': exploreRenderer.maps.set(data.id, data); break;
       case 'readLayer': send({ type: 'layer', layer: await exploreRenderer.readLayer() }); break;
     }
   } catch (error) {
@@ -18435,6 +18825,75 @@ function isAttracting(distance, derR, derI, curvR, curvI) {
   const der = Math.hypot(derR, derI);
   const gap = Math.hypot(1 - derR, derI);
   return der + 4 * distance * Math.hypot(curvR, curvI) / gap < 1;
+}
+
+// What to do when an orbit comes back near its checkpoint.
+const KEEP_CHECKPOINT = 0, MOVE_CHECKPOINT = 1, CERTIFIED = 2;
+
+// How closely an orbit is being followed. Every real c in the spike is inside the
+// set, though most orbits there are chaotic: these need no proof, only a return.
+// CONFIRMING means tracking, and one return has passed the attraction test since
+// the last Fibonacci checkpoint.
+const NOT_TRACKING = 0, TRACKING = 1, KNOWN_INSIDE = 2, CONFIRMING = 3;
+
+// Follows each pixel's orbit from its checkpoint, for the CPU boards.
+// Derivatives are only computed once a pixel has come back near its checkpoint,
+// because most pixels never do.
+class AttractionTracker {
+  constructor(area) {
+    this.baseIter = new Float64Array(area);  // Iteration of the checkpoint, 0 = none
+    this.tracking = new Uint8Array(area);    // NOT_TRACKING, TRACKING, ...
+    this.der = new Float64Array(area * 2);   // dz/dbase
+    this.curv = new Float64Array(area * 2);  // d2z/dbase2
+  }
+
+  moveCheckpoint(m, iter) {
+    this.baseIter[m] = iter;
+    this.der[m * 2] = 1;
+    this.der[m * 2 + 1] = 0;
+    this.curv[m * 2] = this.curv[m * 2 + 1] = 0;
+  }
+
+  restartConfirmation(m) {
+    if (this.tracking[m] === CONFIRMING) this.tracking[m] = TRACKING;
+  }
+
+  // The orbit is within `distance` of its checkpoint: is it caught in a cycle?
+  judgeReturn(m, distance, iter) {
+    if (this.tracking[m] === KNOWN_INSIDE) return CERTIFIED;
+    if (this.tracking[m] === NOT_TRACKING) {
+      this.tracking[m] = TRACKING;
+      return MOVE_CHECKPOINT;
+    }
+    const derR = this.der[m * 2], derI = this.der[m * 2 + 1];
+    if (isOnBoundary(distance, derR, derI, iter, this.baseIter[m])) return CERTIFIED;
+    if (isAttracting(distance, derR, derI, this.curv[m * 2], this.curv[m * 2 + 1])) {
+      if (this.tracking[m] === CONFIRMING) return CERTIFIED;
+      this.tracking[m] = CONFIRMING;
+      return MOVE_CHECKPOINT;
+    }
+    // Keep the checkpoint, because a longer cycle may be the attracting one
+    return KEEP_CHECKPOINT;
+  }
+
+  // Apply the chain rule for one step z -> z^exponent + c.
+  advance(m, zr, zi, exponent) {
+    if (this.tracking[m] === NOT_TRACKING) return;
+    const m2 = m * 2, m2i = m2 + 1;
+    let pr = 1, pi = 0;  // z^(exponent-2)
+    for (let k = 2; k < exponent; k++) {
+      [pr, pi] = [pr * zr - pi * zi, pr * zi + pi * zr];
+    }
+    const f1r = exponent * (pr * zr - pi * zi), f1i = exponent * (pr * zi + pi * zr);
+    const f2r = exponent * (exponent - 1) * pr, f2i = exponent * (exponent - 1) * pi;
+    const dr = this.der[m2], di = this.der[m2i];
+    const cr = this.curv[m2], ci = this.curv[m2i];
+    const sr = dr * dr - di * di, si = 2 * dr * di;
+    this.curv[m2] = f2r * sr - f2i * si + f1r * cr - f1i * ci;
+    this.curv[m2i] = f2r * si + f2i * sr + f1r * ci + f1i * cr;
+    this.der[m2] = f1r * dr - f1i * di;
+    this.der[m2i] = f1r * di + f1i * dr;
+  }
 }
 
 // Complex numbers for the cycle functions below are either [re, im] in float64 or

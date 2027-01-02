@@ -281,6 +281,79 @@ describe('Explore mode', () => {
     expect(row.filter(([beyond, value]) => beyond > 0 && value === -1)).toEqual([]);
   }, TEST_TIMEOUT);
 
+  test('pressing only Alt, Cmd or Ctrl shows the point under the mouse, and maps', async () => {
+    await page.setViewportSize({ width: 600, height: 400 });
+    const shown = () => page.evaluate(() => explorer.exploreMode.pointInfo.isOpen());
+    await open('explore=1&lang=en&c=-1+0i&z=1e4');
+    expect(await shown()).toBe(false);
+    for (const key of ['Alt', 'Meta', 'Control', 'c']) {
+      await page.keyboard.press(key);
+      expect(await shown()).toBe(true);
+      await page.keyboard.press(key);
+      expect(await shown()).toBe(false);
+    }
+    for (const keys of ['Alt+ArrowUp', 'Meta+Shift', 'Control+j']) {
+      await page.keyboard.press(keys);
+      expect(await shown()).toBe(false);
+    }
+    await page.keyboard.down('Alt');
+    await page.mouse.wheel(0, 1);
+    await page.keyboard.up('Alt');
+    expect(await shown()).toBe(false);
+
+    if (!await hasWebGPU()) return;
+    await open('explore=1&lang=en&c=-1.0001+0i&z=1e4');
+    await finished();
+    await page.mouse.move(300, 200);
+    await page.keyboard.press('Alt');
+    await page.waitForFunction(() => /period 2$/.test(
+      document.querySelector('.explore-tip').textContent));
+    expect(await page.textContent('.explore-tip')).toMatch(/^c=\u22121\.0001\d*[+\u2212]0/);
+    await page.waitForFunction(() => explorer.exploreMode.pointInfo.maps.every(map => map.values));
+    const maps = await page.evaluate(() => explorer.exploreMode.pointInfo.maps.map(map => {
+      const { data } = map.picture.getContext('2d').getImageData(0, 0, map.width, map.height);
+      // Compare with simple iteration, away from the edges of the black part
+      let wrong = 0;
+      for (let y = 5; y < map.height; y += 10) {
+        for (let x = 5; x < map.width; x += 10) {
+          const cr = map.camera.re[0] + (x + 0.5 - map.width / 2) * map.camera.pixel;
+          const ci = map.camera.im[0] + (map.height / 2 - y - 0.5) * map.camera.pixel;
+          let r = 0, j = 0, n = 0;
+          while (n < 20000 && r * r + j * j < 4) [r, j, n] = [r * r - j * j + cr, 2 * r * j + ci, n + 1];
+          const at = (y * map.width + x) * 4;
+          const black = data[at] + data[at + 1] + data[at + 2] === 0;
+          wrong += black !== (n === 20000);
+        }
+      }
+      return { wrong, circle: map.mark.className === 'circle', pixel: map.camera.pixel };
+    }));
+    expect(maps.map(({ wrong }) => wrong)).toEqual([0, 0]);
+    expect(maps.map(({ circle }) => circle)).toEqual([true, true]);
+    expect(Math.log10(maps[0].pixel / maps[1].pixel)).toBeCloseTo(2, 1);  // Half of 1e4
+
+    // Nearer to the whole set, one map with a rectangle is enough
+    await open('explore=1&c=-1+0i&z=10');
+    await page.keyboard.press('Alt');
+    await page.waitForFunction(() => explorer.exploreMode.pointInfo.maps[0].values);
+    const box = async selector => (await page.locator(selector)).boundingBox();
+    const map = await box('.explore-whole'), mark = await box('.explore-whole div');
+    expect(map.width / mark.width).toBeCloseTo(10, 0);
+    expect(await page.isVisible('.explore-halfway')).toBe(false);
+  }, TEST_TIMEOUT);
+
+  test('the same keys hide the yellow boxes and orbits of the grid', async () => {
+    await open('c=-0.5+0i');
+    const opacity = () => page.evaluate(() => new Promise(resolve => setTimeout(() =>
+      resolve(getComputedStyle(document.querySelector('.overlay')).opacity), 400)));
+    await page.setViewportSize({ width: 600, height: 500 });
+    await page.hover('#grid canvas', { force: true });
+    expect(await opacity()).toBe('0.8');
+    await page.keyboard.press('Alt');
+    expect(await opacity()).toBe('0');
+    await page.keyboard.press('Meta');
+    expect(await opacity()).toBe('0.8');
+  }, TEST_TIMEOUT);
+
   test('a click zooms in 3 times at that point, a drag or a long press does not', async () => {
     await open('explore=1&c=-0.7463+0.1102i&z=20');
     if (!await hasWebGPU()) return;
