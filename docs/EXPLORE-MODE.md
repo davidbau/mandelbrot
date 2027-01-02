@@ -15,7 +15,7 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 | See the point under the mouse, its orbit, and maps of where you are | Press **Alt**, **Cmd** or **Ctrl** alone, or **C** |
 | Leave | **Esc**, **Enter** or the × (on touch screens, anywhere near it) |
 
-It starts at the most zoomed-in visible view, and when you leave, the grid shows a path of views to where you ended, each zoomed in 5 times as far as the one before. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
+It starts at the most zoomed-in visible view, and when you leave, the grid shows at most four views: one as large as the whole set, where you ended, and two between them, in equal steps on a logarithmic scale. At 1e30 these are 1x, 1e10, 1e20 and 1e30. The back button returns to the views you had before. While you explore, the URL follows, so you can bookmark or share it.
 
 It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have them. It stops zooming in when a pixel is 1e-290 wide, like the regular views, because the sizes of views are float64.
 
@@ -51,7 +51,7 @@ Pressing Alt, Cmd or Ctrl alone shows it, and hides it again. `LoneKey` ignores 
 
 `PointOrbit` follows the point on the page, in fixed point with `BigOrbit`, for 5 ms per frame. So what it says does not depend on float32 or on how far the picture is. It calls a point inside only with the same certificate as the boards, and never gives up. A second one follows at 16 steps per frame and draws the yellow dots. When there is a cycle of up to 20,000 points, it is drawn in red.
 
-Most of an orbit is off the screen when it is zoomed in. So from 3x there is a map of the whole set, and from 1000x a second one, halfway on a logarithmic scale: at 1e20, it shows 1e10. A rectangle on each map marks the next one, or the screen. It is a circle when the rectangle would be less than 1/50 of the map.
+Most of an orbit is off the screen when it is zoomed in. So there are up to three maps, of the whole set and in equal steps from there to the screen. They have the same zooms as the views in the grid after you leave. A rectangle on each map marks the next one, or the screen. It is a circle when the rectangle would be less than 1/50 of the map.
 
 The worker computes the maps in the workspace of the margins, in turns with the picture, and sends the iteration counts. The page colors them, with fractions of their own. A map is computed again when the camera rests and is zoomed by more than 2 or moved by 0.3 of the map.
 

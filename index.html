@@ -22,7 +22,7 @@ Claude code added GPU support in 2025.
 
 URL options: ?grid=3           to select 3-column view,
                 &c=-0.14-0.65i to set center (can chain: c=re+im,re+im,...),
-                &z=25          zoom (1.0=default, higher=more zoomed),
+                &z=25          zoom (can chain: z=1,1e5,1e10),
                 &a=16:9        aspect ratio (default is 1:1 square),
          &exponent=3           exponent (default is 2),
             &theme=warm        color theme (warm/neon/iceblue/tiedye/gray),
@@ -421,53 +421,7 @@ class MandelbrotExplorer {
       startState.sizes = this.config.firststate().sizes;
     }
 
-    // Convert zoom/size from URL to absolute size
-    // zoomFromUrl: {mantissa, exponent} from z= parameter
-    // sizeFromUrl: {mantissa, exponent} from s= parameter (legacy)
-    let actualSize = null;
-    if (this.config.sizeFromUrl !== undefined) {
-      // s= parameter: size value directly (e.g., s=1e-15)
-      const { mantissa, exponent } = this.config.sizeFromUrl;
-      delete this.config.sizeFromUrl;
-      const size = mantissa * Math.pow(10, exponent);
-      if (size === 0 || !isFinite(size)) {
-        console.warn(`Size too extreme, capping at minimum supported size (~3e-310)`);
-        actualSize = 3e-310;
-      } else {
-        actualSize = size;
-      }
-    } else if (this.config.zoomFromUrl !== undefined) {
-      // z= parameter: {mantissa, exponent} for extreme zoom values
-      const { mantissa, exponent } = this.config.zoomFromUrl;
-      delete this.config.zoomFromUrl;
-      // Compute size = firstsize / zoom = (firstsize / mantissa) * 10^(-exponent)
-      // Now firstsize has the correct aspect-ratio-adjusted value
-      const baseSize = this.config.firstsize / mantissa;
-      const size = baseSize * Math.pow(10, -exponent);
-      if (size === 0 || !isFinite(size)) {
-        // Cap at ~1e310 zoom to ensure pixel sizes remain representable
-        console.warn(`Zoom too extreme, capping at maximum supported zoom (~1e310)`);
-        actualSize = 3e-310;
-      } else {
-        actualSize = size;
-      }
-    }
-
-    if (actualSize !== null) {
-      // Fill in sizes with the zoom-adjusted value
-      for (let i = 0; i < startState.sizes.length; i++) {
-        if (startState.sizes[i][0] === null) {
-          startState.sizes[i][0] = actualSize / Math.pow(this.config.zoomfactor, i);
-        }
-      }
-    } else {
-      // Fill in sizes with default firstsize
-      for (let i = 0; i < startState.sizes.length; i++) {
-        if (startState.sizes[i][0] === null) {
-          startState.sizes[i][0] = this.config.firstsize / Math.pow(this.config.zoomfactor, i);
-        }
-      }
-    }
+    this.urlHandler.fillSizes(startState.sizes);
 
     this.initPlatform();
     this.grid.updateLayout(startState);
@@ -3365,24 +3319,16 @@ class URLHandler {
     const viewsToKeep = [];  // Indices of current views to preserve
     const newState = { sizes: [], hidden: targetState.hidden };
 
-    // Fill in sizes for target state (parseUrl leaves size as null)
-    const zoomFactor = this.getZoomFactorFromUrl();
-    let size = this.config.firstsize / zoomFactor;
-    for (let i = 0; i < targetState.sizes.length; i++) {
-      if (i > 0) {
-        size = size / this.config.zoomfactor;
-      }
-      targetState.sizes[i][0] = size;
-    }
+    this.fillSizes(targetState.sizes);
 
     // Match target views against current views by coordinates AND zoom level
     // A view is defined by both its center and its size (zoom level)
     // Uses QD precision coordinates with 0.01% tolerance thresholds
     const viewsMatch = (targetSize, targetRe, targetIm,
                         currentSize, currentRe, currentIm) => {
-      // Check zoom level first - must be within 0.1% of each other
+      // Check zoom level first - must be within 1%, because the URL has only three digits
       const sizeRatio = targetSize / currentSize;
-      if (sizeRatio < 0.999 || sizeRatio > 1.001) return false;
+      if (sizeRatio < 0.99 || sizeRatio > 1.01) return false;
 
       // Check coordinates - tolerance is 0.01% of the view's visible extent
       // Compute difference in QD precision first, then convert magnitude to double
@@ -3443,15 +3389,37 @@ class URLHandler {
     return { mantissa, exponent };
   }
 
-  getZoomFactorFromUrl() {
+  // Fill in the sizes of views that have none. z= or s= has one for each of the first views,
+  // separated by commas. Without one, a view is zoomfactor times smaller than the one before.
+  fillSizes(sizes) {
+    const { firstsize, zoomfactor } = this.config;
     const params = new URLSearchParams(document.location.search);
-    let zVal = params.get('z');
-    if (zVal) {
-      zVal = zVal.replace(/ /g, '+');
-      const { mantissa, exponent } = this.parseScientificNotation(zVal);
-      return mantissa * Math.pow(10, exponent);
-    }
-    return 1.0;
+    const param = name => params.get(name)?.replace(/ /g, '+');  // '+' is decoded as space
+    const numbers = (param('s') || param('z') || '1').split(',')
+      .map(value => this.parseScientificNotation(value));
+    const given = numbers.map(({ mantissa, exponent }) => params.get('s') ?
+      mantissa * 10 ** exponent : firstsize / mantissa * 10 ** -exponent);
+    let previous;
+    sizes.forEach((view, i) => {
+      let size = i < given.length ? given[i] : previous / zoomfactor;
+      if (!(size > 0 && isFinite(size))) {
+        console.warn(`Zoom too extreme, capping at maximum supported zoom (~1e310)`);
+        size = 3e-310;
+      }
+      view[0] ??= size;
+      previous = size;
+    });
+  }
+
+  // The zooms of the views as fillSizes() reads them
+  formatZooms(sizes) {
+    const { firstsize, zoomfactor } = this.config;
+    const regular = (size, i) => {
+      const expected = i ? sizes[i - 1] / zoomfactor : firstsize;
+      return Math.abs(size / expected - 1) < 0.01;
+    };
+    const count = sizes.findLastIndex((size, i) => !regular(size, i)) + 1;
+    return sizes.slice(0, count).map(size => formatZoom(firstsize / size)).join(',');
   }
 
   // Apply the transition - updateLayout will automatically preserve matching views
@@ -3559,30 +3527,6 @@ class URLHandler {
               configUpdates.aspectRatio = width / height;
             }
           }
-        }
-      },
-      {
-        name: 'z',
-        parse: (val, configUpdates) => {
-          // URLSearchParams decodes '+' as space, convert back for, e.g., 3e+20
-          val = val.replace(/ /g, '+');
-          // Parse scientific notation to handle extreme zoom values (e.g., 1e400)
-          const { mantissa, exponent } = this.parseScientificNotation(val);
-          // Store zoom parameters for later - size computation needs
-          // aspect-ratio-adjusted firstsize
-          // which isn't available until after initSizes() is called
-          this.config.zoomFromUrl = { mantissa, exponent };
-        }
-      },
-      {
-        name: 's',
-        parse: (val, configUpdates) => {
-          // Legacy size parameter (e.g., s=1e-15 means view size of 1e-15)
-          // Read-only: we accept it but output z= in URLs
-          val = val.replace(/ /g, '+');
-          const { mantissa, exponent } = this.parseScientificNotation(val);
-          // Store size directly - will be used as actualSize in initSizes()
-          this.config.sizeFromUrl = { mantissa, exponent };
         }
       },
       {
@@ -3744,8 +3688,7 @@ class URLHandler {
       }
     }
     compactc = compactc.slice(0, -1);
-    // Calculate zoom factor for URL (z parameter)
-    let zoomFactor = this.grid.views[0].zoomFactor;
+    const zooms = this.formatZooms(state.sizes.map(([size], j) => this.grid.views[j]?.size ?? size));
 
     // Format aspect ratio for URL (only if not 1:1)
     let aspectRatioParam = '';
@@ -3755,8 +3698,7 @@ class URLHandler {
     }
 
     const url =
-        (Math.abs(zoomFactor - 1.0) > 0.01
-            ? `&z=${formatZoom(zoomFactor)}` : '') +
+        (zooms ? `&z=${zooms}` : '') +
         aspectRatioParam +
         (this.config.exponent !== 2
             ? `&exponent=${this.config.exponent}` : '') +
@@ -4874,7 +4816,7 @@ class MovieMode {
 
     // Update scale text
     if (!this.recordedBlob) {
-      const currentScale = Math.pow(this.explorer.config.zoomfactor, kk);
+      const currentScale = this.explorer.config.firstsize / interpolatedSize;
       document.getElementById('moviescale').textContent = formatScale(currentScale);
     }
   }
@@ -5138,7 +5080,7 @@ class ExploreTour {
 class ExploreMode {
   static REST_MS = 120;       // The camera rests when it has not moved for this long
   static AHEAD_MS = 100;      // Compute for where the camera will be after this time
-  static LONGEST_PATH = 50;   // At most this many steps to the region when it ends
+  static STEPS = 3;           // At most this many from the whole set to the region
   static WHEEL_SPEED = 0.002; // Logarithm of the zoom factor per pixel of wheel movement
   static PINCH_SPEED = 0.01;  // The same for a pinch on a trackpad
   static TAP_ZOOM = 3;        // Zoom factor of a click or tap
@@ -5194,14 +5136,19 @@ class ExploreMode {
     }
   }
 
-  // Views that zoom in to a region in the same steps as clicks do. The first one is about
-  // as large as the whole set, but not exactly, so that all steps are equal. Very deep paths
-  // have only the last part, because hundreds of views would take minutes to compute.
+  // How many equal steps of zoom to show between the whole set and a place: about as large
+  // as those of clicks, but only a few
+  stepsTo(zoom) {
+    const clicks = Math.round(Math.log(zoom) / Math.log(this.config.zoomfactor));
+    return Math.max(0, Math.min(clicks, ExploreMode.STEPS));
+  }
+
+  // Views from one as large as the whole set to a region, in equal steps
   pathTo([size, re, im]) {
-    const { firstsize, zoomfactor } = this.config;
-    const all = Math.max(0, Math.round(Math.log(firstsize / size) / Math.log(zoomfactor)));
-    const steps = Math.min(all, ExploreMode.LONGEST_PATH);
-    return Array.from({ length: steps + 1 }, (_, i) => [size * zoomfactor ** (steps - i), re, im]);
+    const zoom = this.config.firstsize / size;
+    const steps = this.stepsTo(zoom);
+    return Array.from({ length: steps + 1 }, (_, i) =>
+      [i === steps ? size : size * zoom ** (1 - i / steps), re, im]);
   }
 
   createElements() {
@@ -5630,12 +5577,11 @@ class PointOrbit {
 
 // What explore mode shows about the point under the mouse: a label, the orbit as yellow dots,
 // and its cycle in red. Most of an orbit is outside the screen when it is zoomed in, so there
-// are also small maps: of the whole set, and halfway between that and the screen.
+// are also small maps: of the whole set, and in equal steps from there to the screen. They
+// have the same zooms as the views in the grid after leaving explore mode.
 class ExplorePoint {
   static MAP_WIDTH = 220;     // In CSS pixels, at most...
-  static MAP_PART = 0.28;     // ...and this part of the screen
-  static WHOLE_FROM = 3;      // Zoom from which there is a map of the whole set...
-  static HALFWAY_FROM = 1000; // ...and one halfway
+  static MAP_PART = 0.22;     // ...and this part of the screen
   static CIRCLE_FROM = 50;    // Mark a place that is so much smaller than a map with a circle
   static WALK_MS = 5;         // Time per frame to find out what happens to the point
   static DOTS = 16;           // Steps of the orbit to draw per frame
@@ -5652,12 +5598,12 @@ class ExplorePoint {
       '<div class="explore-tip" hidden></div>';
     this.canvas = this.element.querySelector('canvas');
     this.tip = this.element.querySelector('.explore-tip');
-    this.maps = ['whole', 'halfway'].map(id => this.createMap(id));
+    this.maps = Array.from({ length: ExploreMode.STEPS }, (_, id) => this.createMap(id));
   }
 
   createMap(id) {
     const element = document.createElement('div');
-    element.className = `explore-map explore-${id}`;
+    element.className = 'explore-map';
     element.hidden = true;
     element.innerHTML = '<canvas></canvas><canvas></canvas><div></div><span></span>';
     this.element.querySelector('.explore-maps').append(element);
@@ -5799,17 +5745,19 @@ class ExplorePoint {
 
   updateMaps(moving) {
     const { camera, config, width } = this.mode;
-    const [whole, halfway] = this.maps;
+    const mapWidth = this.maps[0].width;
     // What the screen shows, if it were a map
-    const here = { re: camera.re, im: camera.im, pixel: camera.pixel * width / whole.width };
+    const here = { re: camera.re, im: camera.im, pixel: camera.pixel * width / mapWidth };
     const all = { re: config.firstrQD, im: config.firstjQD,
-      pixel: this.mode.pixelFor(config.firstsize) * width / whole.width };
+      pixel: this.mode.pixelFor(config.firstsize) * width / mapWidth };
     const zoom = all.pixel / here.pixel;
-    const middle = { ...here, pixel: all.pixel / Math.sqrt(zoom) };
-    this.show(whole, zoom >= ExplorePoint.WHOLE_FROM, all, moving);
-    this.show(halfway, zoom >= ExplorePoint.HALFWAY_FROM, middle, moving);
-    this.markPlace(halfway, here);
-    this.markPlace(whole, halfway.element.hidden ? here : halfway.camera ?? middle);
+    const steps = this.mode.stepsTo(zoom);
+    const places = this.maps.map((_, i) =>
+      i === 0 ? all : { ...here, pixel: all.pixel / zoom ** (i / steps) });
+    this.maps.forEach((map, i) => this.show(map, i < steps, places[i], moving));
+    // Each map marks what the next one shows, and the last one the screen
+    this.maps.forEach((map, i) => this.markPlace(map,
+      i + 1 < steps ? this.maps[i + 1].camera ?? places[i + 1] : here));
   }
 
   // Where a place is on a map, in map pixels right of the center and above it
@@ -5853,7 +5801,7 @@ class ExplorePoint {
 
   // From the worker
   setMap({ id, camera, values }) {
-    const map = this.maps.find(map => map.id === id);
+    const map = this.maps[id];
     if (values.length !== map.width * map.height) return;  // Resized in the meantime
     map.camera = camera;
     map.values = values;
@@ -6615,7 +6563,7 @@ function showToast(text, { background = '#1a3a5c', ms = 1500 } = {}) {
 function formatZoom(z) {
   let s = z.toExponential(2);
   // Strip trailing zeros from mantissa and unnecessary + in exponent
-  return s.replace(/\.?0+e/, 'e').replace('e+', 'e').replace('e0$', '');
+  return s.replace(/\.?0+e/, 'e').replace('e+', 'e').replace(/e0$/, '');
 }
 
 // Format scale for human-readable display (e.g., "2.5x", "100x", "5.25e+25")

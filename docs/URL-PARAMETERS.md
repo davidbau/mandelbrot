@@ -28,6 +28,13 @@ Sets the zoom magnification factor. Default is 1.0.
 ?z=1e15     # Quadrillion-fold zoom (scientific notation)
 ```
 
+With several centers in `c`, this is the zoom of the first view, and each next one is zoomed in 5
+times as far as the one before. For other steps, give the zooms of the first views, separated by commas:
+
+```
+?z=1,1e10,1e20&c=-0.7463+0.1102i,,   # Three views
+```
+
 Higher values mean more magnification. This is an intuitive way to specify zoom,
 but for precision, `s` is sometimes more direct.
 

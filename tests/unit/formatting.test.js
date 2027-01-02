@@ -58,8 +58,8 @@ describe('formatZoom', () => {
   });
 
   test('should format medium zoom levels in scientific notation', () => {
-    expect(formatFuncs.formatZoom(3.14159)).toBe('3.14e0');  // no + in exponent
-    expect(formatFuncs.formatZoom(1)).toBe('1e0');           // strips trailing zeros
+    expect(formatFuncs.formatZoom(3.14159)).toBe('3.14');  // no + in exponent
+    expect(formatFuncs.formatZoom(1)).toBe('1');             // strips trailing zeros
   });
 
   test('should format very small zoom levels', () => {

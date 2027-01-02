@@ -310,6 +310,7 @@ describe('Explore mode', () => {
       document.querySelector('.explore-tip').textContent));
     expect(await page.textContent('.explore-tip')).toMatch(/^c=\u22121\.0001\d*[+\u2212]0/);
     await page.waitForFunction(() => explorer.exploreMode.pointInfo.maps.every(map => map.values));
+    expect(await page.evaluate(() => explorer.exploreMode.pointInfo.maps.length)).toBe(3);
     const maps = await page.evaluate(() => explorer.exploreMode.pointInfo.maps.map(map => {
       const { data } = map.picture.getContext('2d').getImageData(0, 0, map.width, map.height);
       // Compare with simple iteration, away from the edges of the black part
@@ -327,18 +328,21 @@ describe('Explore mode', () => {
       }
       return { wrong, circle: map.mark.className === 'circle', pixel: map.camera.pixel };
     }));
-    expect(maps.map(({ wrong }) => wrong)).toEqual([0, 0]);
-    expect(maps.map(({ circle }) => circle)).toEqual([true, true]);
-    expect(Math.log10(maps[0].pixel / maps[1].pixel)).toBeCloseTo(2, 1);  // Half of 1e4
+    expect(maps.map(({ wrong }) => wrong)).toEqual([0, 0, 0]);
+    expect(maps.map(({ circle }) => circle)).toEqual([false, false, false]);
+    for (const i of [1, 2]) {  // Three equal steps to 1e4
+      expect(Math.log10(maps[i - 1].pixel / maps[i].pixel)).toBeCloseTo(4 / 3, 1);
+    }
 
     // Nearer to the whole set, one map with a rectangle is enough
     await open('explore=1&c=-1+0i&z=10');
     await page.keyboard.press('Alt');
     await page.waitForFunction(() => explorer.exploreMode.pointInfo.maps[0].values);
-    const box = async selector => (await page.locator(selector)).boundingBox();
-    const map = await box('.explore-whole'), mark = await box('.explore-whole div');
+    const box = async selector => page.locator(selector).first().boundingBox();
+    const map = await box('.explore-map'), mark = await box('.explore-map div');
     expect(map.width / mark.width).toBeCloseTo(10, 0);
-    expect(await page.isVisible('.explore-halfway')).toBe(false);
+    expect(await page.evaluate(() => explorer.exploreMode.pointInfo.maps.map(
+      map => map.element.hidden))).toEqual([false, true, true]);
   }, TEST_TIMEOUT);
 
   test('the same keys hide the yellow boxes and orbits of the grid', async () => {
@@ -599,23 +603,23 @@ describe('Explore mode', () => {
     await page.waitForFunction(() => /z=7[.0-9]*e2/.test(location.search));  // 100 * e^2
     expect(page.url()).toMatch(/explore=1/);
     await page.keyboard.press('Escape');
-    // About 739 = 5^4.1, so four steps lead there from a view of the whole set
     await page.waitForFunction(() => !explorer.grid.currentUpdateProcess &&
-      explorer.grid.views.length === 5 && explorer.grid.views.every(view => view?.un === 0));
+      explorer.grid.views.length === 4 && explorer.grid.views.every(view => view?.un === 0));
     const path = () => page.evaluate(() =>
       explorer.grid.views.map(({ zoomFactor, re, im }) => [zoomFactor, re[0], im[0]]));
     const views = await path();
-    expect(views[4][0]).toBeGreaterThan(700);
-    for (let i = 1; i < 5; i++) {
-      expect(views[i][0] / views[i - 1][0]).toBeCloseTo(5, 6);
+    expect(views[0][0]).toBeCloseTo(1, 6);
+    expect(views[3][0]).toBeGreaterThan(700);
+    for (let i = 1; i < 4; i++) {
+      expect(views[i][0] / views[i - 1][0]).toBeCloseTo(Math.cbrt(views[3][0]), 6);
       expect(views[i].slice(1)).toEqual(views[0].slice(1));
     }
     // The URL leads to the same path
     await page.reload();
-    await page.waitForFunction(() => window.explorer?.grid?.views?.length === 5 &&
+    await page.waitForFunction(() => window.explorer?.grid?.views?.length === 4 &&
       explorer.grid.views.every(view => view));
     const reloaded = await path();
-    reloaded.forEach((view, i) => expect(view[0] / views[i][0]).toBeCloseTo(1, 1));
+    reloaded.forEach((view, i) => expect(view[0] / views[i][0]).toBeCloseTo(1, 2));
     expect(page.url()).not.toMatch(/explore/);
   }, TEST_TIMEOUT);
 });

@@ -180,7 +180,7 @@ describe('Very deep views', () => {
     await page.keyboard.press('Escape');
     const sizes = await page.evaluate(() => new Promise(resolve => {
       const wait = () => {
-        const [view] = explorer.grid.views;
+        const view = explorer.grid.views[3];  // The whole set, two between, and this one
         if (view && !explorer.exploreMode.active) resolve(qdToDecimalString(view.re, 99));
         else setTimeout(wait, 20);
       };

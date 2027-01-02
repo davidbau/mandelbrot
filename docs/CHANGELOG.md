@@ -181,7 +181,7 @@ causes were guesses, made when reusing results of a coarser view and when detect
   Batches are now sized by measured time, and after a failure the CPU continues.
 - **Explore mode.** A full-screen view to drag and pinch, with colors that flow as the
   visible region changes. Press Alt-Enter (Cmd-Enter on a Mac) or click the full-screen icon. It starts at the
-  most zoomed-in view. When you leave, the grid shows a path of views to where you ended.
+  most zoomed-in view. When you leave, the grid shows where you ended, the whole set, and up to two views between them.
 - **Zoom-out movie.** In explore mode, **M** zooms out smoothly to the whole set, and back.
 - **Deep places with long orbits.** Explore mode shows a coarse picture within seconds where the screen stayed black, and needs far fewer steps in tiny copies of the set.
 - **Steady edges.** Zooming out in explore mode no longer makes the edges flicker, because it computes a margin.
