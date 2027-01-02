@@ -198,6 +198,49 @@ describe('A frame of the zoom-out movie', () => {
   });
 });
 
+describe('The end of the reference orbit', () => {
+  const ExploreOrbit = new Function(`
+    ${math}
+    ${part(/^const QDReferenceOrbitMixin[\s\S]*?^\};/m)}
+    ${part(/^class ExploreOrbit[\s\S]*?^\}/m)}
+    return ExploreOrbit;`)();
+  const LEAST_JUMP = ExploreOrbit.LEAST_JUMP;
+  const fill = (re, im) => {
+    ExploreOrbit.MAX_POINTS = LEAST_JUMP + 5000;  // To save time
+    const orbit = new ExploreOrbit(2, [re, 0, 0, 0], [im, 0, 0, 0]);
+    orbit.extend(1e9, Infinity);
+    return orbit;
+  };
+
+  test('leads back to the first point that is the same, when the orbit repeats', () => {
+    const orbit = fill(-1, 0);  // 0, -1, 0, -1...
+    expect(orbit.refIterations).toBe(ExploreOrbit.MAX_POINTS);
+    expect(orbit.canGrow()).toBe(false);
+    expect(orbit.jump.delta).toEqual([0, 0]);
+    expect(orbit.jump.to).toBe(orbit.refIterations % 2 === 0 ? 2 : 1);
+  });
+
+  test('leads back to the nearest point otherwise', () => {
+    const orbit = fill(0, 1e-3 + 0.999);  // Near i, until rounding makes it leave or not
+    const wandering = fill(-1.9, 0);      // Chaotic
+    for (const { jump, refIterations: last, ...rest } of [orbit, wandering]) {
+      const o = rest.qdRefOrbit;
+      const distance = i => Math.hypot(...[0, 4].map(at => o[last][at] - o[i][at]));
+      let least = Infinity;
+      for (let i = 1; i <= last - LEAST_JUMP; i++) least = Math.min(least, distance(i));
+      expect(Math.abs(distance(jump.to) - least)).toBeLessThan(1e-15);
+      expect(Math.hypot(...jump.delta)).toBeCloseTo(least, 12);
+    }
+  });
+
+  test('is not a jump when the orbit escapes', () => {
+    const orbit = fill(0.3, 0);
+    expect(orbit.refOrbitEscaped).toBe(true);
+    expect(orbit.jump).toBeNull();
+    expect(orbit.canGrow()).toBe(false);
+  });
+});
+
 describe('The layers of explore mode', () => {
   const { ExploreRenderer, ExploreLayer } = new Function(`
     ${math}
@@ -223,6 +266,7 @@ describe('The layers of explore mode', () => {
     const renderer = rendererWith([{ stride: 6, zoomOut: 1 }, { stride: 1, zoomOut: 1 },
       { stride: 12, zoomOut: 4 }]);
     const [preview, full, margin] = renderer.layers;
+    for (const layer of renderer.layers) layer.done = false;
     const turn = (layer, pictureMs, marginMs) => {
       renderer.picture = { layer, spentMs: pictureMs };
       renderer.margin = { layer: margin, spentMs: marginMs };
@@ -234,6 +278,8 @@ describe('The layers of explore mode', () => {
     expect(turn(full, 60000, 2900)).toBe(true);
     expect(turn(full, 60000, 3100)).toBe(false);
     expect(turn(null, 1000, 5000)).toBe(true);
+    full.iterations = 2e6;  // What is left of the picture can wait
+    expect(turn(full, 60000, 3100)).toBe(true);
     renderer.margin.layer = null;
     expect(renderer.isMarginsTurn()).toBe(false);
   });

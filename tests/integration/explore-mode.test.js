@@ -20,9 +20,10 @@ describe('Explore mode', () => {
     await page.waitForFunction(() => window.explorer?.grid?.views?.[0]);
   }
   const active = () => page.evaluate(() => explorer.exploreMode.active);
+  // A few pixels may never be done. After a million iterations they are shown in black.
   const finished = () => page.waitForFunction(() => {
     const { progress, moving } = explorer.exploreMode;
-    return moving === false && progress?.done && progress.full;
+    return moving === false && progress?.full && (progress.done || progress.iterations > 1e6);
   }, null, { timeout: 30000 });
   const hasWebGPU = () => page.evaluate(async () => !!(await navigator.gpu?.requestAdapter()));
 
@@ -252,6 +253,34 @@ describe('Explore mode', () => {
       expect(Math.abs(values[i] / count - 1)).toBeLessThan(0.005));
   }, TEST_TIMEOUT);
 
+  // Just right of 1/4, points escape after pi / sqrt(c - 1/4) iterations. The reference
+  // point is left of it, so its orbit never escapes, and is full after a million.
+  test('colors pixels that escape after more iterations than the reference orbit has', async () => {
+    await page.setViewportSize({ width: 100, height: 61 });  // Odd, so that a row is real
+    await open('explore=1&z=5e11&c=0.2499999999995%2B0i');
+    if (!await hasWebGPU()) return;
+    await page.waitForFunction(() => {
+      const { progress } = explorer.exploreMode;
+      return progress?.full && progress.iterations > 2000000;
+    }, null, { timeout: 60000 });
+    const row = await page.evaluate(async () => {
+      const mode = explorer.exploreMode;
+      const { values, width, pixel, re } = await new Promise(resolve => {
+        mode.onlayer = resolve;
+        mode.worker.postMessage({ type: 'readLayer' });
+      });
+      return Array.from({ length: width }, (_, x) => [
+        re[0] - 0.25 + re[1] + (x + 0.5 - width / 2) * pixel, values[30 * width + x]]);
+    });
+    const late = row.filter(([, value]) => value > 1100000);
+    expect(late.length).toBeGreaterThan(5);
+    for (const [beyond, value] of late) {
+      expect(Math.abs(value / (Math.PI / Math.sqrt(beyond)) - 1)).toBeLessThan(0.02);
+    }
+    // None of those that take longer is black
+    expect(row.filter(([beyond, value]) => beyond > 0 && value === -1)).toEqual([]);
+  }, TEST_TIMEOUT);
+
   test('a click zooms in 3 times at that point, a drag or a long press does not', async () => {
     await open('explore=1&c=-0.7463+0.1102i&z=20');
     if (!await hasWebGPU()) return;
@@ -351,19 +380,22 @@ describe('Explore mode', () => {
     await open('explore=1&lang=en');
     const counts = await page.evaluate(() => {
       const info = explorer.exploreMode.info;
-      function report(full, iterations, deepest, unfinished, done) {
-        info.setProgress({ full, iterations, deepest, unfinished, done, total: 100 });
-        return info.panel.querySelector('.info-iterations').textContent;
+      function report(full, iterations, deepest, unfinished) {
+        info.setProgress({ full, iterations, deepest, unfinished, total: 100 });
+        const count = info.panel.querySelector('.info-iterations');
+        return [count.textContent, getComputedStyle(count).opacity];
       }
       return [
-        report(false, 9000, 12000, 1, false),
-        report(true, 40, 500, 60, false),
-        report(true, 80, 600, 60, false),
-        report(true, 1048575, 700, 0, true),
-        report(true, 1048575, 1048575, 1, true)
+        report(false, 9000, 12000, 1),
+        report(true, 40, 500, 60),
+        report(true, 80, 600, 60),
+        report(true, 1048575, 700, 0),
+        report(true, 3000000, 3000000, 1)
       ];
     });
-    expect(counts).toEqual(['9,000', '40', '80', '700', '1,048,575 (max)']);
+    // The count of the preview is gray
+    expect(counts).toEqual([['9,000', '0.5'], ['40', '1'], ['80', '1'], ['700', '1'],
+      ['3,000,000', '1']]);
   }, TEST_TIMEOUT);
 
   test('the iterations in the panel tick up while the picture gets finished', async () => {

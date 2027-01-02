@@ -159,6 +159,7 @@ body.starting div#b_0:after { display: flex; position: absolute;
 #explore .explore-info dt { opacity: 0.65; }
 #explore .explore-info dd { margin: 0; direction: ltr; white-space: pre-line;
   overflow-wrap: anywhere; font-variant-numeric: tabular-nums; user-select: text; -webkit-user-select: text; }
+#explore .explore-info .info-preview { opacity: 0.5; }
 #explore .explore-info progress { display: block; width: 100%; height: 6px;
   margin-bottom: 10px; }
 /* The zoom is to the right of the button */
@@ -4925,7 +4926,7 @@ class ExploreCamera {
 // camera moves. Here it changes gradually, so that colors flow instead of jumping.
 class ExploreColors {
   static COUNT = 4096;        // Colors in the table. The renderer blends between them
-  static OCTAVES = 21;        // The table covers log2(1 + iterations) from 0 to this
+  static OCTAVES = 24;        // The table covers log2(1 + iterations) from 0 to this
   static EASE_MS = 250;
 
   constructor() {
@@ -5508,10 +5509,11 @@ class ExploreInfo {
   // The GPU reports the minimum over unfinished pixels in the current layer.
   // A finer layer can start below its preview. Once no pixels remain, the
   // minimum is undefined, so show the deepest iteration reached instead.
-  setProgress({ iterations, deepest, unfinished, total, full, done }) {
+  // The count of a preview is gray, because the full picture starts again from 0.
+  setProgress({ iterations, deepest, unfinished, total, full }) {
     const count = unfinished > 0 ? iterations : deepest;
-    const limit = done && unfinished > 0 ? ' (max)' : '';
-    this.set('iterations', count.toLocaleString(SELECTED_LANG) + limit);
+    this.set('iterations', count.toLocaleString(SELECTED_LANG));
+    this.panel.querySelector('.info-iterations').classList.toggle('info-preview', !full);
     const part = full ? 1 - unfinished / total : 0;
     // Round down, so that 100% means that nothing is left
     this.set('finished', full ? `${Math.floor(part * 1000) / 10}%` : '–');
@@ -8742,19 +8744,26 @@ const WGSL_ATTRACTION = `
           (distance == 0.0 || abs(length(a.der) - 1.0) < 0.01);
       }
 
-      // The orbit is near its checkpoint: is it caught in a cycle? Same decisions as
-      // AttractionTracker.judgeReturn(). Returns (action, new value for tracking).
-      fn judge_return(a: Attraction, tracking: u32,
-          distance: f32, rounding: f32, iter: u32, base_iter: u32) -> vec2<u32> {
+      // The orbit is near its checkpoint: is it proven to be caught in a cycle? Returns
+      // (action, new value for tracking).
+      fn judge_proof(a: Attraction, tracking: u32, distance: f32, rounding: f32) -> vec2<u32> {
         if (tracking == NOT_TRACKING) { return vec2<u32>(MOVE_CHECKPOINT, TRACKING); }
-        if (tracking == KNOWN_INSIDE || is_on_boundary(a, distance, iter, base_iter)) {
-          return vec2<u32>(CERTIFIED, tracking);
-        }
+        if (tracking == KNOWN_INSIDE) { return vec2<u32>(CERTIFIED, tracking); }
         if (is_attracting(a, distance + rounding)) {
           return vec2<u32>(
             select(MOVE_CHECKPOINT, CERTIFIED, tracking == CONFIRMING), CONFIRMING);
         }
         return vec2<u32>(KEEP_CHECKPOINT, tracking);
+      }
+
+      // Also gives up on pixels that seem to be on the boundary, without a proof. Same
+      // decisions as AttractionTracker.judgeReturn().
+      fn judge_return(a: Attraction, tracking: u32,
+          distance: f32, rounding: f32, iter: u32, base_iter: u32) -> vec2<u32> {
+        if (tracking != NOT_TRACKING && is_on_boundary(a, distance, iter, base_iter)) {
+          return vec2<u32>(CERTIFIED, tracking);
+        }
+        return judge_proof(a, tracking, distance, rounding);
       }
 `;
 
@@ -16435,9 +16444,17 @@ class FractalWorker {
 
 // The reference orbit, in quad-double precision. All pixels are computed as small
 // differences from it. It does not need the links between nearby points that boards use.
+//
+// It has at most MAX_POINTS. Pixels that still need more go from the last point back to an
+// earlier one that is almost the same, so they have no such limit.
 class ExploreOrbit extends QDReferenceOrbitMixin(Object) {
+  static MAX_POINTS = (1 << 20) - 1;
+  static LEAST_JUMP = 1 << 16;  // A short way back would leave no room to skip iterations
+  static NEGLIGIBLE = 1e-37;    // Less than a float32 can tell from 0 in the deepest view
+
   constructor(exponent, re, im) {
     super();
+    this.jump = null;           // Once it is full: the point to go to, and the difference
     this.config = { exponent };
     this.re = re;
     this.im = im;
@@ -16447,11 +16464,38 @@ class ExploreOrbit extends QDReferenceOrbitMixin(Object) {
   rebuildQDThreading() {}
   addThreadingPoint() {}
 
+  // Whether pixels at the last point must wait for the next one
+  canGrow() { return !this.refOrbitEscaped && !this.jump; }
+
   extend(iterations, deadline) {
-    while (!this.refOrbitEscaped && this.refIterations < iterations) {
+    const { MAX_POINTS } = ExploreOrbit;
+    const end = Math.min(iterations, MAX_POINTS);
+    while (!this.refOrbitEscaped && this.refIterations < end) {
       this.extendReferenceOrbit();
       if (this.refIterations % 64 === 0 && performance.now() > deadline) break;
     }
+    if (this.canGrow() && this.refIterations === MAX_POINTS) this.jump = this.findJump();
+  }
+
+  // The point nearest to the last one. The difference gets added to dz, which is exact apart
+  // from rounding, so the nearer the better. When the orbit repeats, the first point that is
+  // the same leaves most room to skip.
+  findJump() {
+    const { LEAST_JUMP, NEGLIGIBLE } = ExploreOrbit;
+    const last = this.refIterations, [re, , , , im] = this.getRefOrbit(last);
+    let nearest = null, least = Infinity;
+    for (let to = 1; to <= last - LEAST_JUMP && least > NEGLIGIBLE; to++) {
+      const z = this.getRefOrbit(to);
+      // The first double of each is enough to rule out nearly all points
+      if (Math.abs(re - z[0]) > least + 1e-15 || Math.abs(im - z[4]) > least + 1e-15) continue;
+      const delta = this.refDifference(last, to);
+      const distance = Math.hypot(...delta);
+      if (distance < least) {
+        least = distance;
+        nearest = { to, delta };
+      }
+    }
+    return nearest;
   }
 }
 
@@ -16461,6 +16505,12 @@ function zoomedOut(camera, factor) { return { ...camera, pixel: camera.pixel * f
 // One computed picture: a smooth iteration count per pixel. 0 means not known yet, and
 // INSIDE that the pixel is proven to be in the set.
 class ExploreLayer {
+  // After this many iterations, pixels that are not known yet are shown as black. Only the
+  // picture goes on, and colors those that escape later. At 2^29 the shader stops, because
+  // its numbers of iterations would soon not fit in 32 bits.
+  static MANY_ITERATIONS = (1 << 20) - 1;
+  static MAX_ITERATIONS = 1 << 29;
+
   constructor(buffer) {
     this.buffer = buffer;
     this.order = 0;                    // 0 while nothing was computed for it
@@ -16475,6 +16525,8 @@ class ExploreLayer {
     this.pixel = camera.pixel * stride;
     this.re = camera.re;
     this.im = camera.im;
+    this.maxIterations = stride === 1 ?
+      ExploreLayer.MAX_ITERATIONS : ExploreLayer.MANY_ITERATIONS;
     this.iterations = 1;               // Every unfinished pixel got this far, or further
     this.deepest = 1;                  // Most iterations of a pixel
     this.unfinished = this.width * this.height;
@@ -16489,6 +16541,9 @@ class ExploreLayer {
   // In a deep place, no pixel escapes in the first thousands of iterations. Until enough of
   // them are known, the others say nothing about being inside.
   hasPicture() { return this.unfinished < 0.9 * this.width * this.height; }
+
+  // Whether the pixels that are not known count as inside
+  looksDone() { return this.done || this.iterations >= ExploreLayer.MANY_ITERATIONS; }
 
   // Whether hardly any pixels are left, or doing twice as many iterations hardly helped, so
   // that they are probably inside.
@@ -16516,7 +16571,7 @@ class ExploreLayer {
 
   // Whether it fills the screen, which has this size in screen pixels
   covers(camera, { width, height }) {
-    if (this.order === 0 || !(this.done || this.hasPicture())) return false;
+    if (this.order === 0 || !(this.looksDone() || this.hasPicture())) return false;
     const [right, up] = this.offsetTo(camera).map(Math.abs);
     const size = camera.pixel / this.pixel / 2;  // Of half a pixel of the screen
     return right + size * width <= this.width / 2 + 1 && up + size * height <= this.height / 2 + 1;
@@ -16572,6 +16627,8 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
     orbit_end: u32,           // Index of the last reference point
     orbit_escaped: u32,
     max_iterations: u32,
+    jump_to: u32,             // Where to go from the last reference point, or 0 to wait there
+    jump_delta: vec2<f32>,    // The last point minus that one
   }
   struct Progress {
     unfinished: atomic<u32>,
@@ -16672,8 +16729,13 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
     for (var step = 0u; step < params.steps && p.iter < params.max_iterations; step++) {
       // Wait for more reference points, before the checks below: they must not see the same
       // iteration twice, because then it looks like a return to the checkpoint.
-      let at_end = p.ref_iter == params.orbit_end;
-      if (at_end && params.orbit_escaped == 0u) { break; }
+      var at_end = p.ref_iter == params.orbit_end;
+      if (at_end && params.orbit_escaped == 0u) {
+        if (params.jump_to == 0u) { break; }
+        p.dz += params.jump_delta;
+        p.ref_iter = params.jump_to;
+        at_end = false;
+      }
 
       let reference = orbit[p.ref_iter];
       let z_ref = reference.z;
@@ -16684,7 +16746,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
         break;
       }
 
-      // Same decisions as in the boards, see WGSL_ATTRACTION
+      // As in the boards, see WGSL_ATTRACTION, but without giving up
       var action = KEEP_CHECKPOINT;
       let distance = norm1(z - p.checkpoint);
       if (p.iter == fib.y) {
@@ -16692,8 +16754,7 @@ const EXPLORE_COMPUTE_SHADER = WGSL_ATTRACTION + WGSL_SKIP + WGSL_EXPLORE_VALUES
         fib = vec2<u32>(fib.y, fib.x + fib.y);
         if (tracking == CONFIRMING) { tracking = TRACKING; }
       } else if (distance <= params.near_checkpoint) {
-        let verdict = judge_return(
-          attraction, tracking, distance, FLOAT_ERROR, p.iter, p.base_iter);
+        let verdict = judge_proof(attraction, tracking, distance, FLOAT_ERROR);
         action = verdict.x;
         if (tracking == NOT_TRACKING) { period = p.iter - p.base_iter; }
         tracking = verdict.y;
@@ -16872,7 +16933,7 @@ const WGSL_EXPLORE_LAYERS = WGSL_EXPLORE_VALUES + `
   const LAYER_GIVEN_UP = 3u;  // For pixels that are still not known, take the best guess
   const LAYER_EMPTY = 4u;     // So few pixels are known that guesses would be all there is
   const COLOR_COUNT = 4096.0;
-  const COLOR_OCTAVES = 21.0;
+  const COLOR_OCTAVES = 24.0;
 
   @group(0) @binding(0) var<uniform> scene: Scene;
   @group(0) @binding(1) var<storage, read> values0: array<f32>;
@@ -17008,7 +17069,7 @@ class ExploreWorkspace {
   constructor(device) {
     const { STORAGE, COPY_DST } = GPUBufferUsage;
     const create = size => device.createBuffer({ size, usage: STORAGE | COPY_DST });
-    const points = ExploreRenderer.MAX_ITERATIONS + 1;
+    const points = ExploreOrbit.MAX_POINTS + 1;
     this.create = create;
     this.skipBlocks = create(points / 4 * SkipTable.FIELDS * 4);
     this.anchorBlocks = create(Math.ceil(points / 9) * SkipTable.FIELDS * 4);
@@ -17047,7 +17108,6 @@ class ExploreWorkspace {
 }
 
 class ExploreRenderer {
-  static MAX_ITERATIONS = (1 << 20) - 1;
   static PIXEL_BYTES = 48;
   static COLOR_COUNT = 4096;
   static LAYERS = 6;          // The picture, a coarse one before it, and the margins. While a
@@ -17088,6 +17148,7 @@ class ExploreRenderer {
 
   constructor(canvas, exponent, send, device) {
     this.canvas = canvas;
+    this.pauseUntil = 0;
     this.exponent = exponent;
     this.send = send;
     this.device = device;
@@ -17143,9 +17204,9 @@ class ExploreRenderer {
   createBuffers() {
     const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
     const create = (size, usage) => this.device.createBuffer({ size, usage });
-    const points = ExploreRenderer.MAX_ITERATIONS + 1;
+    const points = ExploreOrbit.MAX_POINTS + 1;
     this.buffers = {
-      params: create(48, UNIFORM | COPY_DST),
+      params: create(64, UNIFORM | COPY_DST),
       start: create(32, UNIFORM | COPY_DST),
       listSize: create(16, UNIFORM | COPY_DST),
       scene: create(112, UNIFORM | COPY_DST),
@@ -17215,6 +17276,8 @@ class ExploreRenderer {
     this.chooseWork();
     this.chooseMargin();
     const space = this.isMarginsTurn() ? this.margin : this.picture;
+    // The last few pixels may take forever, so leave the GPU idle half of the time
+    if (space.layer?.looksDone() && performance.now() < this.pauseUntil) return;
     if (space.layer) this.runBatch(space);
   }
 
@@ -17222,6 +17285,7 @@ class ExploreRenderer {
     const { picture, margin } = this;
     const { MARGIN_START_MS, MARGIN_PART } = ExploreRenderer;
     if (!margin.layer || !picture.layer) return !!margin.layer;
+    if (picture.layer.looksDone()) return true;
     return picture.layer.stride === 1 &&
       margin.spentMs < Math.max(MARGIN_START_MS, MARGIN_PART * picture.spentMs);
   }
@@ -17318,7 +17382,7 @@ class ExploreRenderer {
   hasPictureOf(camera) {
     const { width, height } = this.canvas;
     return this.layers.some(layer => {
-      if (layer.order === 0 || !(layer.done || layer.hasPicture())) return false;
+      if (layer.order === 0 || !(layer.looksDone() || layer.hasPicture())) return false;
       const [right, up] = layer.offsetTo(camera).map(Math.abs);
       const size = camera.pixel / layer.pixel / 2;  // Of half a pixel of the screen
       return 2 * size > 1 / 12 && right + size * width < 0.75 * layer.width &&
@@ -17435,8 +17499,7 @@ class ExploreRenderer {
   extendReference(space, iterations) {
     const { orbit, device, buffers } = this;
     const { skipTable, anchorTable } = space;
-    orbit.extend(Math.min(iterations, ExploreRenderer.MAX_ITERATIONS),
-      performance.now() + space.batchSizer.targetMs);
+    orbit.extend(iterations, performance.now() + space.batchSizer.targetMs);
     const end = orbit.refIterations;
     while (skipTable.points < end) {
       const z = orbit.getRefOrbit(skipTable.points + 1);
@@ -17480,7 +17543,8 @@ class ExploreRenderer {
     if (this.moving) {
       return this.touring ? [R.TOUR_MS, R.LEAST_WORK] : [R.MOVING_MS, R.LEAST_WORK_MOVING];
     }
-    const waiting = this.touring || performance.now() - layer.startTime > R.PATIENCE_MS;
+    const waiting = this.touring ||
+      (!layer.looksDone() && performance.now() - layer.startTime > R.PATIENCE_MS);
     return waiting ? [R.WAITING_MS, R.LEAST_WORK_WAITING] : [R.RESTING_MS, R.LEAST_WORK];
   }
 
@@ -17502,7 +17566,6 @@ class ExploreRenderer {
     const { device, buffers, orbit } = this;
     const { batchSizer, layer: work } = space;
     const batchStart = performance.now();
-    const { MAX_ITERATIONS } = ExploreRenderer;
     // Every batch takes some time besides its steps, much more while other pages use the
     // GPU. Then small batches would hardly be shorter, and get almost nothing done.
     const [targetMs, least] = this.batchLimits(work);
@@ -17513,12 +17576,14 @@ class ExploreRenderer {
     this.extendReference(space, 2 * work.iterations + steps);
 
     this.batchRunning = true;
-    const params = new ArrayBuffer(48);
+    const params = new ArrayBuffer(64);
     new Float32Array(params).set([
       qdToNumber(toQDSub(work.re, orbit.re)), qdToNumber(toQDSub(work.im, orbit.im)),
       work.pixel, Math.max(10 * work.pixel, 1e-6)]);
     new Uint32Array(params).set([work.width, work.height, steps, this.exponent,
-      orbit.refIterations, orbit.refOrbitEscaped ? 1 : 0, MAX_ITERATIONS], 4);
+      orbit.refIterations, orbit.refOrbitEscaped ? 1 : 0, work.maxIterations,
+      orbit.jump?.to ?? 0], 4);
+    new Float32Array(params).set(orbit.jump?.delta ?? [0, 0], 12);
     device.queue.writeBuffer(buffers.params, 0, params);
     const encoder = device.createCommandEncoder();
     if (work.unfinished < 0.9 * work.listed) this.listPixels(encoder, space);
@@ -17535,14 +17600,15 @@ class ExploreRenderer {
     const [unfinished, beforeMax, deepest] =
       new Uint32Array(buffers.progressRead.getMappedRange());
     buffers.progressRead.unmap();
-    const iterations = MAX_ITERATIONS - beforeMax;
+    const iterations = work.maxIterations - beforeMax;
     // When all pixels wait for the reference orbit, the time says nothing about the steps
-    const waiting = !orbit.refOrbitEscaped && iterations >= orbitEnd;
+    const waiting = orbit.canGrow() && iterations >= orbitEnd;
     if (!waiting) batchSizer.record(steps, performance.now() - startTime);
     this.batchRunning = false;
     if (work !== space.layer) return;  // Resized in the meantime
 
-    space.spentMs += performance.now() - batchStart;
+    const batchMs = performance.now() - batchStart, lookedDone = work.looksDone();
+    space.spentMs += batchMs;
     work.iterations = iterations;
     work.deepest = Math.max(work.deepest, deepest);
     const shown = !this.touring;  // Frames of a tour are shown when they are ready
@@ -17550,9 +17616,10 @@ class ExploreRenderer {
     const hadPicture = work.hasPicture();
     work.unfinished = unfinished;
     if (!hadPicture && work.hasPicture()) work.pictureTime = performance.now();
-    if (unfinished === 0 || iterations >= MAX_ITERATIONS) {
-      work.done = true;
-      this.changed = true;
+    work.done = unfinished === 0 || iterations >= work.maxIterations;
+    if (work.looksDone()) {
+      if (!lookedDone) this.changed = true;
+      this.pauseUntil = performance.now() + batchMs;
     }
     if (space === this.picture) {
       this.send({ type: 'progress', unfinished, iterations, deepest: work.deepest,
@@ -17587,7 +17654,7 @@ class ExploreRenderer {
 
   // See the constants in WGSL_EXPLORE_LAYERS
   layerState(layer) {
-    if (layer.done) return layer.stride === 1 || layer.givenUp ? 2 : 1;
+    if (layer.looksDone()) return layer.stride === 1 || layer.givenUp ? 2 : 1;
     if (!layer.hasPicture()) return 4;
     return layer.givenUp ? 3 : 1;
   }

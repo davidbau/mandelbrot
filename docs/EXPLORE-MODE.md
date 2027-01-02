@@ -25,7 +25,7 @@ It needs WebGPU with `OffscreenCanvas`, and says so if the browser does not have
 - **`ExploreMode`** (page): elements, input, the URL, and messages to the worker.
 - **`ExploreCamera`** (page): the visible region. The center is in quad-double precision.
 - **`ExploreColors`** (page): turns a histogram into a table of colors.
-- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Iterations shows the smallest count among unfinished pixels in the layer being computed. The count can drop when a finer layer replaces a preview. Once all pixels finish, the panel shows the deepest iteration reached. "(max)" means that the rest of the pixels reached the limit, about a million.
+- **`ExploreInfo`** (page): the zoom in the corner, and the panel with more about the place. Iterations shows the smallest count among unfinished pixels in the layer being computed. It is gray for a preview, because the finer layer that replaces it starts again from 0. Once all pixels finish, the panel shows the deepest iteration reached.
 - **`ExploreRenderer`** (worker): computes layers with WebGPU and draws them on the canvas.
 
 The renderer has a worker of its own, so a deep reference orbit never delays the mouse. The page tells it where the camera is, once per frame.
@@ -57,7 +57,13 @@ Frames are kept until the next movie, so the way back needs no computing.
 
 ## Computing a Pixel
 
-The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a quad-double reference orbit, rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points, so inside tiny deep copies of the set, black pixels may never be proven. Those are followed for a million iterations. And short cycles are found by not skipping for 64 iterations after each checkpoint.
+The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a quad-double reference orbit, rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points, so inside tiny deep copies of the set, black pixels may never be proven. Those are followed for as long as the view stays. And short cycles are found by not skipping for 64 iterations after each checkpoint.
+
+After a million iterations, pixels that are not known yet are shown in black, but the picture is not done. The renderer finishes the margins, and then goes on for as long as the camera rests, using the GPU half of the time. Pixels that escape later get their color. Previews, margins and the frames of a movie stop at a million.
+
+The reference orbit does stop at a million points, to limit memory. A pixel at its last point goes back to the earlier point that is nearest to it, and adds the difference between the two to its `dz`. That changes nothing about the orbit of the pixel, apart from rounding. In a copy of the set the reference orbit repeats, so the difference is almost 0. Elsewhere, `dz` is usually large by then. The boards do the same, but search only the last 12,000 points.
+
+The boards also give up on pixels whose orbits have looked neutral for a million iterations, and make them black. Explore mode does not, because such a pixel can still escape.
 
 An orbit near the boundary of the set can come back to its checkpoint thousands of times without being caught in a cycle. Once the period is known, the shader skips from one return to the next, and gets the derivatives for the certificate from the blocks of the `SkipTable`.
 

@@ -188,6 +188,7 @@ causes were guesses, made when reusing results of a coarser view and when detect
 - **About this place.** In explore mode, point at the zoom in the corner, or tap it, to see the center, the iterations and how much is finished, and to copy a link.
 - **Better guesses while you wait.** In explore mode, pixels that are not known yet are black or colored depending on whether their orbits contract.
 - **Faster explore mode in grainy places.** The GPU computes only a list of the pixels that are left, instead of waiting for slow pixels all over the picture.
+- **No limit of a million iterations.** In explore mode the picture gets better for as long as you stay. Pixels that need more iterations than the reference orbit has go back to an earlier point of it that is almost the same.
 - **Long paths of large views.** They are computed a few at a time, the most zoomed-in first,
   because each can need 900 MB on the GPU. That memory is released as soon as a view is done.
 - **Smooth colors** without bands, with the **S** key.
