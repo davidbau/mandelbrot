@@ -51,6 +51,22 @@ describe('ExploreCamera', () => {
     }
   });
 
+  test('a click goes to the deepest level of tiles within its factor', () => {
+    const { levelWithin } = ExploreCamera;
+    for (const level0 of [0.003, 7e-200]) {
+      expect(levelWithin(level0, 4, level0) / level0).toBeCloseTo(1 / 4, 12);
+      // Rounding errors of earlier zooms do not matter
+      expect(levelWithin(level0 * (1 + 1e-10), 4, level0) / level0).toBeCloseTo(1 / 4, 12);
+      for (const zoom of [0.01, 0.9, 1.1, 1.9, 3, 1e6]) {
+        const before = level0 / zoom, after = levelWithin(before, 4, level0);
+        const halvings = Math.log2(level0 / after);
+        expect(halvings).toBeCloseTo(Math.round(halvings), 9);
+        expect(before / after).toBeGreaterThan(2);
+        expect(before / after).toBeLessThanOrEqual(4 * (1 + 1e-5));
+      }
+    }
+  });
+
   test('zoom stops at both limits', () => {
     const camera = new ExploreCamera(0, 0, 1e-289, 0.01);
     camera.zoom(1e6, 100, 100);

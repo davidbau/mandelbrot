@@ -399,7 +399,7 @@ describe('Explore mode', () => {
     expect(await count()).toBe(0);
   }, TEST_TIMEOUT);
 
-  test('a click zooms in 3 times at that point, a drag or a long press does not', async () => {
+  test('a click zooms in 4 times at that point, a drag or a long press does not', async () => {
     await open('explore=1&c=-0.7463+0.1102i&z=20');
     if (!await hasWebGPU()) return;
     await finished();
@@ -420,20 +420,30 @@ describe('Explore mode', () => {
       expect(Math.abs(now.im - start.im)).toBeLessThan(start.pixel / 100);
     };
     await page.mouse.click(120, 30);
-    await expectZoom(3);
+    await expectZoom(4);
     await page.mouse.dblclick(120, 30);
-    await expectZoom(27);
+    await expectZoom(64);
     await page.mouse.move(120, 30);
     await page.mouse.down();
     await page.waitForTimeout(500);
     await page.mouse.up();
-    await expectZoom(27);
+    await expectZoom(64);
     await page.mouse.down();
     await page.mouse.move(90, 30, { steps: 5 });
     await page.waitForTimeout(100);
     await page.mouse.up();
     await rested();
-    expect(start.pixel / (await at(90, 30)).pixel).toBeCloseTo(27, 5);
+    expect(start.pixel / (await at(90, 30)).pixel).toBeCloseTo(64, 5);
+    // From between two levels, it goes to the next but one
+    await page.mouse.wheel(0, -100);
+    await page.waitForFunction(() => explorer.exploreMode.camera.zoomLeft !== 0);
+    await rested();
+    const between = Math.log2(start.pixel / (await at(90, 30)).pixel);
+    expect(Math.abs(between - Math.round(between))).toBeGreaterThan(0.01);
+    await page.mouse.click(90, 30);
+    await rested();
+    expect(Math.log2(start.pixel / (await at(90, 30)).pixel))
+      .toBeCloseTo(Math.floor(between) + 2, 5);
   }, TEST_TIMEOUT);
 
   test('on a touch screen, the hint names the x, and a touch near it leaves', async () => {

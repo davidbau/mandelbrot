@@ -454,7 +454,7 @@ table{border-collapse:collapse;width:100%;font-size:15.5px}th,td{text-align:star
 <tr><th>You</th><th>The page</th><th>The worker computes</th><th>What makes it smooth</th></tr></thead><tbody>
 <tr><td>Drag</td><td>pans, then glides</td><td>tiles around the screen, most in that direction</td><td>Tiles stay, so only those at the new edge are computed</td></tr>
 <tr><td>Scroll or pinch</td><td>zooms around the pointer, measures the speed</td><td>tiles of the levels that come next</td><td>Coarse levels reach far beyond the screen, so the edge is rarely empty</td></tr>
-<tr><td>Click or tap</td><td>zooms in 3 times at that point</td><td>a coarse level first if nothing is known</td><td>Replaces the reference orbit only if the old one is too far away</td></tr>
+<tr><td>Click or tap</td><td>zooms in up to 4 times at that point, to a level of tiles</td><td>a coarse level first if nothing is known</td><td>Replaces the reference orbit only if the old one is too far away</td></tr>
 <tr><td>M</td><td>asks for a path, shows the preparation</td><td>one frame per doubling, all on one orbit</td><td>Frames lie inside each other and fade, the speed only ever goes down</td></tr>
 <tr><td>T</td><td>builds a new color table</td><td>nothing</td><td>Recolors at once, because tiles hold counts and not colors</td></tr>
 <tr><td>Point at the zoom</td><td>opens the panel</td><td>nothing</td><td>Shows progress that arrives after each batch</td></tr></tbody></table></div></section>

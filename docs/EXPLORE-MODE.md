@@ -8,7 +8,7 @@ Explore mode fills the screen with one view that you drag and zoom freely. It is
 |----|----|
 | Enter | **Alt-Enter** (**Cmd-Enter** on a Mac) or just **Enter**, the full-screen icon, the link in the help text, or `?explore=1` |
 | Move | Drag, or the arrow keys |
-| Zoom | Click or tap (3×, toward that point), scroll, pinch, or **I** / **O** or **+** / **-** |
+| Zoom | Click or tap (up to 4×, toward that point), scroll, pinch, or **I** / **O** or **+** / **-** |
 | Zoom out to the whole set, and back | **M** |
 | See the center, the iterations and how much is finished, or copy a link | Point at the zoom in the corner, or tap it |
 | Change colors | **T** (Shift-**T** for reverse) |
@@ -60,6 +60,8 @@ The goal is to have as many right pixels as possible on the screen at any moment
 4. **Priority** is need times rate, for the time it takes on the GPU. Each batch computes the tiles with the highest one together.
 
 So while you move a lot, the GPU works on tiles around and below the screen. While you linger in a place that needs many iterations, staying becomes likely, and the screen gets that part of the time before anything else. After a million iterations, pixels that are not known yet are shown in black, but they go on for as long as you stay. They use a quarter of the time of the GPU, and only a twentieth when no more of them get finished.
+
+A click zooms in 4 times, which ends exactly on a level again. After scrolling or pinching, the zoom is usually between two levels, and then a click goes to the one that is 2 to 4 times deeper. On a level, each pixel of a tile is one of the screen. Between levels, tiles can have up to 4 times as many pixels as the screen, or twice as many on a fine one.
 
 At a new place, the level with pixels 4 times as wide comes first, until there is something to see.
 
@@ -114,7 +116,7 @@ Skipping has three parts (`ExploreTables`), which work for pixels at any distanc
 
 - **`PrefixTable`** has blocks of every length from the start of the reference orbit, where pixels are after every rebase. One of them replaces about ten aligned blocks.
 - **`SkipTable`** has aligned blocks of 8, 16, 32... iterations elsewhere.
-- **`PolynomialTable`** is for when `dz` is not tiny any more. A linear block needs `|dz|` below about 2^-24 of `|Z|`. From there a pixel used to take hundreds of single steps until it escaped, which was nearly all of the work in deep views. But a block of iterations is still a polynomial of `dz`, and with the terms up to `dz^12` it is accurate to a good part of `|Z|`. The blocks have a radius within which `dz` provably stays below half of `|Z|` at every iteration, so a jump never misses a rebase or an escape. The derivatives for the certificate are those of the polynomial. With them, most deep views are finished in half the time or less, counted from opening them. A few gain nothing, and the last 0.1% of the pixels near the edge of a copy take longer. They help little above pixels of 1e-12, so the shader for those does without them.
+- **`PolynomialTable`** is for when `dz` is not tiny any more. A linear block needs `|dz|` below about 2^-24 of `|Z|`. From there a pixel used to take hundreds of single steps until it escaped, which was nearly all of the work in deep views. But a block of iterations is still a polynomial of `dz`, and with the terms up to `dz^12` it is accurate to a good part of `|Z|`. The blocks have a radius within which `dz` provably stays below half of `|Z|` at every iteration, so a jump never misses a rebase or an escape. The derivatives for the certificate are those of the polynomial. With them, most deep views are finished in half the time or less, counted from opening them. A step with polynomials takes 5 to 50% longer, so they only pay off where they save enough steps. With pixels between 1e-12 and 1e-17 they save few, and pictures take about as long or up to 20% longer. At the edge of a copy, most steps are blocks that go around the period, which they do not replace, and the last 0.1% of the pixels take longer. They help little above pixels of 1e-12, so the shader for those does without them.
 
 The idea of the first and the last, and the way to bound the error, are from [mandelbrot-js](https://github.com/tiberiu02/mandelbrot-js) by Tiberiu Musat.
 

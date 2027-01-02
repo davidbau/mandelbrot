@@ -4877,6 +4877,14 @@ class ExploreCamera {
     this.zoomPoint = [right, up];
   }
 
+  // The smallest pixel for a zoom by at most this factor that is a level of tiles: levelPixel
+  // halved or doubled some number of times. There, each pixel of the screen is one of a tile,
+  // so no more than necessary must be computed.
+  static levelWithin(pixel, factor, levelPixel) {
+    const halvings = Math.floor(Math.log2(levelPixel / pixel * factor) + 1e-6);
+    return levelPixel * 2 ** -halvings;
+  }
+
   glide(right, up) { this.velocity = [right, up]; }
 
   // Measure the speed of all kinds of zooms, averaged over about 100 ms
@@ -5083,7 +5091,7 @@ class ExploreMode {
   static STEPS = 3;           // At most this many from the whole set to the region
   static WHEEL_SPEED = 0.002; // Logarithm of the zoom factor per pixel of wheel movement
   static PINCH_SPEED = 0.01;  // The same for a pinch on a trackpad
-  static TAP_ZOOM = 3;        // Zoom factor of a click or tap
+  static TAP_ZOOM = 4;        // Most that a click or tap zooms. It goes to a level of tiles
   static TAP_DISTANCE = 6;    // It moves less than this, in CSS pixels...
   static TAP_MS = 400;        // ...and is shorter than this
 
@@ -5296,11 +5304,12 @@ class ExploreMode {
     // Pixels of the picture are at most as large as those of the screen. On fine screens, they
     // are about as large.
     const sharpness = this.ratio >= 2 ? Math.SQRT2 : 1;
-    this.worker.postMessage(
-      { type: 'resize', width: this.width, height: this.height, sharpness });
     const [size, re, im] = this.region;
     this.camera = new ExploreCamera(
       re, im, this.pixelFor(size), 4 * this.pixelFor(this.config.firstsize));
+    this.levelPixel = this.camera.pixel;  // Of the tiles of level 0
+    this.worker.postMessage({ type: 'resize', width: this.width, height: this.height, sharpness,
+      levelPixel: this.levelPixel });
     this.cameraChanged = true;
     this.pointInfo.resize();
   }
@@ -5439,8 +5448,9 @@ class ExploreMode {
       // The point stays where it is, so that more taps go deeper there. A quick second tap
       // adds to what is left of the first zoom.
       if (short && e.type === 'pointerup') {
-        this.camera.zoomSmoothly(
-          ExploreMode.TAP_ZOOM * Math.exp(this.tap.zoomLeft), ...this.point(e));
+        const before = this.camera.pixel / Math.exp(this.tap.zoomLeft);
+        const after = ExploreCamera.levelWithin(before, ExploreMode.TAP_ZOOM, this.levelPixel);
+        this.camera.zoomSmoothly(this.camera.pixel / after, ...this.point(e));
       }
       return;
     }
@@ -17778,13 +17788,14 @@ class ExploreRenderer {
   }
 
   // The page sends the size of the screen in pixels. It never exceeds maxPixels. sharpness is
-  // the size that pixels of the picture may have, in those.
-  resize(width, height, sharpness) {
+  // the size that pixels of the picture may have, in those. levelPixel is for tiles of level 0.
+  resize(width, height, sharpness, levelPixel) {
     const { STORAGE, COPY_DST, COPY_SRC } = GPUBufferUsage;
     const { PIXEL_BYTES, VALUE_SCREENS, MOST_AREAS } = ExploreRenderer;
     this.canvas.width = width;
     this.canvas.height = height;
     this.sharpness = sharpness;
+    this.levelPixel = levelPixel;
     this.maps.clear();
     this.map?.layer.buffer.destroy();
     this.map = null;
@@ -17823,7 +17834,7 @@ class ExploreRenderer {
     this.ahead = ahead;
     this.focus = focus;
     this.moving = ahead !== null;
-    this.grid ??= new ExploreGrid(camera);
+    this.grid ??= new ExploreGrid({ ...camera, pixel: this.levelPixel });
     this.place = this.grid.placeOf(camera);
     if (!this.grid.isNear(this.tileAt(this.grid.levelFor(camera.pixel) + 2, this.place))) {
       const kept = this.grid.moveOrigin(this.place, [...this.tiles.values()]);
@@ -19614,7 +19625,9 @@ self.onmessage = async ({ data }) => {
         frame();
         break;
       }
-      case 'resize': exploreRenderer.resize(data.width, data.height, data.sharpness); break;
+      case 'resize':
+        exploreRenderer.resize(data.width, data.height, data.sharpness, data.levelPixel);
+        break;
       case 'camera': exploreRenderer.setCamera(data.camera, data.ahead, data.focus); break;
       case 'tour': exploreRenderer.startTour(data.frames); break;
       case 'endTour': exploreRenderer.endTour(); break;
