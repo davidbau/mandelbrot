@@ -78,7 +78,7 @@ We simulated someone who explores, and compared the screen at each moment with t
 | Dragging | 16 → 45% | 16 → 64% | 24 → 71% |
 | Resting after that | 17 → 97% | 17 → 97% | 25 → 94% |
 
-It has a price. Opening a deep place and only waiting takes 15 to 50% longer until all pixels are there, because tiles reach beyond the screen and some time goes to what is around it.
+While the screen is not finished, other tiles get only the part of each batch that fits how likely you are to move. At first they filled up every batch. Then the last pixels of the screen, which need many steps one after the other, had to wait for them.
 
 ## Best Guesses
 
@@ -116,11 +116,11 @@ Skipping has three parts (`ExploreTables`), which work for pixels at any distanc
 
 - **`PrefixTable`** has blocks of every length from the start of the reference orbit, where pixels are after every rebase. One of them replaces about ten aligned blocks.
 - **`SkipTable`** has aligned blocks of 8, 16, 32... iterations elsewhere.
-- **`PolynomialTable`** is for when `dz` is not tiny any more. A linear block needs `|dz|` below about 2^-24 of `|Z|`. From there a pixel used to take hundreds of single steps until it escaped, which was nearly all of the work in deep views. But a block of iterations is still a polynomial of `dz`, and with the terms up to `dz^12` it is accurate to a good part of `|Z|`. The blocks have a radius within which `dz` provably stays below half of `|Z|` at every iteration, so a jump never misses a rebase or an escape. The derivatives for the certificate are those of the polynomial. With them, most deep views are finished in half the time or less, counted from opening them. A step with polynomials takes 5 to 50% longer, so they only pay off where they save enough steps. With pixels between 1e-12 and 1e-17 they save few, and pictures take about as long or up to 20% longer. At the edge of a copy, most steps are blocks that go around the period, which they do not replace, and the last 0.1% of the pixels take longer. They help little above pixels of 1e-12, so the shader for those does without them.
+- **`PolynomialTable`** is for when `dz` is not tiny any more. A linear block needs `|dz|` below about 2^-24 of `|Z|`. From there a pixel used to take hundreds of single steps until it escaped, which was nearly all of the work in deep views. But a block of iterations is still a polynomial of `dz`, and with the terms up to `dz^12` it is accurate to a good part of `|Z|`. The blocks have a radius within which `dz` provably stays below half of `|Z|` at every iteration, so a jump never misses a rebase or an escape. The derivatives for the certificate are those of the polynomial. With them, most deep views are finished in half the time or less, counted from opening them. The polynomials have one term for `dz * dc`, too. Without it, they could be used only where `dc` is 2^24 times smaller than `dz`. With pixels between 1e-12 and 1e-17 that is rare, and pictures there took longer with polynomials than without. They help little above pixels of 1e-12, so the shader for those does without them.
 
 The idea of the first and the last, and the way to bound the error, are from [mandelbrot-js](https://github.com/tiberiu02/mandelbrot-js) by Tiberiu Musat.
 
-A pixel looks for short cycles only if small changes of `z` did not grow much since the last checkpoint, because near an attracting cycle they shrink. And the next checkpoint waits for the end of a block. Without these two rules, a deep pixel took 64 single steps after each checkpoint, and then many short blocks around it.
+A pixel looks for short cycles only if small changes of `z` did not double between the last two checkpoints, because near an attracting cycle they shrink. This does not change what counts as a proof. Before, they could grow 16 times. In some deep views that made nearly all pixels look for a cycle in vain, in single steps, and took three quarters of the time. And the next checkpoint waits for the end of a block. Without these two rules, a deep pixel took 64 single steps after each checkpoint, and then many short blocks around it.
 
 There are three variants of the shader. Below pixels of 1e-30, `dz` and `dc` do not fit in a float32, so each has an exponent of its own, and so do points of the reference orbit that are very near 0. The exponent of `dz` is in the higher 12 bits of `ref_iter`. This arithmetic is in `WGSL_SCALED`, which `GpuAdaptiveBoard` also uses. It takes up to 40% longer, so ordinary views do without. Forced on those, it gives equally accurate pictures.
 

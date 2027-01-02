@@ -200,8 +200,8 @@ describe('PolynomialTable', () => {
       table.addPoint(re, im);
     }
     expect(table.blocks).toBe(linear.blocks);
-    let usable = 0, largest = 0;
-    for (const { index, start, length, a } of blocksOf(linear, 0)) {
+    let usable = 0, largest = 0, worst = 0;
+    for (const { index, start, length, a, b } of blocksOf(linear, 0)) {
       const row = table.data.slice(
         index * PolynomialTable.FIELDS, (index + 1) * PolynomialTable.FIELDS);
       const reach = 2 ** row[22];
@@ -225,8 +225,29 @@ describe('PolynomialTable', () => {
         const jumped = times(times(a, first), [1 + value[0], value[1]]);
         const error = Math.hypot(jumped[0] - dz[0], jumped[1] - dz[1]);
         expect(error / Math.hypot(...dz)).toBeLessThan(2 ** -22);
+
+        // With the largest dc for which the GPU uses the block, at dz of different sizes
+        for (const part of [1, 2 ** -3, 2 ** -8]) {
+          const start_dz = first.map(x => x * part), v = u.map(x => x * part);
+          const ratio = 2 ** Math.min(-12, row[23] - 2 * Math.log2(part));
+          const size = ratio * Math.hypot(...times(a, start_dz)) / Math.hypot(...b);
+          const dc = [size * Math.cos(angle * 2 + 1), size * Math.sin(angle * 2 + 1)];
+          let exact = start_dz;
+          for (let i = start; i < start + length; i++) {
+            exact = exactStep(points[i], exact, dc, exponent);
+          }
+          let sum = [0, 0];
+          for (let k = 11; k > 0; k--) {
+            sum = times([sum[0] + row[2 * k - 2], sum[1] + row[2 * k - 1]], v);
+          }
+          const own = times(times(a, start_dz), [1 + sum[0], sum[1]]);
+          const [x, y] = times([row[24], row[25]], v), shift = times(times(b, dc), [1 + x, y]);
+          const off = Math.hypot(own[0] + shift[0] - exact[0], own[1] + shift[1] - exact[1]);
+          worst = Math.max(worst, off / Math.hypot(...exact));
+        }
       }
     }
+    expect(worst).toBeLessThan(2 ** -21);
     expect(usable).toBeGreaterThan(20);
     expect(largest).toBeGreaterThan(0.01);  // Much more than the 1e-7 of linear blocks
   });

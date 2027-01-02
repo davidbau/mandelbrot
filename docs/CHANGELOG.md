@@ -231,6 +231,22 @@ of a page with four such views take at most about 0.5 GB, more than 1.2 GB befor
 
 **January 2027: tiles.** Explore mode computes tiles instead of whole pictures, and keeps them, so going back to a place needs no computing. What it computes ahead depends on what you did in the last minute: zoom and drag a lot, and it prepares for that; linger, and the screen gets nearly all of the time. There still is no limit to the iterations. In simulated use at three deep places, 40 to 97% of the pixels were right at any moment, 15 to 51% before. Opening a deep place and only waiting takes 15 to 50% longer. Keeping tiles and working ahead are ideas from [mandelbrot-js](https://github.com/tiberiu02/mandelbrot-js) by Tiberiu Musat. See [Explore Mode](EXPLORE-MODE.md#tiles).
 
+**January 2027: fewer steps.** Deep views in explore mode are finished 3.3 to 4 times as fast, views of tiny copies of the set 1.1 to 2.5 times, and shallow ones up to twice. Time until 99.5% of a screen of 2400 x 1600 pixels is right, from when the view opens, on an Apple GPU:
+
+| Pixel | Before | After |
+|---|---|---|
+| 2e-13 | 1.29 s | 0.34 s |
+| 1e-20 | 1.58 s | 0.41 s |
+| 1e-76 | 1.39 s | 0.38 s |
+| 1e-280 | 1.54 s | 0.47 s |
+| 5e-78, a copy of the set | 0.52 s | 0.43 s |
+| 7e-26, the edge of a copy | 1.78 s | 0.70 s |
+| 1e-9, a spiral | 3.01 s | 2.54 s |
+
+- Pixels that will escape no longer look for a cycle in vain. That took most of the steps.
+- Jumps with polynomials have a term for `dz * dc`, so they also work with pixels of 1e-12 to 1e-17.
+- The last pixels of the screen do not wait for the tiles around it.
+
 Known limits: explore mode needs WebGPU. It was not tested on real touch screens or in Safari.
 
 ## Technical Milestones

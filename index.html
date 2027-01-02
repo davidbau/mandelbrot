@@ -8123,7 +8123,9 @@ class PrefixTable extends SkipTable {
 // From there on, a pixel needs many more iterations until it escapes or is rebased, and no
 // linear block fits. But a block of iterations is still a polynomial F of dz. So for each block
 // of a SkipTable this has the terms up to dz^12, as
-//   dz' = A * dz * (1 + r2 * u + r3 * u^2 + ... + r12 * u^11) + B * dc,  with u = dz / R
+//   dz' = A * dz * (1 + r2 * u + r3 * u^2 + ... + r12 * u^11) + B * dc * (1 + s * u),
+// with u = dz / R. Without s, jumps would be accurate only where dc is 2^24 times smaller than
+// dz, which is rare in views that are not very deep.
 //
 // The radius R must be safe, or the jump would miss an iteration where the pixel has to be
 // rebased. So there is a larger radius G. While |dz| <= G at the start, |dz| stays below half
@@ -8131,11 +8133,13 @@ class PrefixTable extends SkipTable {
 // of |F|. By Cauchy's estimate, the term of dz^k is then at most M (|dz| / G)^k, even for
 // terms that are not computed. For that the terms up to dz^20 are computed.
 //
-// In here, a block is { logG, logM, c }: F(G u) = M * (sum of c[k] u^k), so |c[k]| <= 1.
+// In here, a block is { logG, logM, c }: F(G u) = M * (sum of c[k] u^k), so |c[k]| <= 1. And
+// b is how F changes with dc, in the same way: M * (sum of b[k] u^k), from k = 0.
 class PolynomialTable {
   static TERMS = 12;          // That the GPU uses
   static KNOWN = 20;          // That are computed
-  static FIELDS = 24;         // r2 ... r12 as complex numbers, log2 R, limit of log2 |dc / dz|
+  static FIELDS = 26;         // r2 ... r12 as complex numbers, log2 R, limit for dc, s
+  static DC_TERMS = 4;        // Of b. The GPU uses two, and the others tell how accurate that is
   static PRECISION = 2 ** -24;
   static LARGEST = 30;        // |z| during a block. It must not miss an escape
 
@@ -8211,6 +8215,7 @@ class PolynomialTable {
     const logM = Math.log2(follow(2 ** low));
     let c = new Float64Array(2 * KNOWN + 2);
     c[2] = 2 ** low;
+    let b = new Float64Array(2 * PolynomialTable.DC_TERMS);
     for (const [re, im] of points) {
       const step = new Float64Array(2 * KNOWN + 2);
       let pr = 1, pi = 0;     // Powers of the reference point
@@ -8221,15 +8226,18 @@ class PolynomialTable {
         }
         [pr, pi] = [pr * re - pi * im, pr * im + pi * re];
       }
+      b = this.advanceDc(step, c, b, 1);
+      b[0] += 1;
       c = this.compose(step, c);
     }
-    return this.scaled(c, low, logM, 2 ** -logM);
+    return this.scaled(c, b, low, logM, 2 ** -logM);
   }
 
-  scaled(c, logG, logM, factor) {
+  scaled(c, b, logG, logM, factor) {
     for (let i = 0; i < c.length; i++) c[i] *= factor;
+    for (let i = 0; i < b.length; i++) b[i] *= factor;
     if (!(Math.hypot(c[2], c[3]) > 0) || !isFinite(logG) || !isFinite(logM)) return null;
-    return { logG, logM, c, sizes: Float64Array.from(
+    return { logG, logM, c, b, sizes: Float64Array.from(
       { length: PolynomialTable.KNOWN + 1 }, (_, k) => Math.hypot(c[2 * k], c[2 * k + 1])) };
   }
 
@@ -8256,6 +8264,41 @@ class PolynomialTable {
       [work, sum] = [sum, work];
     }
     return sum.slice();
+  }
+
+  // The first terms of y(x(u)), where y also has a constant term: y = y[0] + y[1] x + ...
+  static firstTerms(y, x) {
+    const { DC_TERMS } = PolynomialTable;
+    let sum = new Float64Array(2 * DC_TERMS);
+    for (let k = DC_TERMS - 1; k >= 0; k--) {
+      sum = PolynomialTable.product(sum, x);
+      sum[0] += y[2 * k];
+      sum[1] += y[2 * k + 1];
+    }
+    return sum;
+  }
+
+  static product(x, y) {
+    const { DC_TERMS } = PolynomialTable;
+    const result = new Float64Array(2 * DC_TERMS);
+    for (let i = 0; i < DC_TERMS; i++) {
+      for (let j = 0; i + j < DC_TERMS; j++) {
+        result[2 * (i + j)] += x[2 * i] * y[2 * j] - x[2 * i + 1] * y[2 * j + 1];
+        result[2 * (i + j) + 1] += x[2 * i] * y[2 * j + 1] + x[2 * i + 1] * y[2 * j];
+      }
+    }
+    return result;
+  }
+
+  // How y(x(u)) changes with dc because x does, by b * factor: y'(x(u)) b(u) factor
+  advanceDc(y, x, b, factor) {
+    const { DC_TERMS, firstTerms, product } = PolynomialTable;
+    const derivative = new Float64Array(2 * DC_TERMS);
+    for (let k = 0; k < DC_TERMS; k++) {
+      derivative[2 * k] = (k + 1) * y[2 * k + 2] * factor;
+      derivative[2 * k + 1] = (k + 1) * y[2 * k + 3] * factor;
+    }
+    return product(firstTerms(derivative, x), b);
   }
 
   // The most that |F| / M can be, when |dz| <= t * G
@@ -8295,9 +8338,14 @@ class PolynomialTable {
       inner[2 * k] = x.c[2 * k] * factor;
       inner[2 * k + 1] = x.c[2 * k + 1] * factor;
     }
+    const { DC_TERMS, firstTerms } = PolynomialTable;
+    const b = this.advanceDc(
+      y.c, inner, x.b.map((value, i) => value * 2 ** (log * (i >> 1))), 2 ** -room);
+    const own = firstTerms(y.b, inner);
+    for (let i = 0; i < 2 * DC_TERMS; i++) b[i] += own[i];
     const most_y = most(y.sizes, most(x.sizes, 2 ** log) / limit);
     return this.scaled(
-      this.compose(y.c, inner), x.logG + log, y.logM + Math.log2(most_y), 1 / most_y);
+      this.compose(y.c, inner), b, x.logG + log, y.logM + Math.log2(most_y), 1 / most_y);
   }
 
   // The logarithm of R / G: where the first 12 terms are as accurate as a float32, and the
@@ -8318,7 +8366,7 @@ class PolynomialTable {
   }
 
   store(block, length) {
-    const { FIELDS, TERMS, PRECISION } = PolynomialTable;
+    const { FIELDS, TERMS, DC_TERMS, PRECISION } = PolynomialTable;
     const at = this.blocks++ * FIELDS;
     if (at >= this.data.length) {
       const larger = new Float32Array(this.data.length * 2);
@@ -8336,9 +8384,17 @@ class PolynomialTable {
       this.data[at + 2 * k - 3] = (c[2 * k + 1] * c[2] - c[2 * k] * c[3]) * factor;
     }
     this.data[at + 22] = logG + log;
-    // B also changes with dz, by less than about its size times the length. So B dc must be
-    // that much smaller than A dz. The GPU adds log2 |A / B|, from the SkipTable
-    this.data[at + 23] = Math.log2(PRECISION / length);
+    // What s ignores, if dz is as large as R. It is less with the square of a smaller dz. The
+    // last term counts twice, for those after it.
+    const { b } = block, base = b[0] ** 2 + b[1] ** 2, t = 2 ** log;
+    let ignored = 0;
+    for (let k = 2; k < DC_TERMS; k++) {
+      ignored += (k === DC_TERMS - 1 ? 2 : 1) * Math.hypot(b[2 * k], b[2 * k + 1]) * t ** k;
+    }
+    // B dc may be so much smaller than A dz at R. The GPU adds log2 |A / B|, from the SkipTable
+    this.data[at + 23] = Math.log2(PRECISION * Math.sqrt(base) / ignored);
+    this.data[at + 24] = (b[2] * b[0] + b[3] * b[1]) * t / base;
+    this.data[at + 25] = (b[3] * b[0] - b[2] * b[1]) * t / base;
   }
 }
 
@@ -18206,7 +18262,7 @@ class ExploreRenderer {
       this.camera, smallest * Math.hypot(this.canvas.width, this.canvas.height) / 2, smallest);
     let steps = Math.max(LEAST_STEPS, Math.round(waiting[0].steps / 2));
     const chosen = new Set();
-    let pixels = 0, full = false;
+    let pixels = 0, own = 0, full = false;  // own is for the first ones
     // While the user looks at a place, what is on the screen gets its part of the time first:
     // as much as it is likely that they stay. This also finishes tiles with few pixels left,
     // which would always come after new ones. At a new place, one coarse level comes first,
@@ -18219,6 +18275,10 @@ class ExploreRenderer {
       if (chosen.size === MOST_AREAS) break;
       if (pixels * steps >= (first.has(tile) ? work * this.stays : work)) continue;
       if (chosen.has(tile)) continue;
+      // Others get the rest of the time. With more, the last pixels of the screen, which need
+      // many steps one after the other, would wait for them in every batch.
+      if (first.size > 0 && !first.has(tile) &&
+        pixels - own >= (1 / this.stays - 1) * own + 2 * LEAST_PIXELS) continue;
       // Without room for one tile, go on with those that have some
       if (full && tile.pages.length === 0) continue;
       if (!this.makeRoom(tile, chosen)) {
@@ -18227,6 +18287,7 @@ class ExploreRenderer {
       }
       chosen.add(tile);
       pixels += tile.lanes();
+      if (first.has(tile)) own = pixels;
     }
     if (chosen.size === 0) return;
     steps = Math.max(LEAST_STEPS / 2, Math.min(4 * steps, Math.floor(work / pixels)));
@@ -18846,6 +18907,7 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
   const IN_STEP = 2u;         // It is that of a tiny copy of the set, see ExploreOrbit
   const BAILOUT = 1024.0;     // |z|^2. Larger than 4, so that smooth counts are accurate
   const EXACT_STEPS = 64u;    // After a new checkpoint, look for short cycles without skipping
+  const GROWING = 1.0;        // ...but only if changes did not double since the last one
   const NOT_ATTRACTED = 4.0;  // But no cycle attracts an orbit near which changes grow this much
 
   struct Params {
@@ -18901,7 +18963,8 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
   struct Polynomial {         // See PolynomialTable
     terms: array<vec2<f32>, 11>,
     log2_radius: f32,
-    log2_dc_part: f32,
+    log2_dc_part: f32,        // Largest log2 |B dc / (A dz)| if dz is as large as the radius
+    dc_term: vec2<f32>,
   }
 
   var<private> area: Area;
@@ -18969,7 +19032,7 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
 
   // The longest block of more than some length whose polynomial is accurate for this dz
   fn find_polynomial(ref_iter: u32, length: u32, max_length: u32, log2_dz: f32,
-      log2_dc: f32) -> Skip {
+      log2_dc: f32, derivatives: bool) -> Skip {
     var best = Skip(0u, 0u);
     if (((ref_iter - 1u) & 7u) != 0u) { return best; }
     let start = (ref_iter - 1u) / 8u;
@@ -18982,8 +19045,11 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
       let block = skip_block_index(end, level);
       if (log2_dz >= polynomials[block].log2_radius) { break; }
       let linear = skip_blocks[block];
-      if (log2_dc + linear.b_exponent + 1.0 >
-          log2_dz - 1.0 + linear.a_exponent + polynomials[block].log2_dc_part) { continue; }
+      // The square of B dc / (A dz) is ignored, too. And derivatives ignore all that dc does
+      let part = log2_dc + linear.b_exponent + 1.0 - (log2_dz - 1.0 + linear.a_exponent);
+      let most = min(-12.0, polynomials[block].log2_dc_part -
+        2.0 * (log2_dz - polynomials[block].log2_radius));
+      if (part > select(most, -24.0 - f32(level + 3u), derivatives)) { continue; }
       best = Skip(groups * 8u, block);
     }
     return best;
@@ -18996,6 +19062,7 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
     let log2_radius = polynomials[index].log2_radius;
     let u = dz.v * exp2(f32(dz.scale) - log2_radius);
     let a = (*block).a;
+    (*block).b += cmul((*block).b, cmul(polynomials[index].dc_term, u));
     var value = vec2<f32>();
     for (var k = 11u; k > 0u; k--) { value = cmul(value + polynomials[index].terms[k - 1u], u); }
     value.x += 1.0;
@@ -19153,7 +19220,7 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
         p.base_iter = p.iter;
         let growth_now = growth + 0.5 * log2(max(change, 1e-37));
         p.place = (p.place & ~ATTRACTED) |
-          select(0u, ATTRACTED, growth_now - p.checkpoint_growth < NOT_ATTRACTED);
+          select(0u, ATTRACTED, growth_now - p.checkpoint_growth < GROWING);
         p.checkpoint_growth = growth_now;
         attraction = attraction_at_checkpoint();
         scaled_attraction = scaled_attraction_at_checkpoint();
@@ -19190,7 +19257,8 @@ const exploreComputeShader = ({ deep, polynomials }) => WGSL_ATTRACTION + WGSL_S
       }
       var factor = block.a;
       if (POLYNOMIALS && p.ref_iter > 0u) {
-        let jump = find_polynomial(p.ref_iter, done, room, log2_dz, log2_dc);
+        let jump = find_polynomial(
+          p.ref_iter, done, room, log2_dz, log2_dc, tracking != NOT_TRACKING);
         if (jump.length > 0u) {
           done = jump.length;
           block = skip_blocks[jump.block];
