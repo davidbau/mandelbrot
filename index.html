@@ -5170,6 +5170,7 @@ class ExploreMode {
     if (!this.active) return;
     this.active = false;
     this.worker.terminate();
+    document.removeEventListener('visibilitychange', this.onvisibility);
     this.resizeObserver.disconnect();
     this.element.remove();
     clearTimeout(this.urlTimer);
@@ -5226,6 +5227,10 @@ class ExploreMode {
       this.moved = this.cameraChanged = true;
     });
     this.resizeObserver = new ResizeObserver(() => this.resize());
+    // Workers may keep running in a hidden tab
+    this.onvisibility = () => this.worker.postMessage(
+      { type: 'visible', visible: document.visibilityState === 'visible' });
+    document.addEventListener('visibilitychange', this.onvisibility);
   }
 
   startWorker() {
@@ -16874,6 +16879,7 @@ class ExploreLayer {
     this.zoomOut = 1;                  // More for a margin, see computeMargin()
     this.checked = { iterations: 500, unfinished: Infinity };
     this.startTime = performance.now();
+    this.foundTime = this.startTime;   // When a pixel was finished last
   }
 
   // In a deep place, no pixel escapes in the first thousands of iterations. Until enough of
@@ -17489,6 +17495,7 @@ class ExploreRenderer {
   constructor(canvas, exponent, send, device) {
     this.canvas = canvas;
     this.pauseUntil = 0;
+    this.visible = true;        // Whether the user can see the page
     this.maps = new Map();      // Small pictures that the page asked for, by id
     this.map = null;            // The one in work, in the workspace of the margins
     this.turn = null;           // Workspace of the latest batch
@@ -17608,7 +17615,7 @@ class ExploreRenderer {
 
   // Called once per frame
   update() {
-    if (!this.camera || !this.layers.length) return;
+    if (!this.camera || !this.layers.length || !this.visible) return;
     this.compute();
     if (this.changed || (this.histogramStale && !this.histogramRunning)) this.draw();
   }
@@ -17621,7 +17628,8 @@ class ExploreRenderer {
     this.chooseWork();
     this.chooseMargin();
     const space = this.isMarginsTurn() ? this.margin : this.picture;
-    // The last few pixels may take forever, so leave the GPU idle half of the time
+    // The last few pixels may take forever, so leave the GPU idle three quarters of the time,
+    // and more when none of them gets finished
     if (space.layer?.looksDone() && performance.now() < this.pauseUntil) return;
     this.turn = space;
     if (space.layer) this.runBatch(space);
@@ -17996,14 +18004,18 @@ class ExploreRenderer {
     work.iterations = iterations;
     work.deepest = Math.max(work.deepest, deepest);
     const shown = !this.touring;  // Frames of a tour are shown when they are ready
-    if (shown && unfinished < work.unfinished) this.changed = true;
+    if (unfinished < work.unfinished) {
+      work.foundTime = performance.now();
+      if (shown) this.changed = true;
+    }
     const hadPicture = work.hasPicture();
     work.unfinished = unfinished;
     if (!hadPicture && work.hasPicture()) work.pictureTime = performance.now();
     work.done = unfinished === 0 || iterations >= work.maxIterations;
     if (work.looksDone()) {
       if (!lookedDone) this.changed = true;
-      this.pauseUntil = performance.now() + batchMs;
+      const quietMs = performance.now() - work.foundTime;
+      this.pauseUntil = performance.now() + batchMs * Math.min(20, 3 + quietMs / 2000);
     }
     if (space === this.picture) {
       this.send({ type: 'progress', unfinished, iterations, deepest: work.deepest,
@@ -18146,6 +18158,7 @@ self.onmessage = async ({ data }) => {
       case 'endTour': exploreRenderer.endTour(); break;
       case 'colors': exploreRenderer.setColors(data.colors); break;
       case 'map': exploreRenderer.maps.set(data.id, data); break;
+      case 'visible': exploreRenderer.visible = data.visible; break;
       case 'readLayer': send({ type: 'layer', layer: await exploreRenderer.readLayer() }); break;
     }
   } catch (error) {

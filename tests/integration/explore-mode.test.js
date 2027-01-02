@@ -354,6 +354,35 @@ describe('Explore mode', () => {
     expect(await opacity()).toBe('0.8');
   }, TEST_TIMEOUT);
 
+  test('leaves the GPU idle most of the time once few pixels are left, and in a hidden tab', async () => {
+    await open('explore=1&c=-0.7463+0.1102i&z=100');  // One pixel here is never done
+    if (!await hasWebGPU()) return;
+    await finished();
+    await page.evaluate(() => {
+      window.batches = 0;
+      const { onmessage } = explorer.exploreMode.worker;
+      explorer.exploreMode.worker.onmessage = e => {
+        if (e.data.type === 'progress') window.batches++;
+        onmessage(e);
+      };
+    });
+    const count = async () => {
+      await page.evaluate(() => { window.batches = 0; });
+      await page.waitForTimeout(2000);
+      return page.evaluate(() => window.batches);
+    };
+    await page.waitForTimeout(3000);  // For the margins
+    const batches = await count();
+    expect(batches).toBeGreaterThan(0);
+    expect(batches).toBeLessThan(40);  // One per frame would be 120
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForTimeout(500);
+    expect(await count()).toBe(0);
+  }, TEST_TIMEOUT);
+
   test('a click zooms in 3 times at that point, a drag or a long press does not', async () => {
     await open('explore=1&c=-0.7463+0.1102i&z=20');
     if (!await hasWebGPU()) return;
@@ -545,6 +574,11 @@ describe('Explore mode', () => {
         await page.waitForTimeout(100);  // Hold still, so that it does not glide
         await page.mouse.up();
         await page.waitForFunction(() => explorer.exploreMode.moving);
+        await page.waitForFunction(() => explorer.exploreMode.moving === false);
+        await page.waitForTimeout(100);
+        // On a slow GPU, the latest progress may still be of the picture before the drag
+        await page.evaluate(() => { explorer.exploreMode.progress = null; });
+        await page.waitForFunction(() => explorer.exploreMode.progress);
         await finished();
       }
       const result = await compareWithSimpleIteration();
