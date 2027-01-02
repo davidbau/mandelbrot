@@ -77,6 +77,16 @@ scale → scale + 1
 
 The invariant δ_actual = δ_stored × 2^scale is preserved.
 
+## Tiny copies of the set
+
+In a tiny copy of the set every orbit comes back near 0 after the same period, which is thousands of iterations long in deep views. `GpuAdaptiveBoard` keeps in step with it, as explore mode does ([Explore Mode](EXPLORE-MODE.md)):
+
+- The reference orbit ends where it comes back (`OrbitReturns`), often after one period. Pixels go back to an earlier point from there.
+- The blocks of an `AnchorTable` cover the rest of a period in one step, also during a proof.
+- Checkpoints are only where the reference orbit is near 0, and pixels are compared with them at every return. Batches end where a period ends, so that they do not cut a block in two.
+
+Copies that fill the view are done within about two seconds from 1e-21 to 1e-249. Before, up to 86% of the view was unfinished after 20 seconds. That is also why this board is used from pixels of 1e-15, though its exponents are needed only below 1e-30. Pixels at the edge that never get a proof are made black at 2^29 iterations.
+
 ## Implementation in GpuAdaptiveBoard
 
 ### Per-Pixel State
@@ -148,8 +158,8 @@ An orbit is near its checkpoint when it is within 10 pixels, or within 1/1000 of
 | Board | Zoom Range | Precision | GPU |
 |-------|------------|-----------|-----|
 | GpuBoard | < 10^7 | float32 direct | Yes |
-| GpuZhuoranBoard | 10^7 - 10^30 | float32 perturbation, DD reference | Yes |
-| GpuAdaptiveBoard | > 10^30 | float32 perturbation, BigInt reference, adaptive scaling | Yes |
+| GpuZhuoranBoard | 10^7 - 10^15 | float32 perturbation, DD reference | Yes |
+| GpuAdaptiveBoard | > 10^15 | float32 perturbation, BigInt reference, adaptive scaling | Yes |
 | QDZhuoranBoard | 10^30 - 10^58 | float64 perturbation, QD reference | No (CPU) |
 | BigZhuoranBoard | > 10^58 | float64 perturbation, BigInt reference | No (CPU) |
 

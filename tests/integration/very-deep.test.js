@@ -147,11 +147,38 @@ describe('Very deep views', () => {
     expectExact(BOUNDARY, board, 50000, 0.8);
   }, TEST_TIMEOUT);
 
-  test('click mode proves that a tiny copy of the set is black', async () => {
-    await open(COPY, 9e-78, 'grid=1');
+  test.each([['center', COPY, 9e-78], ['edge', COPY_EDGE, 5.432539353432523e-80]])(
+    'click mode proves that a tiny copy of the set is black, at its %s', async (_, place, pixel) => {
+      await open(place, pixel, 'grid=1');
+      if (!await hasWebGPU()) return;
+      await boardIsDone(0.01);
+      expect(expectExact(place, await readBoard(), 300000, 0.4)).toBeGreaterThan(2);
+    }, TEST_TIMEOUT);
+
+  // The board gets its GPU state back, and finds the end of the reference orbit again
+  test('a board in a tiny copy can move to another worker', async () => {
+    await open(COPY, 9e-78, 'grid=1&debug=w,n');
     if (!await hasWebGPU()) return;
-    await boardIsDone(0.04);
-    expect(expectExact(COPY, await readBoard(), 60000, 0.5)).toBeGreaterThan(2);
+    const { middle, board } = await page.evaluate(async ({ re, im }) => {
+      const c = parseComplexToQD(`${re}+${im}i`);
+      const [dimsWidth, dimsHeight] = [60, 40];
+      const config = { ...explorer.config, exponent: 2,
+        dimsWidth, dimsHeight, dimsArea: dimsWidth * dimsHeight, aspectRatio: 1.5 };
+      const run = async (board, until) => {
+        await board.ensureGPUReady();
+        for (let i = 0; i < 2000 && !until(board); i++) await board.iterate();
+      };
+      const first = new GpuAdaptiveBoard(0, 9e-78 * 200, c.re, c.im, config, 'a');
+      await run(first, board => board.it > 5000);
+      const board = Board.fromSerialized(await first.serialize());
+      await run(board, board => board.un < 20);
+      return { middle: { un: first.un, loop: first.refOrbitLoop.enabled },
+        board: { values: [...board.nn], width: dimsWidth, height: dimsHeight,
+          pixel: board.pixelSize, corner: 0, un: board.un } };
+    }, COPY);
+    expect(middle).toEqual({ un: 2400, loop: true });  // Nothing is finished so early
+    expect(board.un).toBeLessThan(20);
+    expect(expectExact(COPY, board, 100000, 0.4)).toBeGreaterThan(2);
   }, TEST_TIMEOUT);
 
   test('without a GPU, the CPU computes them exactly', async () => {

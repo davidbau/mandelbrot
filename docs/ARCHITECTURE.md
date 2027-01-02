@@ -184,6 +184,8 @@ The board selection depends on both zoom depth and available GPU backend:
 | 1e-7 to 1e-30 | ~10^7 to ~10^30 | `GpuZhuoranBoard` | `GlZhuoranBoard` | `DDZhuoranBoard`* |
 | < 1e-30 | > ~10^30 | `GpuAdaptiveBoard` | `GlAdaptiveBoard` | `QDZhuoranBoard` |
 
+With WebGPU, `GpuAdaptiveBoard` is used from pixels of 1e-15, because it completes tiny copies of the set much faster.
+
 *Note: CPU uses `CpuBoard` up to 1e-15 (float64 precision) then switches to `DDZhuoranBoard`.
 
 The GPU thresholds are lower than CPU because `float32` has ~7 decimal digits vs `float64`'s ~15 digits. At deep zooms (> 10^30), `GpuAdaptiveBoard` and `GlAdaptiveBoard` use per-pixel adaptive scaling to correctly detect escape even when the scale exponent exceeds float32's range. See [ADAPTIVE-SCALING.md](ADAPTIVE-SCALING.md) for the design.

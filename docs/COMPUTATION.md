@@ -89,8 +89,8 @@ The application uses a three-tier fallback: WebGPU → WebGL2 → CPU. Board sel
 | Pixel Size | Zoom Level | Board | Precision |
 |------------|------------|-------|-----------|
 | > 1e-5 | < ~10³ | `GpuBoard` | float32 (~7 digits) direct iteration |
-| 1e-30 to 1e-5 | ~10³ to ~10³⁰ | `GpuZhuoranBoard` | float32 perturbation + DDReferenceOrbitMixin |
-| < 1e-30 | > ~10³⁰ | `GpuAdaptiveBoard` | float32 perturbation + QDReferenceOrbitMixin + adaptive scaling |
+| 1e-15 to 1e-5 | ~10³ to ~10¹⁵ | `GpuZhuoranBoard` | float32 perturbation + DDReferenceOrbitMixin |
+| < 1e-15 | > ~10¹⁵ | `GpuAdaptiveBoard` | float32 perturbation + BigReferenceOrbitMixin + adaptive scaling |
 
 **WebGL2 Boards** (fallback when WebGPU unavailable):
 

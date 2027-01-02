@@ -7947,6 +7947,7 @@ class SkipTable {
     this.dcMax = dcMax;
     this.points = 0;      // Reference points added, starting at index 1
     this.blocks = 0;
+    this.uploaded = 0;    // How many of them a board has copied to the GPU
     this.data = new Float32Array(1024 * SkipTable.FIELDS);
     this.group = null;    // The block of 8 that is not complete yet
     this.waiting = [];    // Per size, a complete block that waits for its second half
@@ -8176,6 +8177,16 @@ const WGSL_SCALED = `
     return ScaledAttraction(
       normalize_scaled(Scaled(cmul(f1, a.der.v), f1_scale + a.der.scale)),
       normalize_scaled(add_scaled(bend, Scaled(cmul(f1, a.curv.v), f1_scale + a.curv.scale))));
+  }
+
+  // All iterations of a block
+  fn skip_scaled_attraction(a: ScaledAttraction, block: SkipBlock) -> ScaledAttraction {
+    let bend = Scaled(cmul(block.a2, cmul(a.der.v, a.der.v)),
+      i32(block.a2_exponent) + 2 * a.der.scale);
+    return ScaledAttraction(
+      normalize_scaled(Scaled(cmul(block.a, a.der.v), i32(block.a_exponent) + a.der.scale)),
+      normalize_scaled(add_scaled(bend,
+        Scaled(cmul(block.a, a.curv.v), i32(block.a_exponent) + a.curv.scale))));
   }
 
   // For judge_return(), with distances in units of 2^unit
@@ -8553,6 +8564,72 @@ const QDReferenceOrbitMixin = (Base) => class extends Base {
   }
 };
 
+// Finds where a reference orbit comes back to an earlier point, so that it can end there.
+//
+// In a tiny copy of the set, all orbits come back after the same period. There one period is
+// usually enough, and saves computing the rest. It also keeps pixels in step: whenever they
+// return to their checkpoint, they are at the same reference point as before, so they can be
+// proven to be inside.
+class OrbitReturns {
+  static LEAST = 512;           // Shorter ones would leave little room to skip iterations
+  static TINY = -20;            // log2 |z|
+
+  // orbit has a BigReferenceOrbitMixin
+  constructor(orbit) {
+    this.orbit = orbit;
+    this.points = 0;            // How far follow() got
+    this.period = 1;            // The iteration that came nearest to 0
+    this.nearest = Infinity;    // log2 |z| there
+    this.growth = { re: 1, im: 0, exponent: 0 };  // dz/dc of the last point, times 2^exponent
+  }
+
+  // Take note of the points that were added to the orbit
+  follow() {
+    while (this.points < this.orbit.refIterations) this.addPoint(++this.points);
+  }
+
+  addPoint(i) {
+    const { growth, orbit } = this, { exponent } = orbit.config;
+    if (i > 1) {
+      const [x, y] = orbit.getRefOrbit(i - 1);
+      let re = exponent, im = 0;
+      for (let k = 1; k < exponent; k++) [re, im] = [re * x - im * y, re * y + im * x];
+      [growth.re, growth.im] = [re * growth.re - im * growth.im + 2 ** -growth.exponent,
+        re * growth.im + im * growth.re];
+      const scale = exponentOf(growth.re, growth.im);
+      if (Math.abs(scale) > 100) {
+        growth.re *= 2 ** -scale;
+        growth.im *= 2 ** -scale;
+        growth.exponent += scale;
+      }
+    }
+    const [x, y] = orbit.getRefOrbit(i);
+    const size = Math.log2(Math.hypot(x, y));
+    if (size < this.nearest) {
+      this.nearest = size;
+      this.period = i;
+    }
+  }
+
+  // Whether the last point came back to an earlier one, nearer than the orbits of a view with
+  // this radius are spread out here. Then adding the difference to dz costs hardly any
+  // precision. Returns the earlier point and the difference, or null.
+  find(radius) {
+    this.follow();
+    const { points: last, period, growth } = this;
+    if (last % period !== 0) return null;
+    const to = last - Math.ceil(OrbitReturns.LEAST / period) * period;
+    if (to < 0) return null;
+    const delta = this.orbit.refDifference(last, to);
+    const spread = Math.log2(radius * Math.hypot(growth.re, growth.im)) + growth.exponent;
+    return Math.log2(Math.hypot(...delta)) <= spread ? { to, delta } : null;
+  }
+
+  // Whether the view is in a tiny copy of the set, or near one: the orbit takes long to come
+  // back, and then is so near 0 that z alone cannot tell where in the copy it is.
+  isInCopy() { return this.period >= OrbitReturns.LEAST && this.nearest < OrbitReturns.TINY; }
+}
+
 // The same in fixed point, as precise as the pixels need. Used by the deep boards on the GPU,
 // and by explore mode. QDZhuoranBoard does not, so that it can check them.
 const BigReferenceOrbitMixin = (Base) => class extends Base {
@@ -8562,6 +8639,7 @@ const BigReferenceOrbitMixin = (Base) => class extends Base {
     this.refIterations = 1;
     // Each point is [re, im] as doubles, and then in fixed point
     this.bigRefOrbit = [[0, 0, 0n, 0n], this.newPoint()];
+    this.returns = new OrbitReturns(this);
     this.rebuildThreading();
   }
 
@@ -14170,50 +14248,54 @@ class GpuZhuoranBaseBoard extends GpuBaseBoard {
   // Subclasses must define: static BYTES_PER_PIXEL, static STRIDE
   // PixelState layout: orig_index, iter, status, period, ... (orig_index at offset 0)
 
+  canExtendReference() { return !this.refOrbitEscaped && !this.refOrbitLoop.enabled; }
+
   // Extend the reference orbit for the next batch, for a limited time. Returns the number
   // of iterations that the orbit has room for.
   prepareReferenceOrbit(iterations) {
     const deadline = performance.now() + BatchSizer.TARGET_MS;
     const needed = Math.min(this.it + iterations, REFERENCE_CAPACITY);
-    while (!this.refOrbitEscaped && this.refIterations < needed) {
+    while (this.canExtendReference() && this.refIterations < needed) {
       this.extendReferenceOrbit();
       if (this.refIterations % 256 === 0 && performance.now() > deadline) break;
     }
     if (this.refIterations >= REFERENCE_CAPACITY && !this.refOrbitLoop.enabled) {
       this.refOrbitLoop = findReferenceOrbitLoop(this);
     }
-    if (this.refOrbitEscaped || this.refIterations >= needed) return iterations;
+    if (!this.canExtendReference() || this.refIterations >= needed) return iterations;
     return Math.max(BatchSizer.FEWEST, this.refIterations - this.it);
   }
 
   // Bring the table for skipping iterations up to the end of the reference orbit.
   uploadSkipTable() {
-    if (!this.skipTable) {
-      const halfDiagonal = this.size / 2 * Math.hypot(1, 1 / this.config.aspectRatio);
-      this.skipTable = new SkipTable(this.config.exponent, halfDiagonal);
-      this.uploadedBlocks = 0;
+    this.skipTable ??= new SkipTable(this.config.exponent, this.radius());
+    this.uploadTable(this.skipTable, 'skipBlocks');
+  }
+
+  // Half the diagonal of the view
+  radius() { return this.size / 2 * Math.hypot(1, 1 / this.config.aspectRatio); }
+
+  uploadTable(table, name) {
+    while (table.points < this.refIterations) {
+      const z = this.getRefOrbit(table.points + 1);
+      table.addPoint(this.getRefReal(z), this.getRefImag(z));
     }
-    const { skipTable } = this;
-    while (skipTable.points < this.refIterations) {
-      const z = this.getRefOrbit(skipTable.points + 1);
-      skipTable.addPoint(this.getRefReal(z), this.getRefImag(z));
-    }
-    if (!this.buffers.skipBlocks || this.buffers.skipBlocks.size < skipTable.data.byteLength) {
-      this.buffers.skipBlocks?.destroy();
-      this.buffers.skipBlocks = this.device.createBuffer({
-        size: skipTable.data.byteLength,
+    if (!this.buffers[name] || this.buffers[name].size < table.data.byteLength) {
+      this.buffers[name]?.destroy();
+      this.buffers[name] = this.device.createBuffer({
+        size: table.data.byteLength,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        label: 'Skip table'
+        label: name
       });
-      this.uploadedBlocks = 0;
+      table.uploaded = 0;
       this.createBindGroup();
     }
-    if (this.uploadedBlocks < skipTable.blocks) {
-      const start = this.uploadedBlocks * SkipTable.FIELDS;
-      const end = skipTable.blocks * SkipTable.FIELDS;
+    if (table.uploaded < table.blocks) {
+      const start = table.uploaded * SkipTable.FIELDS;
+      const end = table.blocks * SkipTable.FIELDS;
       this.device.queue.writeBuffer(
-        this.buffers.skipBlocks, start * 4, skipTable.data, start, end - start);
-      this.uploadedBlocks = skipTable.blocks;
+        this.buffers[name], start * 4, table.data, start, end - start);
+      table.uploaded = table.blocks;
     }
   }
 
@@ -15287,8 +15369,9 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
  */
 class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   static BYTES_PER_PIXEL = 100;  // The 25 fields of PixelState in the shader
-  static BYTES_PER_POINT = 24;  // The 6 fields of IterState
+  static BYTES_PER_POINT = 32;  // The 8 fields of IterState
   static STRIDE = 25;           // i32/f32 fields per pixel
+  static MOST_ITERATIONS = 1 << 29;
 
   constructor(k, size, re, im, config, id, inheritedData = null) {
     super(k, size, re, im, config, id, inheritedData);
@@ -15307,7 +15390,32 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   }
 
   // get it(), set it() inherited from GpuZhuoranBaseBoard
-  // extendReferenceOrbit() inherited from BigReferenceOrbitMixin
+
+  // The reference orbit can end where it comes back, see OrbitReturns
+  extendReferenceOrbit() {
+    super.extendReferenceOrbit();
+    const found = this.returns.find(this.radius());
+    if (!found) return;
+    const { to, delta: [deltaR, deltaI] } = found, threshold = this.refIterations;
+    this.refOrbitLoop = { enabled: true, threshold, jumpAmount: threshold - to, deltaR, deltaI };
+  }
+
+  // In a tiny copy of the set, let batches end where a period does, because otherwise the
+  // block for that period does not fit. Then a period takes two steps, so batches can be long.
+  prepareReferenceOrbit(iterations) {
+    const room = super.prepareReferenceOrbit(iterations);
+    const { returns } = this;
+    if (!returns.isInCopy()) return room;
+    this.maxBatchIters = Math.max(this.maxBatchIters, 32 * returns.period);
+    return room < returns.period ? room : room - (this.it + room - 1) % returns.period;
+  }
+
+  // Also the blocks between the points near 0. Call this before uploadIters().
+  uploadSkipTable() {
+    super.uploadSkipTable();
+    this.anchorTable ??= new AnchorTable(this.config.exponent, this.radius());
+    this.uploadTable(this.anchorTable, 'anchorBlocks');
+  }
 
   // Upload combined ref orbit + threading to iters buffer
   async uploadIters() {
@@ -15333,9 +15441,9 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       const startIdx = ReferenceOrbitThreading.uploadStart(this.lastUploadedItersLength);
       const count = this.refIterations - startIdx + 1;
 
-      const itersF32 = new Float32Array(count * 6), itersI32 = new Int32Array(itersF32.buffer);
+      const itersF32 = new Float32Array(count * 8), itersI32 = new Int32Array(itersF32.buffer);
       const perUnit = 2 ** -this.initialScale;
-      for (let i = startIdx, at = 0; i <= this.refIterations; i++, at += 6) {
+      for (let i = startIdx, at = 0; i <= this.refIterations; i++, at += 8) {
         [itersF32[at], itersF32[at + 1], itersI32[at + 2]] = this.scaledPoint(i);
         itersF32[at + 3] = next[i];
         itersF32[at + 4] = delta[i * 2] * perUnit;
@@ -15343,6 +15451,13 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       }
 
       this.device.queue.writeBuffer(this.buffers.iters, startIdx * ITER_BYTES, itersF32);
+      // Blocks can start before these points, and they are few
+      const { starts, lengths } = this.anchorTable;
+      for (let i = 0; i < starts.length; i++) {
+        if (starts[i] + lengths[i] < startIdx) continue;
+        this.device.queue.writeBuffer(
+          this.buffers.iters, starts[i] * ITER_BYTES + 24, new Uint32Array([i, lengths[i]]));
+      }
       this.lastUploadedItersLength = this.refIterations;
     }
   }
@@ -15494,7 +15609,8 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
   }
 
   createBindGroup() {
-    if (!this.buffers.skipBlocks) return;  // uploadSkipTable() creates it, then calls this
+    // uploadSkipTable() creates these, then calls this
+    if (!this.buffers.skipBlocks || !this.buffers.anchorBlocks) return;
     this.bindGroup = this.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [
@@ -15503,7 +15619,8 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         { binding: 2, resource: { buffer: this.buffers.iters } },
         { binding: 3, resource: { buffer: this.buffers.results } },
         { binding: 4, resource: { buffer: this.buffers.lock } },
-        { binding: 5, resource: { buffer: this.buffers.skipBlocks } }
+        { binding: 5, resource: { buffer: this.buffers.skipBlocks } },
+        { binding: 6, resource: { buffer: this.buffers.anchorBlocks } }
       ],
       label: 'Adaptive perturbation bind group'
     });
@@ -15541,6 +15658,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         loop_scale: i32,       // Exponent of loop_delta
         loop_delta_r: f32,
         loop_delta_i: f32,
+        in_step: u32,          // Whether this is in a tiny copy of the set, see OrbitReturns
       }
 
       // Per-pixel state. The first 15 fields match GpuZhuoranBoard.
@@ -15601,6 +15719,8 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         thread_next: f32,
         thread_delta_re: f32,   // In units of 2^initial_scale
         thread_delta_im: f32,
+        anchor_block: u32,      // The block of an AnchorTable that starts here...
+        anchor_length: u32,     // ...and its iterations, or 0 if there is none
       }
 
       // Lock buffer for batch collision prevention (see docs/gpu-batch-locking.md)
@@ -15617,6 +15737,8 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       @group(0) @binding(2) var<storage, read> iters: array<IterState>;
       @group(0) @binding(3) var<storage, read_write> results: Results;
       @group(0) @binding(4) var<storage, read_write> lockBuf: LockBuffer;
+      // Binding 5 is skip_blocks
+      @group(0) @binding(6) var<storage, read> anchor_blocks: array<SkipBlock>;
 
       @compute @workgroup_size(64)
       fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -15659,9 +15781,18 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
           Scaled(vec2<f32>(pixel.der_r, pixel.der_i), pixel.der_scale),
           Scaled(vec2<f32>(pixel.curv_r, pixel.curv_i), pixel.curv_scale));
         var finished = false;
-        var fib = fibonacci_checkpoints(iter);
+        // The checkpoint moves at fib.y. In a tiny copy of the set, it waits until the reference
+        // orbit is near 0, where the blocks for a period begin and end
+        var fib = fibonacci_checkpoints(base_iter + 1u);
+        let in_step = params.in_step != 0u;
 
         for (var batch_iter = 0u; batch_iter < params.iterations_per_batch; batch_iter++) {
+          // At the end of the reference orbit, jump back to a nearby point
+          if (params.loop_enabled != 0u && ref_iter >= params.loop_threshold) {
+            dz = normalize_scaled(add_scaled(dz,
+              Scaled(vec2<f32>(params.loop_delta_r, params.loop_delta_i), params.loop_scale)));
+            ref_iter -= params.loop_jump;
+          }
           if (ref_iter >= params.ref_orbit_length) { break; }
 
           // z = z_ref + dz. All three are in units of 2^unit, which is only less than 1 when
@@ -15673,6 +15804,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             unit = max(dz.scale, point.ref_scale);
             z_ref = times_power(z_ref, point.ref_scale - unit);
           }
+          let near_zero = unit < 0 || dot(z_ref, z_ref) < ${AnchorTable.NEAR_ZERO ** 2};
           let dz_unit = times_power(dz.v, dz.scale - unit);
           let z = z_ref + dz_unit;
 
@@ -15700,9 +15832,9 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
 
           // === CONVERGENCE DETECTION ===
           var action = KEEP_CHECKPOINT;
-          if (iter == fib.y) {
+          if (iter >= fib.y && (!in_step || ref_iter == 0u || near_zero)) {
             action = MOVE_CHECKPOINT;
-            fib = vec2<u32>(fib.y, fib.x + fib.y);
+            fib = fibonacci_checkpoints(iter + 1u);
             if (tracking == CONFIRMING) { tracking = TRACKING; }
           } else {
             // Threads link nearby points of the reference orbit. As the pixel passes
@@ -15718,20 +15850,26 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             }
             if (ref_iter == pending_checkpoint_refidx) {
               let difference = add_scaled(dz, Scaled(-bb.v, bb.scale));
-              let larger = difference.scale - params.initial_scale;
+              // All of this is in units of 2^dz.scale
+              let larger = difference.scale - dz.scale;
               let distance = norm1(times_power(difference.v, larger));
+              let near = ldexp(params.near_checkpoint,
+                clamp(params.initial_scale - dz.scale, -126, 100));
               // In a tiny copy of the set dz can be far larger than a pixel for most of each
               // period. Then a few pixels are less than its rounding error
-              let size = norm1(times_power(dz.v, dz.scale - params.initial_scale));
-              if (larger < 60 && distance <= max(params.near_checkpoint, 1e-3 * size)) {
+              let size = norm1(dz.v);
+              // In step, this is always a return
+              if (larger < 60 && (in_step || distance <= max(near, 1e-3 * size))) {
                 let rounding = FLOAT_ERROR * size;
-                let verdict = judge_return(attraction_in_units(attraction, params.initial_scale),
+                let verdict = judge_return(attraction_in_units(attraction, dz.scale),
                   tracking, distance, rounding, iter, base_iter);
                 action = verdict.x;
                 tracking = verdict.y;
               }
             }
           }
+          // A few pixels at the edge never get a proof. Give up before the numbers overflow
+          if (iter >= ${GpuAdaptiveBoard.MOST_ITERATIONS}u) { action = CERTIFIED; }
           if (action == CERTIFIED) {
             pixels[index].status = 2;
             finished = true;
@@ -15745,34 +15883,51 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
             base_iter = iter;
             attraction = scaled_attraction_at_checkpoint();
           }
-          if (tracking != NOT_TRACKING) {
-            attraction = advance_scaled_attraction(attraction, z, unit, params.exponent);
-          }
 
           // === SKIP ===
           // If dz is tiny, do many iterations at once, but none where the pixel could be
           // compared with its checkpoint, or where the checkpoint moves.
-          var skip = Skip(0u, 0u);
-          if (tracking == NOT_TRACKING) {
-            var room = min(params.iterations_per_batch - batch_iter, fib.y - iter);
+          var skip_length = 0u;
+          var block: SkipBlock;
+          if (in_step || tracking == NOT_TRACKING) {
+            var room = params.iterations_per_batch - batch_iter;
             room = stop_at(room, ref_iter, pending_checkpoint_refidx);
-            if (pending_checkpoint_refidx >= 2584u &&
-                pending_checkpoint_refidx < params.ref_orbit_length) {
-              let next = iters[pending_checkpoint_refidx].thread_next;
-              if (next >= 0.0) { room = stop_at(room, ref_iter, u32(next)); }
+            if (!in_step) {
+              room = min(room, fib.y - iter);
+              if (pending_checkpoint_refidx >= 2584u &&
+                  pending_checkpoint_refidx < params.ref_orbit_length) {
+                let next = iters[pending_checkpoint_refidx].thread_next;
+                if (next >= 0.0) { room = stop_at(room, ref_iter, u32(next)); }
+              }
             }
             if (params.loop_enabled != 0u) {
               room = stop_at(room, ref_iter, params.loop_threshold);
             }
             // The norm is at most sqrt(2) times the largest part
             let log2_dz = log2(max(max(abs(dz.v.x), abs(dz.v.y)), 1e-38)) + f32(dz.scale) + 0.5;
-            skip = find_skip(ref_iter, room, log2_dz, params.ref_orbit_length - 1u);
+            if (ref_iter > 0u && point.anchor_length > 0u && point.anchor_length <= room) {
+              block = anchor_blocks[point.anchor_block];
+              if (log2_dz < block.log2_radius) { skip_length = point.anchor_length; }
+            }
+            if (skip_length == 0u) {
+              let skip = find_skip(ref_iter, room, log2_dz, params.ref_orbit_length - 1u);
+              skip_length = skip.length;
+              block = skip_blocks[skip.block];
+            }
+          }
+          if (tracking != NOT_TRACKING) {
+            // Some blocks have no second derivative that can be used
+            if (block.a2_exponent > 1e6) { skip_length = 0u; }
+            if (skip_length > 0u) {
+              attraction = skip_scaled_attraction(attraction, block);
+            } else {
+              attraction = advance_scaled_attraction(attraction, z, unit, params.exponent);
+            }
           }
 
           // === PERTURBATION ITERATION ===
-          if (skip.length > 0u) {
-            let block = skip_blocks[skip.block];  // A * dz + B * dc
-            dz = add_scaled(
+          if (skip_length > 0u) {
+            dz = add_scaled(  // A * dz + B * dc
               Scaled(complex_multiply(block.a, dz.v), i32(block.a_exponent) + dz.scale),
               Scaled(complex_multiply(block.b, dc.v), i32(block.b_exponent) + dc.scale));
           } else {
@@ -15782,17 +15937,10 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
               dc);
           }
           dz = normalize_scaled(dz);
-          let steps_done = max(skip.length, 1u);
+          let steps_done = max(skip_length, 1u);
           ref_iter += steps_done;
           iter += steps_done;
           batch_iter += steps_done - 1u;
-
-          // At the end of the reference orbit, jump back to a nearby point
-          if (params.loop_enabled != 0u && ref_iter >= params.loop_threshold) {
-            dz = normalize_scaled(add_scaled(dz,
-              Scaled(vec2<f32>(params.loop_delta_r, params.loop_delta_i), params.loop_scale)));
-            ref_iter -= params.loop_jump;
-          }
         }
 
         // Write back integer state
@@ -15930,9 +16078,8 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       // ================================================================
       // STEP 3: Upload iteration state to GPU
       // ================================================================
-      await this.uploadIters();
-
       this.uploadSkipTable();
+      await this.uploadIters();
 
       // ================================================================
       // STEP 4: Set up parameters and dispatch GPU (NON-BLOCKING)
@@ -15969,6 +16116,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
       paramsI32[14] = loopScale;
       paramsF32[15] = (loop.deltaR || 0) * 2 ** -loopScale;
       paramsF32[16] = (loop.deltaI || 0) * 2 ** -loopScale;
+      paramsU32[17] = this.returns.isInCopy() ? 1 : 0;
 
       this.device.queue.writeBuffer(this.buffers.params, 0, paramsBuffer);
 
@@ -16018,7 +16166,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
         REFERENCE_CAPACITY
       );
 
-      while (!this.refOrbitEscaped &&
+      while (this.canExtendReference() &&
              this.refIterations < speculativeTarget &&
              (performance.now() - gpuStartTime) < speculativeTimeLimit) {
         this.extendReferenceOrbit();
@@ -16202,12 +16350,12 @@ function selectBoardClass(pixelSize, dimsArea, gpuMaxBufferSize, forceBoard) {
   if (gpuMaxBufferSize) {
     // Select board type based on zoom level and float32 precision limits
     // Shallow zooms (z < ~1e3): GpuBoard with simple float32 iteration
-    // Medium zooms (z ~1e3 to ~1e30): GpuZhuoranBoard with quad-precision reference
-    // Deep zooms (z > ~1e30): GpuAdaptiveBoard with a BigInt reference
-    //   orbit and adaptive per-pixel scaling for correct escape detection
+    // Medium zooms (pixels down to 1e-15): GpuZhuoranBoard, which starts faster
+    // Deep zooms: GpuAdaptiveBoard, which has an exponent for each pixel, and completes tiny
+    //   copies of the set much faster
     const GpuBoardClass = (
         (pixelSize > FLOAT32_PIXEL) ? GpuBoard :
-        (pixelSize > 1e-30) ? GpuZhuoranBoard :
+        (pixelSize > 1e-15) ? GpuZhuoranBoard :
         GpuAdaptiveBoard);
     const largestBufferSize = dimsArea * GpuBoardClass.BYTES_PER_PIXEL;
     if (largestBufferSize <= gpuMaxBufferSize) {
@@ -16746,24 +16894,16 @@ class FractalWorker {
 // It has at most MAX_POINTS. Pixels that still need more go from the last point back to an
 // earlier one that is almost the same, so they have no such limit.
 //
-// In a tiny copy of the set, all orbits come back after the same period. There the reference
-// orbit ends as soon as it comes back, usually after one period. That saves computing the
-// rest. It also keeps pixels in step: whenever they return to their checkpoint, they are at
-// the same reference point as before, so they can be proven to be inside.
+// Usually it ends earlier, where OrbitReturns finds that it comes back.
 class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
   static MAX_POINTS = (1 << 20) - 1;
   static LEAST_JUMP = 1 << 16;  // A short way back would leave no room to skip iterations
 
-  static TINY = -20;            // log2 |z|
-  static LEAST_RETURN = 512;    // Shorter ones would also leave little room
 
   constructor(exponent, re, im, pixel) {
     super();
     this.jump = null;           // At the end: the point to go to, and the difference
     this.radius = Infinity;     // Of the smallest view
-    this.period = 1;            // The iteration that came nearest to 0
-    this.nearest = Infinity;    // log2 |z| there
-    this.growth = { re: 1, im: 0, exponent: 0 };  // dz/dc of the last point, times 2^exponent
     this.config = { exponent };
     this.re = re;
     this.im = im;
@@ -16780,8 +16920,7 @@ class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
     const { MAX_POINTS } = ExploreOrbit;
     const end = Math.min(iterations, MAX_POINTS);
     while (this.canGrow() && this.refIterations < end) {
-      this.follow();
-      this.jump = this.findReturn();
+      this.jump = this.returns.find(this.radius);
       if (this.jump) return;
       this.extendReferenceOrbit();
       if (this.refIterations % 64 === 0 && performance.now() > deadline) break;
@@ -16794,49 +16933,6 @@ class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
     if (radius >= this.radius) return;
     this.radius = radius;
     if (this.refIterations < ExploreOrbit.MAX_POINTS) this.jump = null;
-  }
-
-  // Whether the view is in a tiny copy of the set, or near one: the orbit takes long to come
-  // back, and then is so near 0 that z alone cannot tell where in the copy it is.
-  isInCopy() {
-    return this.period >= ExploreOrbit.LEAST_RETURN && this.nearest < ExploreOrbit.TINY;
-  }
-
-  // Update what findReturn() needs to know about the last point
-  follow() {
-    const { growth, refIterations, config: { exponent } } = this;
-    if (this.followed === refIterations) return;
-    this.followed = refIterations;
-    if (refIterations > 1) {
-      const [x, y] = this.getRefOrbit(refIterations - 1);
-      let re = exponent, im = 0;
-      for (let i = 1; i < exponent; i++) [re, im] = [re * x - im * y, re * y + im * x];
-      [growth.re, growth.im] = [re * growth.re - im * growth.im + 2 ** -growth.exponent,
-        re * growth.im + im * growth.re];
-      const scale = exponentOf(growth.re, growth.im);
-      if (Math.abs(scale) > 100) {
-        growth.re *= 2 ** -scale;
-        growth.im *= 2 ** -scale;
-        growth.exponent += scale;
-      }
-    }
-    const size = Math.log2(Math.hypot(...this.getRefOrbit(refIterations).slice(0, 2)));
-    if (size < this.nearest) {
-      this.nearest = size;
-      this.period = refIterations;
-    }
-  }
-
-  // Whether the last point came back to an earlier one, nearer than the orbits of the view are
-  // spread out here. Then adding the difference to dz costs hardly any precision.
-  findReturn() {
-    const { refIterations: last, period, growth, radius } = this;
-    if (last % period !== 0) return null;
-    const to = last - Math.ceil(ExploreOrbit.LEAST_RETURN / period) * period;
-    if (to < 0) return null;
-    const delta = this.refDifference(last, to);
-    const spread = Math.log2(radius * Math.hypot(growth.re, growth.im)) + growth.exponent;
-    return Math.log2(Math.hypot(...delta)) <= spread ? { to, delta } : null;
   }
 
   // The point nearest to the last one. The difference gets added to dz, which is exact apart
@@ -17052,15 +17148,6 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
       ldexp(cmul(block.a, a.der), a_exponent),
       ldexp(cmul(block.a2, cmul(a.der, a.der)), vec2<i32>(i32(block.a2_exponent))) +
         ldexp(cmul(block.a, a.curv), a_exponent));
-  }
-
-  fn skip_scaled_attraction(a: ScaledAttraction, block: SkipBlock) -> ScaledAttraction {
-    let bend = Scaled(cmul(block.a2, cmul(a.der.v, a.der.v)),
-      i32(block.a2_exponent) + 2 * a.der.scale);
-    return ScaledAttraction(
-      normalize_scaled(Scaled(cmul(block.a, a.der.v), i32(block.a_exponent) + a.der.scale)),
-      normalize_scaled(add_scaled(bend,
-        Scaled(cmul(block.a, a.curv.v), i32(block.a_exponent) + a.curv.scale))));
   }
 
   // Once the orbit came back after some period, compare it with its checkpoint after 1, 2, 3
@@ -18123,7 +18210,7 @@ class ExploreRenderer {
       qdToNumber(toQDSub(work.im, orbit.im)) * 2 ** -scale,
       work.pixel * 2 ** -scale, Math.max(10 * work.pixel, 1e-6)]);
     new Uint32Array(params).set([work.width, work.height, steps, this.exponent,
-      orbit.refIterations, (orbit.refOrbitEscaped ? 1 : 0) + (orbit.isInCopy() ? 2 : 0), work.maxIterations,
+      orbit.refIterations, (orbit.refOrbitEscaped ? 1 : 0) + (orbit.returns.isInCopy() ? 2 : 0), work.maxIterations,
       orbit.jump?.to ?? 0xffffffff], 4);
     new Float32Array(params).set(jump.map(x => x * 2 ** -jumpScale), 12);
     new Int32Array(params).set([scale, jumpScale], 14);

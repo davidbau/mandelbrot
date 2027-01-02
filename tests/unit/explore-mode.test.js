@@ -199,11 +199,12 @@ describe('A frame of the zoom-out movie', () => {
 });
 
 describe('The end of the reference orbit', () => {
-  const ExploreOrbit = new Function(`
+  const { ExploreOrbit, OrbitReturns } = new Function(`
     ${math}
+    ${part(/^class OrbitReturns[\s\S]*?^\}/m)}
     ${part(/^const BigReferenceOrbitMixin[\s\S]*?^\};/m)}
     ${part(/^class ExploreOrbit[\s\S]*?^\}/m)}
-    return ExploreOrbit;`)();
+    return { ExploreOrbit, OrbitReturns };`)();
   const LEAST_JUMP = ExploreOrbit.LEAST_JUMP;
   const fill = (re, im, radius = 0) => {
     ExploreOrbit.MAX_POINTS = LEAST_JUMP + 5000;  // To save time
@@ -215,10 +216,10 @@ describe('The end of the reference orbit', () => {
 
   test('is where the orbit comes back, as near as the orbits of the view are spread out', () => {
     const orbit = fill(-1, 0, 1e-17);  // 0, -1, 0, -1...
-    expect(orbit.period).toBe(2);
-    expect(orbit.refIterations).toBe(ExploreOrbit.LEAST_RETURN);
+    expect(orbit.returns.period).toBe(2);
+    expect(orbit.refIterations).toBe(OrbitReturns.LEAST);
     expect(orbit.jump).toEqual({ to: 0, delta: [0, 0] });
-    expect(orbit.isInCopy()).toBe(false);
+    expect(orbit.returns.isInCopy()).toBe(false);
 
     // Near -1, the orbit comes back less exactly. A smaller view needs it to be nearer.
     const near = fill(-1.1, 0, 1e-3);
