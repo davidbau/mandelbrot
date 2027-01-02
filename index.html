@@ -8205,7 +8205,7 @@ class ReferenceOrbitThreading {
   static WINDOW = 1024;
   static SLOTS = 2048;       // Point i is in slot i % SLOTS
   static HASH_BITS = 12;
-  static MIN_CELL = 2e-12;   // Below this, cell numbers do not fit in a double
+  static MIN_CELL = 2e-12;   // Below this, cell numbers from doubles are not accurate
 
   // difference(i, j) returns point i minus point j as doubles [re, im]
   constructor(epsilon, difference) {
@@ -8228,8 +8228,10 @@ class ReferenceOrbitThreading {
       (32 - ReferenceOrbitThreading.HASH_BITS);
   }
 
-  // Add the next point of the orbit, and link the points near it to it.
-  addPoint(re, im) {
+  // Add the next point of the orbit, and link the points near it to it. Its place in the grid
+  // is in units of half a cell. In very small cells, doubles are too coarse to tell it, so
+  // that hundreds of points could seem to be at the same place.
+  addPoint(re, im, halfX = Math.floor(2 * re / this.cell), halfY = Math.floor(2 * im / this.cell)) {
     const { WINDOW, SLOTS } = ReferenceOrbitThreading;
     const index = this.length++;
     if (index >= this.next.length) this.grow();
@@ -8237,10 +8239,9 @@ class ReferenceOrbitThreading {
 
     if (index > WINDOW) this.removePoint(index - WINDOW - 1);
 
-    const x = re / this.cell, y = im / this.cell;
-    const cellX = Math.floor(x), cellY = Math.floor(y);
-    const sideX = x - cellX < 0.5 ? cellX - 1 : cellX + 1;
-    const sideY = y - cellY < 0.5 ? cellY - 1 : cellY + 1;
+    const cellX = Math.floor(halfX / 2), cellY = Math.floor(halfY / 2);
+    const sideX = halfX % 2 === 0 ? cellX - 1 : cellX + 1;
+    const sideY = halfY % 2 === 0 ? cellY - 1 : cellY + 1;
     const key = this.hash(cellX, cellY);
     this.linkNear(index, re, im, key);
     this.linkNear(index, re, im, this.hash(sideX, cellY));
@@ -8663,7 +8664,14 @@ const BigReferenceOrbitMixin = (Base) => class extends Base {
     for (const point of this.bigRefOrbit) this.addThreadingPoint(point);
   }
 
-  addThreadingPoint(point) { this.threading.addPoint(point[0], point[1]); }
+  // The cells are at least twice as wide as the distance that counts as near
+  addThreadingPoint([re, im, bigRe, bigIm]) {
+    const { threading, orbit: { bits } } = this;
+    const shift = BigInt(bits + Math.ceil(Math.log2(2 * threading.epsilon)) - 1);
+    // The lower 33 bits are enough, because the cell numbers are hashed
+    const half = z => Number(BigInt.asIntN(33, z >> shift));
+    threading.addPoint(re, im, half(bigRe), half(bigIm));
+  }
 
   getRefReal(point) { return point[0]; }
   getRefImag(point) { return point[1]; }

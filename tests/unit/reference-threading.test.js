@@ -84,4 +84,19 @@ describe('ReferenceOrbitThreading', () => {
     expect(Array.from(uploaded)).toEqual(
       Array.from(threading.next.subarray(0, points.length)));
   });
+
+  test('does not compare points that only look the same as doubles', () => {
+    // An orbit that lingers near one place, with steps of 100 times the distance that is near.
+    // Every 50th point comes back to the one before.
+    const epsilon = 2 ** -200, cell = 2 ** -199;
+    const at = i => 200 * (i % 50);  // In half cells
+    let compared = 0;
+    const threading = new ReferenceOrbitThreading(epsilon, (i, j) => {
+      compared++;
+      return [(at(i) - at(j)) * cell / 2, 0];
+    });
+    for (let i = 0; i < 3000; i++) threading.addPoint(0.5, 0.25, at(i), -7);
+    expect([...threading.next.slice(0, 2950)]).toEqual(Array.from({ length: 2950 }, (_, i) => i + 50));
+    expect(compared).toBeLessThan(2 * 3000);  // It was about 50 for each point
+  });
 });
