@@ -14922,7 +14922,7 @@ class GpuZhuoranBoard extends DDReferenceOrbitMixin(GpuZhuoranBaseBoard) {
               room = stop_at(room, ref_iter, params.loop_threshold);
             }
             // The norm is at most sqrt(2) times the largest part
-            let log2_dz = log2(max(max(abs(dzr), abs(dzi)), 1e-38)) + 0.5;
+            let log2_dz = log2(max(max(abs(dzr), abs(dzi)), 1e-37)) + 0.5;
             skip = find_skip(ref_iter, room, log2_dz, params.ref_orbit_length - 1u);
           }
           if (skip.length > 0u) {
@@ -15912,7 +15912,7 @@ class GpuAdaptiveBoard extends BigReferenceOrbitMixin(GpuZhuoranBaseBoard) {
               room = stop_at(room, ref_iter, params.loop_threshold);
             }
             // The norm is at most sqrt(2) times the largest part
-            let log2_dz = log2(max(max(abs(dz.v.x), abs(dz.v.y)), 1e-38)) + f32(dz.scale) + 0.5;
+            let log2_dz = log2(max(max(abs(dz.v.x), abs(dz.v.y)), 1e-37)) + f32(dz.scale) + 0.5;
             if (ref_iter > 0u && point.anchor_length > 0u && point.anchor_length <= room) {
               block = anchor_blocks[point.anchor_block];
               if (log2_dz < block.log2_radius) { skip_length = point.anchor_length; }
@@ -17332,7 +17332,7 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
       } else if (!in_step && (tracking != NOT_TRACKING || elapsed < EXACT_STEPS)) {
         room = 0u;
       }
-      let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-38)) + f32(scale) + 0.5;
+      let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-37)) + f32(scale) + 0.5;
       var done = 0u;
       var block: SkipBlock;
       if (p.ref_iter > 0u && reference.anchor_length > 0u && reference.anchor_length <= room) {
@@ -17364,7 +17364,7 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         }
       }
       if (done > 0u) {
-        growth += log2(max(length(block.a), 1e-38)) + block.a_exponent;
+        growth += log2(max(length(block.a), 1e-37)) + block.a_exponent;
         let a_dz = Scaled(complex_multiply(block.a, p.dz), i32(block.a_exponent) + scale);
         let b_dc = Scaled(complex_multiply(block.b, dc), i32(block.b_exponent) + params.scale);
         if (DEEP) {
@@ -17391,7 +17391,7 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         for (var j = 1u; j < params.exponent; j++) { change *= size2_unit; }
         change *= f32(params.exponent * params.exponent);
         if (change < 1e-12 || change > 1e12) {  // A logarithm for each step would be slow
-          growth += 0.5 * log2(max(change, 1e-38));
+          growth += 0.5 * log2(max(change, 1e-37));
           change = 1.0;
         }
       }
@@ -17414,7 +17414,7 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     p.der = attraction.der;
     p.curv = attraction.curv;
     pixels[index] = p;
-    if (value == 0.0) { return hint(growth + 0.5 * log2(max(change, 1e-38))); }
+    if (value == 0.0) { return hint(growth + 0.5 * log2(max(change, 1e-37))); }
     return value;
   }
 

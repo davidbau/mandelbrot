@@ -155,6 +155,27 @@ describe('Very deep views', () => {
       expect(expectExact(place, await readBoard(), 300000, 0.4)).toBeGreaterThan(2);
     }, TEST_TIMEOUT);
 
+  // At the center dz is exactly 0, which must not skip the iteration where the orbit escapes
+  test('the center pixel is done when the reference orbit escapes', async () => {
+    await open({ re: '-0.776610592599701856564039502552994749321207761425846658842803818618183358388418392210355',
+      im: '0.134608961675028166056737270233057809543335288292975520200756987311118635164866951579644' }, 5.432539353432523e-83, 'grid=1&debug=w,n');
+    if (!await hasWebGPU()) return;
+    const result = await page.evaluate(async () => {
+      const { config, grid } = explorer, { re, im } = grid.views[0];
+      const board = new GpuAdaptiveBoard(0, 5.432539353432523e-83 * 300, re, im, { ...config, exponent: 2,
+        dimsWidth: 300, dimsHeight: 300, dimsArea: 90000, aspectRatio: 1 }, 'a');
+      await board.ensureGPUReady();
+      for (let i = 0; i < 1000 && board.un > 0; i++) {
+        await board.iterate(Math.min(board.batchSizer.next(2000), board.maxBatchIters));
+      }
+      const escape = board.bigRefOrbit.findIndex(([x, y]) => Math.hypot(x, y) > 2);
+      return { un: board.un, center: board.nn[150 * 300 + 150], escape };
+    });
+    expect(result.un).toBe(0);
+    expect(result.escape).toBeGreaterThan(100000);
+    expect(Math.abs(result.center - result.escape)).toBeLessThanOrEqual(1);
+  }, TEST_TIMEOUT);
+
   // The board gets its GPU state back, and finds the end of the reference orbit again
   test('a board in a tiny copy can move to another worker', async () => {
     await open(COPY, 9e-78, 'grid=1&debug=w,n');

@@ -192,6 +192,7 @@ causes were guesses, made when reusing results of a coarser view and when detect
 - **No limit of a million iterations.** In explore mode the picture gets better for as long as you stay. Pixels that need more iterations than the reference orbit has go back to an earlier point of it that is almost the same.
 - **Tiny copies of the set at any depth.** In both modes they are complete within about two seconds, with black pixels that are proven, where many were unfinished after ten. The reference orbit ends after one period, and blocks, checkpoints and pixels all keep in step with that period.
 - **Faster start of deep views in the grid.** Links between nearby points of the reference orbit are found up to 60 times faster, because the search no longer confuses points that are equal as doubles.
+- **Unfinished center pixel.** In some deep views the pixel at the exact center skipped past its own escape and never finished.
 - **Long paths of large views.** They are computed a few at a time, the most zoomed-in first,
   because each can need 900 MB on the GPU. That memory is released as soon as a view is done.
 - **Smooth colors** without bands, with the **S** key.
