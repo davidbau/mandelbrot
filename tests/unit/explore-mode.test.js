@@ -205,32 +205,42 @@ describe('The end of the reference orbit', () => {
     ${part(/^class ExploreOrbit[\s\S]*?^\}/m)}
     return ExploreOrbit;`)();
   const LEAST_JUMP = ExploreOrbit.LEAST_JUMP;
-  const fill = (re, im) => {
+  const fill = (re, im, radius = 0) => {
     ExploreOrbit.MAX_POINTS = LEAST_JUMP + 5000;  // To save time
     const orbit = new ExploreOrbit(2, [re, 0, 0, 0], [im, 0, 0, 0], 1e-20);
+    orbit.setRadius(radius);
     orbit.extend(1e9, Infinity);
     return orbit;
   };
 
-  test('leads back to the first point that is the same, when the orbit repeats', () => {
-    const orbit = fill(-1, 0);  // 0, -1, 0, -1...
-    expect(orbit.refIterations).toBe(ExploreOrbit.MAX_POINTS);
-    expect(orbit.canGrow()).toBe(false);
-    expect(orbit.jump.delta).toEqual([0, 0]);
-    expect(orbit.jump.to).toBe(orbit.refIterations % 2 === 0 ? 2 : 1);
+  test('is where the orbit comes back, as near as the orbits of the view are spread out', () => {
+    const orbit = fill(-1, 0, 1e-17);  // 0, -1, 0, -1...
+    expect(orbit.period).toBe(2);
+    expect(orbit.refIterations).toBe(ExploreOrbit.LEAST_RETURN);
+    expect(orbit.jump).toEqual({ to: 0, delta: [0, 0] });
+    expect(orbit.isInCopy()).toBe(false);
+
+    // Near -1, the orbit comes back less exactly. A smaller view needs it to be nearer.
+    const near = fill(-1.1, 0, 1e-3);
+    const first = near.refIterations;
+    near.setRadius(1e-17);
+    expect(near.canGrow()).toBe(true);
+    near.extend(1e9, Infinity);
+    expect(near.refIterations).toBeGreaterThan(first);
+    expect((near.refIterations - near.jump.to) % 2).toBe(0);
+    expect(Math.hypot(...near.jump.delta)).toBeLessThan(1e-16);
+    near.setRadius(1);  // A larger one can use the same orbit
+    expect(near.canGrow()).toBe(false);
   });
 
-  test('leads back to the nearest point otherwise', () => {
-    const orbit = fill(0, 1e-3 + 0.999);  // Near i, until rounding makes it leave or not
-    const wandering = fill(-1.9, 0);      // Chaotic
-    for (const { jump, refIterations: last, ...rest } of [orbit, wandering]) {
-      const o = rest.bigRefOrbit;
-      const distance = i => Math.hypot(...[0, 1].map(at => o[last][at] - o[i][at]));
-      let least = Infinity;
-      for (let i = 1; i <= last - LEAST_JUMP; i++) least = Math.min(least, distance(i));
-      expect(Math.abs(distance(jump.to) - least)).toBeLessThan(1e-15);
-      expect(Math.hypot(...jump.delta)).toBeCloseTo(least, 12);
-    }
+  test('leads back to the nearest point, when the orbit does not come back', () => {
+    const { jump, refIterations: last, bigRefOrbit: o } = fill(-1.9, 0);  // Chaotic
+    expect(last).toBe(ExploreOrbit.MAX_POINTS);
+    const distance = i => Math.hypot(...[0, 1].map(at => o[last][at] - o[i][at]));
+    let least = Infinity;
+    for (let i = 1; i <= last - LEAST_JUMP; i++) least = Math.min(least, distance(i));
+    expect(Math.abs(distance(jump.to) - least)).toBeLessThan(1e-15);
+    expect(Math.hypot(...jump.delta)).toBeCloseTo(least, 12);
   });
 
   test('is not a jump when the orbit escapes', () => {

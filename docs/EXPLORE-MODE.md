@@ -69,7 +69,7 @@ Frames are kept until the next movie, so the way back needs no computing.
 
 ## Computing a Pixel
 
-The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a reference orbit in fixed point (`BigOrbit`), rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points, so inside tiny deep copies of the set, black pixels may never be proven. Those are followed for as long as the view stays. And short cycles are found by not skipping for 64 iterations after each checkpoint.
+The shader combines the methods of the boards (see [Algorithms](ALGORITHMS.md)): perturbation with a reference orbit in fixed point (`BigOrbit`), rebasing, skipping iterations with `SkipTable`, and the attraction certificate for black pixels. Two things are simpler. There are no links between nearby reference points: a pixel is compared exactly with its checkpoint only when it is at the same reference point as then, and otherwise by `z`, with the rounding error of a float32. And short cycles are found by not skipping for 64 iterations after each checkpoint.
 
 There are two variants of the shader. Below pixels of 1e-30, `dz` and `dc` do not fit in a float32, so each has an exponent of its own, and so do points of the reference orbit that are very near 0. The exponent of `dz` is in the higher 12 bits of `ref_iter`. This arithmetic is in `WGSL_SCALED`, which `GpuAdaptiveBoard` also uses. It takes up to 40% longer, so ordinary views do without. Forced on those, it gives equally accurate pictures.
 
@@ -77,11 +77,21 @@ After a million iterations, pixels that are not known yet are shown in black, bu
 
 The reference orbit does stop at a million points, to limit memory. A pixel at its last point goes back to the earlier point that is nearest to it, and adds the difference between the two to its `dz`. That changes nothing about the orbit of the pixel, apart from rounding. In a copy of the set the reference orbit repeats, so the difference is almost 0. Elsewhere, `dz` is usually large by then. The boards do the same, but search only the last 12,000 points.
 
+Usually the reference orbit ends much earlier. As soon as it comes back to an earlier point, nearer than the orbits of the view are spread out there, it ends, and pixels go back to that point (`findReturn()`). That is as accurate, because the difference is no larger than `dz` is anyway. In a copy of the set this is often after one period. Then thousands of points are enough instead of a million, and pixels that return to their checkpoint are at the same reference point as before.
+
 The boards also give up on pixels whose orbits have looked neutral for a million iterations, and make them black. Explore mode does not, because such a pixel can still escape.
 
 An orbit near the boundary of the set can come back to its checkpoint thousands of times without being caught in a cycle. Once the period is known, the shader skips from one return to the next, and gets the derivatives for the certificate from the blocks of the `SkipTable`.
 
 In a tiny copy of the set, the orbit comes very near 0 once per period. No skip can contain that point, and the aligned blocks of the `SkipTable` need about 16 steps for the rest of the period. `AnchorTable` has blocks that fit exactly between these points, so a period takes two steps. In a copy at 1e20 this made the deepest pictures about five times as fast.
+
+To prove that a copy is black, three more things are needed (`isInCopy()`):
+
+- **The exact distance to the checkpoint.** At most points of the period, the whole copy is far smaller than the rounding error of `z`. So the distance is that between the two `dz`, which is possible because pixels are in step with the reference orbit.
+- **Derivatives with exponents.** At a depth of 1e100, those of the block for a period are about 1e50, and the second ones are larger. Without exponents, pixels could not skip during a proof.
+- **Checkpoints where the reference orbit is near 0.** Elsewhere, a return to the checkpoint is in the middle of a block, so each period would need about 50 smaller blocks.
+
+Copies that fill the screen were 20 to 45% unfinished after 10 seconds. Now they are done in less than 2, at any depth down to 1e-249, and so are views of their edges. Their colors are more accurate too, because rounding errors do not add up along a long reference orbit.
 
 At a new place, a coarse picture with 1/36 of the pixels comes first. In deep places the full one can take many seconds.
 

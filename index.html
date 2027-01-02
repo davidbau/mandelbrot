@@ -16741,17 +16741,29 @@ class FractalWorker {
 // nearby pixels or from other zoom levels.
 
 // The reference orbit, in quad-double precision. All pixels are computed as small
-// differences from it. It does not need the links between nearby points that boards use.
+// differences from it. It does not have the links between nearby points that boards use.
 //
 // It has at most MAX_POINTS. Pixels that still need more go from the last point back to an
 // earlier one that is almost the same, so they have no such limit.
+//
+// In a tiny copy of the set, all orbits come back after the same period. There the reference
+// orbit ends as soon as it comes back, usually after one period. That saves computing the
+// rest. It also keeps pixels in step: whenever they return to their checkpoint, they are at
+// the same reference point as before, so they can be proven to be inside.
 class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
   static MAX_POINTS = (1 << 20) - 1;
   static LEAST_JUMP = 1 << 16;  // A short way back would leave no room to skip iterations
 
+  static TINY = -20;            // log2 |z|
+  static LEAST_RETURN = 512;    // Shorter ones would also leave little room
+
   constructor(exponent, re, im, pixel) {
     super();
-    this.jump = null;           // Once it is full: the point to go to, and the difference
+    this.jump = null;           // At the end: the point to go to, and the difference
+    this.radius = Infinity;     // Of the smallest view
+    this.period = 1;            // The iteration that came nearest to 0
+    this.nearest = Infinity;    // log2 |z| there
+    this.growth = { re: 1, im: 0, exponent: 0 };  // dz/dc of the last point, times 2^exponent
     this.config = { exponent };
     this.re = re;
     this.im = im;
@@ -16767,11 +16779,64 @@ class ExploreOrbit extends BigReferenceOrbitMixin(Object) {
   extend(iterations, deadline) {
     const { MAX_POINTS } = ExploreOrbit;
     const end = Math.min(iterations, MAX_POINTS);
-    while (!this.refOrbitEscaped && this.refIterations < end) {
+    while (this.canGrow() && this.refIterations < end) {
+      this.follow();
+      this.jump = this.findReturn();
+      if (this.jump) return;
       this.extendReferenceOrbit();
       if (this.refIterations % 64 === 0 && performance.now() > deadline) break;
     }
     if (this.canGrow() && this.refIterations === MAX_POINTS) this.jump = this.findJump();
+  }
+
+  // Prepare for a view. One that is smaller than those before needs a more accurate return.
+  setRadius(radius) {
+    if (radius >= this.radius) return;
+    this.radius = radius;
+    if (this.refIterations < ExploreOrbit.MAX_POINTS) this.jump = null;
+  }
+
+  // Whether the view is in a tiny copy of the set, or near one: the orbit takes long to come
+  // back, and then is so near 0 that z alone cannot tell where in the copy it is.
+  isInCopy() {
+    return this.period >= ExploreOrbit.LEAST_RETURN && this.nearest < ExploreOrbit.TINY;
+  }
+
+  // Update what findReturn() needs to know about the last point
+  follow() {
+    const { growth, refIterations, config: { exponent } } = this;
+    if (this.followed === refIterations) return;
+    this.followed = refIterations;
+    if (refIterations > 1) {
+      const [x, y] = this.getRefOrbit(refIterations - 1);
+      let re = exponent, im = 0;
+      for (let i = 1; i < exponent; i++) [re, im] = [re * x - im * y, re * y + im * x];
+      [growth.re, growth.im] = [re * growth.re - im * growth.im + 2 ** -growth.exponent,
+        re * growth.im + im * growth.re];
+      const scale = exponentOf(growth.re, growth.im);
+      if (Math.abs(scale) > 100) {
+        growth.re *= 2 ** -scale;
+        growth.im *= 2 ** -scale;
+        growth.exponent += scale;
+      }
+    }
+    const size = Math.log2(Math.hypot(...this.getRefOrbit(refIterations).slice(0, 2)));
+    if (size < this.nearest) {
+      this.nearest = size;
+      this.period = refIterations;
+    }
+  }
+
+  // Whether the last point came back to an earlier one, nearer than the orbits of the view are
+  // spread out here. Then adding the difference to dz costs hardly any precision.
+  findReturn() {
+    const { refIterations: last, period, growth, radius } = this;
+    if (last % period !== 0) return null;
+    const to = last - Math.ceil(ExploreOrbit.LEAST_RETURN / period) * period;
+    if (to < 0) return null;
+    const delta = this.refDifference(last, to);
+    const spread = Math.log2(radius * Math.hypot(growth.re, growth.im)) + growth.exponent;
+    return Math.log2(Math.hypot(...delta)) <= spread ? { to, delta } : null;
   }
 
   // The point nearest to the last one. The difference gets added to dz, which is exact apart
@@ -16916,6 +16981,9 @@ const EXPLORE_GROUPS_PER_ROW = 256;
 const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     WGSL_EXPLORE_VALUES + `
   const DEEP = ${deep};
+  const WAIT = 0xffffffffu;
+  const ESCAPED = 1u;         // The reference orbit does not go on
+  const IN_STEP = 2u;         // It is that of a tiny copy of the set, see ExploreOrbit
   const BAILOUT = 1024.0;     // |z|^2. Larger than 4, so that smooth counts are accurate
   const EXACT_STEPS = 64u;    // After a new checkpoint, look for short cycles without skipping
 
@@ -16928,9 +16996,9 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     steps: u32,               // To do now, for each pixel. A skip counts as one step
     exponent: u32,
     orbit_end: u32,           // Index of the last reference point
-    orbit_escaped: u32,
+    orbit_state: u32,         // ESCAPED and IN_STEP, or 0
     max_iterations: u32,
-    jump_to: u32,             // Where to go from the last reference point, or 0 to wait there
+    jump_to: u32,             // Where to go from the last reference point, or WAIT
     jump_delta: vec2<f32>,    // The last point minus that one, in units of 2^jump_scale
     scale: i32,               // 0 if not DEEP, like jump_scale
     jump_scale: i32,
@@ -16942,13 +17010,15 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
   }
   struct Pixel {
     dz: vec2<f32>,            // In units of 2^-(the 12 higher bits of ref_iter)
-    checkpoint: vec2<f32>,
+    checkpoint: vec2<f32>,    // dz there, like dz and ref_iter
     der: vec2<f32>,
     curv: vec2<f32>,
     iter: u32,                // 0 before the first step
     ref_iter: u32,
     base_iter: u32,
     tracking: u32,            // And in the higher bits, the period, or 0 if it is not known
+    checkpoint_ref: u32,
+    exponents: u32,           // Of der and curv, 16 bits each
   }
 
   @group(0) @binding(0) var<uniform> params: Params;
@@ -16984,6 +17054,15 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         ldexp(cmul(block.a, a.curv), a_exponent));
   }
 
+  fn skip_scaled_attraction(a: ScaledAttraction, block: SkipBlock) -> ScaledAttraction {
+    let bend = Scaled(cmul(block.a2, cmul(a.der.v, a.der.v)),
+      i32(block.a2_exponent) + 2 * a.der.scale);
+    return ScaledAttraction(
+      normalize_scaled(Scaled(cmul(block.a, a.der.v), i32(block.a_exponent) + a.der.scale)),
+      normalize_scaled(add_scaled(bend,
+        Scaled(cmul(block.a, a.curv.v), i32(block.a_exponent) + a.curv.scale))));
+  }
+
   // Once the orbit came back after some period, compare it with its checkpoint after 1, 2, 3
   // ... 12 periods, and then more rarely, because near the boundary of the set an orbit can
   // come back thousands of times without being caught. The numbers have many divisors, since
@@ -17003,12 +17082,22 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     return max(count, 0.01);
   }
 
+  fn z_at(ref_iter: u32, dz: Scaled) -> vec2<f32> {
+    let reference = orbit[ref_iter];
+    var z = reference.z;
+    if (reference.anchor_length == 0u && reference.anchor_block != 0u) {
+      z = times_power(z, bitcast<i32>(reference.anchor_block));
+    }
+    if (DEEP) { return z + times_power(dz.v, dz.scale); }
+    return z + dz.v;
+  }
+
   // Returns the new value of the pixel
   fn iterate(index: u32, dc: vec2<f32>) -> f32 {
     var p = pixels[index];
     if (p.iter == 0u) {
       p = Pixel(dc, vec2<f32>(), vec2<f32>(), vec2<f32>(),
-        1u, 1u | (u32(-params.scale) << 20u), 0u, NOT_TRACKING);
+        1u, 1u | (u32(-params.scale) << 20u), 0u, NOT_TRACKING, 0u, 0u);
     }
     // While one of the exponents is always 0, the compiler can leave out what it is for
     var scale = 0;
@@ -17016,7 +17105,17 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
       scale = -i32(p.ref_iter >> 20u);
       p.ref_iter &= 0xfffffu;
     }
-    var attraction = Attraction(p.der, p.curv);
+    // dz at the checkpoint, and z
+    var checkpoint = Scaled(p.checkpoint, 0);
+    var checkpoint_ref = p.checkpoint_ref;
+    if (DEEP) {
+      checkpoint.scale = -i32(checkpoint_ref >> 20u);
+      checkpoint_ref &= 0xfffffu;
+    }
+    var checkpoint_z = z_at(checkpoint_ref, checkpoint);
+    var attraction = Attraction(p.der, p.curv);  // One of these, depending on DEEP
+    var scaled_attraction = ScaledAttraction(Scaled(p.der, extractBits(i32(p.exponents), 0u, 16u)),
+      Scaled(p.curv, extractBits(i32(p.exponents), 16u, 16u)));
     var fib = fibonacci_checkpoints(p.iter);
     var tracking = p.tracking & 3u;
     var period = p.tracking >> 2u;
@@ -17027,13 +17126,17 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         log2(params.pixel) + f32(params.scale) + log2(0.5 * f32(params.width)));
     }
     var change = 1.0;         // Square of the factor that is not in growth yet
+    // In a tiny copy of the set, put checkpoints only where the reference orbit is near 0. Then
+    // the blocks between these points fit exactly between the returns to the checkpoint.
+    // Elsewhere, each period would need many small blocks.
+    let in_step = (params.orbit_state & IN_STEP) != 0u;
 
     for (var step = 0u; step < params.steps && p.iter < params.max_iterations; step++) {
       // Wait for more reference points, before the checks below: they must not see the same
       // iteration twice, because then it looks like a return to the checkpoint.
       var at_end = p.ref_iter == params.orbit_end;
-      if (at_end && params.orbit_escaped == 0u) {
-        if (params.jump_to == 0u) { break; }
+      if (at_end && (params.orbit_state & ESCAPED) == 0u) {
+        if (params.jump_to == WAIT) { break; }
         if (DEEP) {
           let moved = normalize_scaled(add_scaled(
             Scaled(p.dz, scale), Scaled(params.jump_delta, params.jump_scale)));
@@ -17056,6 +17159,7 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         if (DEEP) { unit = max(scale, ref_scale); }
         z_ref = times_power(z_ref, ref_scale - unit);
       }
+      let near_zero = unit < 0 || dot(z_ref, z_ref) < ${AnchorTable.NEAR_ZERO ** 2};
       if (DEEP) { dz = times_power(dz, scale - unit); }
       let z_unit = z_ref + dz;
       var z = z_unit;
@@ -17065,32 +17169,6 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
       if (!(size2 <= BAILOUT)) {
         value = smooth_count(p.iter, size2);
         break;
-      }
-
-      // As in the boards, see WGSL_ATTRACTION, but without giving up
-      var action = KEEP_CHECKPOINT;
-      let distance = norm1(z - p.checkpoint);
-      if (p.iter == fib.y) {
-        action = MOVE_CHECKPOINT;
-        fib = vec2<u32>(fib.y, fib.x + fib.y);
-        if (tracking == CONFIRMING) { tracking = TRACKING; }
-      } else if (distance <= params.near_checkpoint) {
-        let verdict = judge_proof(attraction, tracking, distance, FLOAT_ERROR);
-        action = verdict.x;
-        if (tracking == NOT_TRACKING) { period = p.iter - p.base_iter; }
-        tracking = verdict.y;
-      } else if (period > 0u && p.iter > p.base_iter && (p.iter - p.base_iter) % period == 0u &&
-          p.iter - p.base_iter <= 12u * period) {
-        period = 0u;  // It did not come back, so look at every iteration
-      }
-      if (action == CERTIFIED) {
-        value = INSIDE;
-        break;
-      }
-      if (action == MOVE_CHECKPOINT) {
-        p.checkpoint = z;
-        p.base_iter = p.iter;
-        attraction = attraction_at_checkpoint();
       }
 
       // Rebase: measure from the start of the reference orbit when z is nearer to that
@@ -17106,14 +17184,57 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         from_ref = vec2<f32>();
       }
 
+      // As in the boards, see WGSL_ATTRACTION, but without giving up
+      var action = KEEP_CHECKPOINT;
+      let distance = norm1(z - checkpoint_z);
+      if (p.iter >= fib.y && (!in_step || p.ref_iter == 0u || near_zero)) {
+        action = MOVE_CHECKPOINT;
+        fib = fibonacci_checkpoints(p.iter + 1u);
+        if (tracking == CONFIRMING) { tracking = TRACKING; }
+      } else if (distance <= params.near_checkpoint) {
+        // In a tiny copy of the set, all of this is far less than the rounding error of z.
+        // But when both are measured from the same reference point, dz says how near they are.
+        var exact = distance;
+        var rounding = FLOAT_ERROR;
+        var derivatives = attraction;
+        let same = p.ref_iter == checkpoint_ref;
+        if (DEEP) {
+          derivatives = attraction_in_units(scaled_attraction, select(0, scale, same));
+          if (same) {
+            exact = norm1(p.dz - times_power(checkpoint.v, checkpoint.scale - scale));
+          }
+        } else if (same) {
+          exact = norm1(p.dz - checkpoint.v);
+        }
+        if (same) { rounding *= norm1(p.dz); }
+        let verdict = judge_proof(derivatives, tracking, exact, rounding);
+        action = verdict.x;
+        if (tracking == NOT_TRACKING) { period = p.iter - p.base_iter; }
+        tracking = verdict.y;
+      } else if (period > 0u && p.iter > p.base_iter && (p.iter - p.base_iter) % period == 0u &&
+          p.iter - p.base_iter <= 12u * period) {
+        period = 0u;  // It did not come back, so look at every iteration
+      }
+      if (action == CERTIFIED) {
+        value = INSIDE;
+        break;
+      }
+      if (action == MOVE_CHECKPOINT) {
+        checkpoint = Scaled(p.dz, scale);
+        checkpoint_ref = p.ref_iter;
+        checkpoint_z = z;
+        p.base_iter = p.iter;
+        attraction = attraction_at_checkpoint();
+        scaled_attraction = scaled_attraction_at_checkpoint();
+      }
+
       // Skip, but not past an iteration where something must happen
-      var room = min(params.max_iterations, fib.y) - p.iter;
+      var room = params.max_iterations - p.iter;
       let elapsed = p.iter - p.base_iter;
-      if (tracking == NOT_TRACKING) {
-        if (elapsed < EXACT_STEPS) { room = 0u; }
-      } else if (period > 0u) {
+      if (!in_step) { room = min(room, fib.y - p.iter); }
+      if (tracking != NOT_TRACKING && period > 0u) {
         room = min(room, next_return(elapsed, period) - elapsed);
-      } else {
+      } else if (!in_step && (tracking != NOT_TRACKING || elapsed < EXACT_STEPS)) {
         room = 0u;
       }
       let log2_dz = log2(max(max(abs(p.dz.x), abs(p.dz.y)), 1e-38)) + f32(scale) + 0.5;
@@ -17130,9 +17251,18 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
         block = skip_blocks[skip.block];
       }
       if (tracking != NOT_TRACKING) {
-        // float32 cannot hold larger derivatives
-        if (max(block.a_exponent, block.a2_exponent) > 100.0) { done = 0u; }
-        if (done > 0u) {
+        // Without exponents of their own, float32 cannot hold larger derivatives. Some blocks
+        // have none that can be used
+        let largest = select(100.0, 1e6, DEEP);
+        if (max(block.a_exponent, block.a2_exponent) > largest) { done = 0u; }
+        if (DEEP) {
+          if (done > 0u) {
+            scaled_attraction = skip_scaled_attraction(scaled_attraction, block);
+          } else {
+            scaled_attraction =
+              advance_scaled_attraction(scaled_attraction, z_unit, unit, params.exponent);
+          }
+        } else if (done > 0u) {
           attraction = skip_attraction(attraction, block);
         } else {
           attraction = advance_attraction(attraction, z, params.exponent, 1.0);
@@ -17177,7 +17307,14 @@ const exploreComputeShader = deep => WGSL_ATTRACTION + WGSL_SKIP + WGSL_SCALED +
     if (DEEP) {
       p.dz = times_power(p.dz, max(scale, 0));
       p.ref_iter |= u32(-min(scale, 0)) << 20u;
+      checkpoint.v = times_power(checkpoint.v, max(checkpoint.scale, 0));
+      checkpoint_ref |= u32(-min(checkpoint.scale, 0)) << 20u;
+      attraction = Attraction(scaled_attraction.der.v, scaled_attraction.curv.v);
+      p.exponents = (u32(scaled_attraction.der.scale) & 0xffffu) |
+        (u32(scaled_attraction.curv.scale) << 16u);
     }
+    p.checkpoint = checkpoint.v;
+    p.checkpoint_ref = checkpoint_ref;
     p.tracking = tracking | (period << 2u);
     p.der = attraction.der;
     p.curv = attraction.curv;
@@ -17244,7 +17381,7 @@ const EXPLORE_START_SHADER = WGSL_EXPLORE_VALUES + `
   @group(0) @binding(0) var<uniform> params: Params;
   @group(0) @binding(1) var<storage, read> earlier: array<f32>;
   @group(0) @binding(2) var<storage, read_write> values: array<f32>;
-  @group(0) @binding(3) var<storage, read_write> pixels: array<array<u32, 12>>;
+  @group(0) @binding(3) var<storage, read_write> pixels: array<array<u32, 14>>;
 
   @compute @workgroup_size(8, 8)
   fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -17456,7 +17593,7 @@ class ExploreWorkspace {
 }
 
 class ExploreRenderer {
-  static PIXEL_BYTES = 48;
+  static PIXEL_BYTES = 56;
   static DEEP_PIXEL = 1e-30;  // With smaller ones, dz needs an exponent, see exploreComputeShader
   static COLOR_COUNT = 4096;
   static LAYERS = 6;          // The picture, a coarse one before it, and the margins. While a
@@ -17892,6 +18029,7 @@ class ExploreRenderer {
       this.picture.forgetReference();
       this.margin.forgetReference();
     }
+    this.orbit.setRadius(radius);
     space.prepareTables(this.exponent, radius + Math.min(distance, 3 * radius));
   }
 
@@ -17985,8 +18123,8 @@ class ExploreRenderer {
       qdToNumber(toQDSub(work.im, orbit.im)) * 2 ** -scale,
       work.pixel * 2 ** -scale, Math.max(10 * work.pixel, 1e-6)]);
     new Uint32Array(params).set([work.width, work.height, steps, this.exponent,
-      orbit.refIterations, orbit.refOrbitEscaped ? 1 : 0, work.maxIterations,
-      orbit.jump?.to ?? 0], 4);
+      orbit.refIterations, (orbit.refOrbitEscaped ? 1 : 0) + (orbit.isInCopy() ? 2 : 0), work.maxIterations,
+      orbit.jump?.to ?? 0xffffffff], 4);
     new Float32Array(params).set(jump.map(x => x * 2 ** -jumpScale), 12);
     new Int32Array(params).set([scale, jumpScale], 14);
     device.queue.writeBuffer(buffers.params, 0, params);

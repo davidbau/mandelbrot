@@ -23,6 +23,13 @@ const COPY = {
   im: '0.134608961675028166056737270233057809543335288292975520200756987311118635164638' +
     '505578'
 };
+// A point on the edge of this copy
+const COPY_EDGE = {
+  re: '-0.77661059259970185656403950255299474932120776142584665884280381861818335838841' +
+    '8402319',
+  im: '0.134608961675028166056737270233057809543335288292975520200756987311118635164866' +
+    '941470'
+};
 const WIDTH = 200, HEIGHT = 140;
 
 const toFixed = (text, bits) => {
@@ -72,6 +79,7 @@ describe('Very deep views', () => {
     for (let i = 11; i < values.length; i += Math.floor(values.length / 200)) {
       const value = Math.round(values[i]);
       if (values[i] === 0 || values[i] < -1 && corner === 0.5) continue;  // Not known yet
+      if (value >= limit) continue;                          // Exact iteration would be slow
       const count = exactCount(place, pixel, i % width + corner - width / 2,
         height / 2 - Math.floor(i / width) - corner, limit);
       if (value < 0) {
@@ -98,22 +106,37 @@ describe('Very deep views', () => {
     return view?.un <= part * view?.nn.length;
   }, part, { timeout: 30000 });
 
-  test.each([1e-76, 1e-200, 1e-280])('explore mode is right at pixels of %p', async pixel => {
-    await open(BOUNDARY, pixel, 'explore=1');
-    if (!await hasWebGPU()) return;
-    await page.waitForFunction(() => {
+  // Waits until few enough pixels are not known
+  const readLayer = async part => {
+    await page.waitForFunction(part => {
       const { progress, moving } = explorer.exploreMode;
-      return moving === false && progress?.full && progress.unfinished < 0.02 * progress.total;
-    }, null, { timeout: 30000 });
-    const layer = await page.evaluate(() => new Promise(resolve => {
+      return moving === false && progress?.full && progress.unfinished <= part * progress.total;
+    }, part, { timeout: 30000 });
+    return page.evaluate(() => new Promise(resolve => {
       const mode = explorer.exploreMode;
       mode.onlayer = ({ values, width, height, pixel }) =>
         resolve({ values: [...values], width, height, pixel, corner: 0.5 });
       mode.worker.postMessage({ type: 'readLayer' });
     }));
+  };
+
+  test.each([1e-76, 1e-200, 1e-280])('explore mode is right at pixels of %p', async pixel => {
+    await open(BOUNDARY, pixel, 'explore=1');
+    if (!await hasWebGPU()) return;
+    const layer = await readLayer(0.02);
     expect(layer.pixel / pixel).toBeLessThan(2);  // The region fits in the window
     expectExact(BOUNDARY, layer, 50000, 0.8);
   }, TEST_TIMEOUT);
+
+  // The first view has the whole copy, and the second is at its edge, 100 times deeper
+  test.each([['center', COPY, 9e-78], ['edge', COPY_EDGE, 5.432539353432523e-80]])(
+    'explore mode proves that a tiny copy of the set is black, at its %s', async (_, place, pixel) => {
+      await open(place, pixel, 'explore=1');
+      if (!await hasWebGPU()) return;
+      // Nearly all of them. About 2% and 30% are black
+      const layer = await readLayer(0.002);
+      expect(expectExact(place, layer, 300000, 0.5)).toBeGreaterThan(2);
+    }, TEST_TIMEOUT);
 
   test.each([1e-76, 1e-200, 1e-280])('click mode is right at pixels of %p', async pixel => {
     await open(BOUNDARY, pixel, 'grid=1');

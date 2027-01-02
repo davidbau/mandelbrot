@@ -190,6 +190,7 @@ causes were guesses, made when reusing results of a coarser view and when detect
 - **Faster explore mode in grainy places.** The GPU computes only a list of the pixels that are left, instead of waiting for slow pixels all over the picture.
 - **The point under the mouse.** In explore mode, press Alt, Cmd or Ctrl alone to see what the point under the mouse does, its orbit, and maps of where you are. In the grid, this hides the yellow boxes and orbits.
 - **No limit of a million iterations.** In explore mode the picture gets better for as long as you stay. Pixels that need more iterations than the reference orbit has go back to an earlier point of it that is almost the same.
+- **Tiny copies of the set at any depth.** In explore mode they are complete within about two seconds, with black pixels that are proven, where many were unfinished after ten. The reference orbit ends after one period, and blocks, checkpoints and pixels all keep in step with that period.
 - **Long paths of large views.** They are computed a few at a time, the most zoomed-in first,
   because each can need 900 MB on the GPU. That memory is released as soon as a view is done.
 - **Smooth colors** without bands, with the **S** key.
